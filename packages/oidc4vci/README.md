@@ -57,6 +57,8 @@ To revalidate the evidence used for the claims, import `credentialIssuanceContex
 
 The issuer calls `resolveCredentialExpiry` after allocating the status entry and before signing, including when completing a deferred request. The callback also receives the entry's `statusListId` and `statusListIndex`. If the evidence has been revoked, return a date at or before the current time. The endpoint returns `credential_request_denied` and removes the unsigned status entry. Credential quota accounting uses `credentialExpiresInSeconds`.
 
+If a slow clock reading leaves freshness uncertain, a deferred poll can retry the same transaction. An immediate request returns a transaction to poll when `deferredIssuance.shouldDefer` is configured. Without deferred issuance it returns HTTP 503 with `Retry-After`, and a wallet that used a single-use credential identifier must obtain a new one.
+
 ## Deferred issuance
 
 The wallet can poll with the same `transaction_id` after a signing failure, as long as the transaction and access token are still valid. The issuer consumes the transaction after successful signing. If polls overlap, only one receives a credential.

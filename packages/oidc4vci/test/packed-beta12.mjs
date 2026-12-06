@@ -5,7 +5,11 @@ import { DatabaseSync } from "node:sqlite";
 import { firstPartyApps } from "@better-auth/first-party-apps";
 import { haip } from "@better-auth/haip";
 import { oauthProvider } from "@better-auth/oauth-provider";
-import { oidc4vci, PRE_AUTH_GRANT_TYPE } from "@better-auth/oidc4vci";
+import {
+	credentialIssuanceContext,
+	oidc4vci,
+	PRE_AUTH_GRANT_TYPE,
+} from "@better-auth/oidc4vci";
 import { oidc4vp } from "@better-auth/oidc4vp";
 import { betterAuth } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
@@ -110,7 +114,11 @@ async function createIssuer(
 	};
 }
 
-async function requestCredential({ auth, fetch, headers }, id) {
+async function requestCredential(
+	{ auth, fetch, headers },
+	id,
+	deferred = false,
+) {
 	const client = await auth.api.adminCreateOAuthClient({
 		headers,
 		body: {
@@ -150,17 +158,35 @@ async function requestCredential({ auth, fetch, headers }, id) {
 		.setAudience(baseURL)
 		.setIssuedAt()
 		.sign(holder.privateKey);
-	return fetch(credentialURL, {
+	const authorization = {
+		authorization: `Bearer ${access_token}`,
+		"content-type": "application/json",
+	};
+	const response = await fetch(credentialURL, {
 		method: "POST",
-		headers: {
-			authorization: `Bearer ${access_token}`,
-			"content-type": "application/json",
-		},
+		headers: authorization,
 		body: JSON.stringify({
 			credential_configuration_id: id,
 			proofs: { jwt: [proof] },
 		}),
 	});
+	if (!deferred) return response;
+	assert.equal(response.status, 202);
+	const { transaction_id, interval } = await response.json();
+	assert.equal(typeof transaction_id, "string");
+	assert.equal(interval, 5);
+	const poll = () =>
+		fetch(`${credentialURL}/deferred`, {
+			method: "POST",
+			headers: authorization,
+			body: JSON.stringify({ transaction_id }),
+		});
+	const issued = await poll();
+	assert.equal(issued.status, 200);
+	const replay = await poll();
+	assert.equal(replay.status, 400);
+	assert.equal((await replay.json()).error, "invalid_transaction_id");
+	return issued;
 }
 
 async function issue(issuer, id) {
@@ -292,7 +318,11 @@ const external = await createIssuer(
 	{ jwks: { remoteUrl: `${baseURL}/keys`, keyPairConfig: { alg: "EdDSA" } } },
 	{
 		credentialClock: async () => credentialIat * 1000,
-		resolveCredentialExpiry: () => new Date(evidenceExpiry * 1000),
+		resolveClaims: () => ({ [credentialIssuanceContext]: "evidence" }),
+		resolveCredentialExpiry: ({ issuanceContext }) => {
+			assert.equal(issuanceContext, "evidence");
+			return new Date(evidenceExpiry * 1000);
+		},
 		getCredentialSigningKeys: () => [externalRow],
 		resolvePublishedJwks: ({ context }, signal) => {
 			assert.ok(signal instanceof AbortSignal);
@@ -332,6 +362,21 @@ const ordinaryJwt = await jwtVerify(
 	{ algorithms: ["EdDSA"], issuer: baseURL },
 );
 assert.notEqual(ordinaryJwt.protectedHeader.kid, externalRow.id);
+const deferred = await createIssuer(
+	[classical],
+	{},
+	{
+		deferredIssuance: { shouldDefer: () => true, intervalSeconds: 5 },
+	},
+);
+const deferredResponse = await requestCredential(deferred, classical.id, true);
+const { credentials } = await deferredResponse.json();
+await jwtVerify(
+	credentials[0].credential.split("~")[0],
+	createLocalJWKSet(await deferred.auth.api.getJwks()),
+	{ algorithms: ["EdDSA"], issuer: baseURL },
+);
+
 console.log(
-	"Loaded 4 packed plugins and verified 3 credentials, 1 status list, and 2 default JWTs, including one after external issuance. Checked the credential clock, publisher hooks, public JWKS quota, the resolver signal, and metadata-only algorithm discovery.",
+	"Loaded 4 packed plugins and verified 4 credentials, including one deferred credential, 1 status list, and 2 default JWTs. Checked the clock, issuance context, publisher hooks, public JWKS quota, the resolver signal, and metadata-only algorithm discovery.",
 );

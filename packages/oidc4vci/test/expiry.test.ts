@@ -8,6 +8,7 @@ import {
 	CONFIG_ID,
 	createIssuer,
 	createJwtProof,
+	createSecondaryStorage,
 	DEFERRED_URL,
 	readCredential,
 } from "./issuer";
@@ -334,109 +335,12 @@ describe.each(["immediate", "deferred"] as const)(
 		});
 
 		if (mode === "deferred") {
-			/** @see https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#name-deferred-credential-endpoin */
-			it.each(["vetoes", "throws"] as const)(
-				"keeps the transaction if the clock fails and a restore would %s",
-				async (failure) => {
-					let reads = 0;
-					const request = await prepareIssuance({
-						credentialClock() {
-							if (++reads === 4) {
-								return Promise.reject(new Error("test clock unavailable"));
-							}
-							return Date.now();
-						},
-					});
-					const { adapter, internalAdapter } =
-						await request.issuer.auth.$context;
-					const consume = vi.spyOn(internalAdapter, "consumeVerificationValue");
-					const restore = vi
-						.spyOn(internalAdapter, "createVerificationValue")
-						.mockImplementation(async () => {
-							if (failure === "vetoes") return null;
-							throw new Error("test storage unavailable");
-						});
-
-					const failed = await request.issue();
-					expect(failed.status).toBe(500);
-					expect(await failed.json()).toEqual(clockError);
-					expect(consume).not.toHaveBeenCalled();
-					expect(restore).not.toHaveBeenCalled();
-					expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
-
-					const retried = await request.issue();
-					expect(retried.status).toBe(200);
-					expect(readCredential(await retried.json())).toBeTypeOf("string");
-					expect(await adapter.count({ model: issuedCredentialModel })).toBe(1);
-				},
-			);
-
-			it.each(["vetoes", "throws"] as const)(
-				"rolls back a slow consume when a restore would %s",
-				async (failure) => {
-					const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
-					let reads = 0;
-					const request = await prepareIssuance({
-						credentialClock: () =>
-							++reads === 4 ? deadline - 2 : deadline - 10_000,
-						resolveCredentialExpiry: () => new Date(deadline),
-					});
-					const { adapter, internalAdapter } =
-						await request.issuer.auth.$context;
-					const consume =
-						internalAdapter.consumeVerificationValue.bind(internalAdapter);
-					const restore = vi
-						.spyOn(internalAdapter, "createVerificationValue")
-						.mockImplementation(async () => {
-							if (failure === "vetoes") return null;
-							throw new Error("test storage unavailable");
-						});
-					const commit = Promise.withResolvers<void>();
-					const deleted = Promise.withResolvers<void>();
-					vi.spyOn(
-						internalAdapter,
-						"consumeVerificationValue",
-					).mockImplementationOnce(async (identifier) => {
-						const consumed = await consume(identifier);
-						deleted.resolve();
-						await commit.promise;
-						return consumed;
-					});
-
-					vi.useFakeTimers({ toFake: ["performance"] });
-					try {
-						const poll = request.issue();
-						await Promise.race([deleted.promise, poll]);
-						vi.advanceTimersByTime(10);
-						commit.resolve();
-						const response = await poll;
-						expect(response.status).toBe(202);
-						expect(await response.json()).toEqual({
-							transaction_id: request.transactionId,
-							interval: 1,
-							error: "issuance_pending",
-						});
-						expect(restore).not.toHaveBeenCalled();
-						expect(await adapter.count({ model: issuedCredentialModel })).toBe(
-							0,
-						);
-						expect((await request.issue()).status).toBe(200);
-					} finally {
-						commit.resolve();
-						vi.useRealTimers();
-					}
-				},
-			);
 			it.each(["vetoes", "throws"] as const)(
 				"returns a JSON server error and leaves the transaction when consume %s",
 				async (failure) => {
 					const request = await prepareIssuance({});
-					const { adapter, internalAdapter } =
-						await request.issuer.auth.$context;
-					vi.spyOn(
-						internalAdapter,
-						"consumeVerificationValue",
-					).mockImplementationOnce(async () => {
+					const { adapter } = await request.issuer.auth.$context;
+					vi.spyOn(adapter, "consumeOne").mockImplementationOnce(async () => {
 						if (failure === "vetoes") return null;
 						throw new Error("test storage unavailable");
 					});
@@ -451,120 +355,76 @@ describe.each(["immediate", "deferred"] as const)(
 				},
 			);
 
-			it.each(["database", "secondary storage"] as const)(
-				"restores the original transaction after a slow %s commit without calling create hooks",
-				async (storage) => {
-					const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
-					const cached = new Map<string, string>();
-					let reads = 0;
-					const request = await prepareIssuance(
-						{
-							credentialClock: () =>
-								++reads === 4 ? deadline - 2 : deadline - 10_000,
-							resolveCredentialExpiry: () => new Date(deadline),
-						},
-						storage === "secondary storage"
-							? {
-									get: (key) => cached.get(key) ?? null,
-									set: (key, value) => {
-										cached.set(key, value);
-									},
-									delete: (key) => {
-										cached.delete(key);
-									},
-									getAndDelete: (key) => {
-										const value = cached.get(key);
-										cached.delete(key);
-										return value ?? null;
-									},
-									increment: (key) => {
-										const count = Number(cached.get(key) ?? 0) + 1;
-										cached.set(key, String(count));
-										return count;
-									},
-								}
-							: undefined,
+			it("restores the original cache-only transaction after a slow consume", async () => {
+				const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
+				let reads = 0;
+				const request = await prepareIssuance(
+					{
+						credentialClock: () =>
+							++reads === 4 ? deadline - 2 : deadline - 10_000,
+						resolveCredentialExpiry: () => new Date(deadline),
+					},
+					createSecondaryStorage(),
+				);
+				const { adapter, internalAdapter } = await request.issuer.auth.$context;
+				const committed = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const restore = vi
+					.spyOn(internalAdapter, "createVerificationValue")
+					.mockRejectedValue(new Error("test create hook unavailable"));
+				const consume =
+					internalAdapter.consumeVerificationValue.bind(internalAdapter);
+				let snapshot: Awaited<ReturnType<typeof consume>>;
+				let identifier: string;
+				vi.spyOn(
+					internalAdapter,
+					"consumeVerificationValue",
+				).mockImplementationOnce(async (key) => {
+					identifier = key;
+					snapshot = await consume(key);
+					committed.resolve();
+					await release.promise;
+					return snapshot;
+				});
+
+				vi.useFakeTimers({ toFake: ["performance"] });
+				const poll = request.issue();
+				try {
+					await Promise.race([committed.promise, poll]);
+					expect(snapshot!).not.toBeNull();
+					expect(
+						await internalAdapter.findVerificationValue(identifier!),
+					).toBeNull();
+
+					const pending = {
+						transaction_id: request.transactionId,
+						interval: 1,
+						error: "issuance_pending",
+					};
+					const racing = await request.issue();
+					expect(racing.status).toBe(202);
+					expect(await racing.json()).toEqual(pending);
+
+					vi.advanceTimersByTime(10);
+					release.resolve();
+					const response = await poll;
+					expect(response.status).toBe(202);
+					expect(await response.json()).toEqual(pending);
+					expect(restore).not.toHaveBeenCalled();
+					const restored = await internalAdapter.findVerificationValue(
+						identifier!,
 					);
-					const { adapter, internalAdapter } =
-						await request.issuer.auth.$context;
-					const committed = Promise.withResolvers<void>();
-					const release = Promise.withResolvers<void>();
-					const restore = vi
-						.spyOn(internalAdapter, "createVerificationValue")
-						.mockRejectedValue(new Error("test create hook unavailable"));
-					const consume =
-						internalAdapter.consumeVerificationValue.bind(internalAdapter);
-					let snapshot: Awaited<ReturnType<typeof consume>>;
-					let identifier: string;
-					vi.spyOn(
-						internalAdapter,
-						"consumeVerificationValue",
-					).mockImplementationOnce(async (key) => {
-						identifier = key;
-						snapshot = await consume(key);
-						if (storage === "secondary storage") {
-							committed.resolve();
-							await release.promise;
-						}
-						return snapshot;
-					});
-					if (storage === "database") {
-						const transact = adapter.transaction.bind(adapter);
-						vi.spyOn(adapter, "transaction").mockImplementation(
-							async (callback) => {
-								const result = await transact(callback);
-								if (snapshot === result) {
-									committed.resolve();
-									await release.promise;
-								}
-								return result;
-							},
-						);
-					}
-
-					vi.useFakeTimers({ toFake: ["performance"] });
-					const poll = request.issue();
-					try {
-						await Promise.race([committed.promise, poll]);
-						expect(snapshot!).not.toBeNull();
-						expect(
-							await internalAdapter.findVerificationValue(identifier!),
-						).toBeNull();
-
-						const pending = {
-							transaction_id: request.transactionId,
-							interval: 1,
-							error: "issuance_pending",
-						};
-						const racing = await request.issue();
-						expect(racing.status).toBe(202);
-						expect(await racing.json()).toEqual(pending);
-
-						vi.advanceTimersByTime(10);
-						release.resolve();
-						const response = await poll;
-						expect(response.status).toBe(202);
-						expect(await response.json()).toEqual(pending);
-						expect(restore).not.toHaveBeenCalled();
-						const restored = await internalAdapter.findVerificationValue(
-							identifier!,
-						);
-						expect(restored?.value).toBe(snapshot!.value);
-						expect(new Date(restored!.expiresAt)).toEqual(snapshot!.expiresAt);
-						expect(await adapter.count({ model: issuedCredentialModel })).toBe(
-							0,
-						);
-						expect((await request.issue()).status).toBe(200);
-						expect(await adapter.count({ model: issuedCredentialModel })).toBe(
-							1,
-						);
-					} finally {
-						release.resolve();
-						vi.useRealTimers();
-						await poll;
-					}
-				},
-			);
+					expect(restored?.value).toBe(snapshot!.value);
+					expect(new Date(restored!.expiresAt)).toEqual(snapshot!.expiresAt);
+					expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+					expect((await request.issue()).status).toBe(200);
+					expect(await adapter.count({ model: issuedCredentialModel })).toBe(1);
+				} finally {
+					release.resolve();
+					vi.useRealTimers();
+					await poll;
+				}
+			});
 		}
 
 		it("refuses expired evidence without recording an issued credential", async () => {

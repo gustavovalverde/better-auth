@@ -2,7 +2,6 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import type { JWSAlgorithms } from "better-auth/plugins/jwt";
 import type { Session, User } from "better-auth/types";
 import type { JSONWebKeySet, JWK } from "jose";
-import type { credentialIssuanceContext } from "./constants";
 
 export type Awaitable<T> = T | Promise<T>;
 
@@ -57,10 +56,7 @@ export type ResolveClaimsInput = {
 	requestedClaims?: RequestedClaim[] | null;
 };
 
-export type ResolveClaimsResult = Record<string, unknown> & {
-	/** Issuer-only evidence passed to `resolveCredentialExpiry`. */
-	[credentialIssuanceContext]?: unknown;
-};
+export type ResolveClaimsResult = Record<string | symbol, unknown>;
 
 export type StatusListOptions = {
 	listId: string;
@@ -321,7 +317,9 @@ export type Oidc4vciOptions = {
 	deferredIssuance?: {
 		/**
 		 * Decide whether to defer issuance for a given request.
-		 * If omitted, deferred issuance is disabled.
+		 * If omitted, deferred issuance is disabled. When provided, an
+		 * immediate request may also defer if a slow credential clock
+		 * reading leaves freshness uncertain.
 		 */
 		shouldDefer?: (input: {
 			credentialConfigurationId: string;
@@ -340,6 +338,7 @@ export type Oidc4vciOptions = {
 		}) => Awaitable<boolean>;
 		/**
 		 * Minimum wait time (seconds) to suggest to the wallet before polling.
+		 * Defaults to one second for a clock delay or an in-progress issuance.
 		 *
 		 * @default 3600
 		 */

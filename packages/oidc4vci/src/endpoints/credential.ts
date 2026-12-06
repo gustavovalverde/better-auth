@@ -376,15 +376,12 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				);
 			}
 
+			const requestedIdentifier =
+				typeof credentialIdentifier === "string"
+					? credentialIdentifier
+					: undefined;
 			const shouldDefer = options.deferredIssuance?.shouldDefer;
-			if (
-				typeof shouldDefer === "function" &&
-				(await shouldDefer({
-					credentialConfigurationId: cfg.id,
-					userId,
-					clientId,
-				}))
-			) {
+			const defer = async (defaultInterval: number) => {
 				const now = new Date();
 				const transactionId = crypto.randomUUID().replaceAll("-", "");
 				const identifier = await hashIssuerToken(
@@ -401,10 +398,7 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 								userId,
 								clientId,
 								credentialConfigurationId: cfg.id,
-								credentialIdentifier:
-									typeof credentialIdentifier === "string"
-										? credentialIdentifier
-										: undefined,
+								credentialIdentifier: requestedIdentifier,
 								jwk: binding.jwk,
 								extraCnf: binding.extraCnf,
 							}),
@@ -423,8 +417,19 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				ctx.setStatus(202);
 				return ctx.json({
 					transaction_id: transactionId,
-					interval: options.deferredIssuance?.intervalSeconds ?? 3600,
+					interval:
+						options.deferredIssuance?.intervalSeconds ?? defaultInterval,
 				});
+			};
+			if (
+				typeof shouldDefer === "function" &&
+				(await shouldDefer({
+					credentialConfigurationId: cfg.id,
+					userId,
+					clientId,
+				}))
+			) {
+				return defer(3600);
 			}
 
 			const credential = await issueCredential(ctx, options, {
@@ -432,12 +437,10 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				user,
 				binding,
 				authorizationDetails,
-				credentialIdentifier:
-					typeof credentialIdentifier === "string"
-						? credentialIdentifier
-						: undefined,
+				credentialIdentifier: requestedIdentifier,
 			});
 			if (credential === null) {
+				if (typeof shouldDefer === "function") return defer(1);
 				throw new APIError(
 					"SERVICE_UNAVAILABLE",
 					{

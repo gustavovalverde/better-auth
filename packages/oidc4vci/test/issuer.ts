@@ -114,6 +114,31 @@ export async function createJwtProof(input: {
 	return { proofJwt: await builder.sign(holder.privateKey), jwk, holder };
 }
 
+export function createSecondaryStorage(): NonNullable<
+	BetterAuthOptions["secondaryStorage"]
+> {
+	const cache = new Map<string, string>();
+	return {
+		get: (key) => cache.get(key) ?? null,
+		set: (key, value) => {
+			cache.set(key, value);
+		},
+		delete: (key) => {
+			cache.delete(key);
+		},
+		getAndDelete: (key) => {
+			const value = cache.get(key);
+			cache.delete(key);
+			return value ?? null;
+		},
+		increment: (key) => {
+			const count = Number(cache.get(key) ?? 0) + 1;
+			cache.set(key, String(count));
+			return count;
+		},
+	};
+}
+
 const PAIRWISE_SECRET = "test-pairwise-secret-key-32chars!!";
 
 export async function createIssuer(overrides?: {
@@ -121,6 +146,7 @@ export async function createIssuer(overrides?: {
 	trustedOrigins?: BetterAuthOptions["trustedOrigins"];
 	account?: BetterAuthOptions["account"];
 	secondaryStorage?: BetterAuthOptions["secondaryStorage"];
+	verification?: BetterAuthOptions["verification"];
 	accessTokenExpiresIn?: OAuthOptions<Scope[]>["accessTokenExpiresIn"];
 	dpop?: OAuthOptions["dpop"];
 	disableOAuthJwt?: boolean;
@@ -138,6 +164,7 @@ export async function createIssuer(overrides?: {
 		trustedOrigins: overrides?.trustedOrigins,
 		account: overrides?.account,
 		secondaryStorage: overrides?.secondaryStorage,
+		verification: overrides?.verification,
 		session: overrides?.secondaryStorage
 			? { storeSessionInDatabase: true }
 			: undefined,
