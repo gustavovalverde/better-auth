@@ -119,7 +119,6 @@ export async function createHaipServer(input?: {
 				grantTypes: ["authorization_code", "client_credentials", PRE_AUTH],
 				pushedAuthorizationRequests: { enabled: true, required: true },
 				dpop: input?.dpop ?? { signingAlgorithms: ["ES256"] },
-				silenceWarnings: { oauthAuthServerConfig: true, openidConfig: true },
 			}),
 			oidc4vci({
 				credentialConfigurations: [{ id: CONFIG_ID, vct: VCT }],

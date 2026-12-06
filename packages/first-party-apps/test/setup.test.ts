@@ -10,7 +10,6 @@ const provider = () =>
 	oauthProvider({
 		loginPage: "/login",
 		consentPage: "/consent",
-		silenceWarnings: { oauthAuthServerConfig: true, openidConfig: true },
 	});
 
 const method = (
@@ -65,10 +64,6 @@ describe("first-party apps - setup", () => {
 						loginPage: "/login",
 						consentPage: "/consent",
 						grantTypes: ["client_credentials"],
-						silenceWarnings: {
-							oauthAuthServerConfig: true,
-							openidConfig: true,
-						},
 					}),
 					fpa,
 				],

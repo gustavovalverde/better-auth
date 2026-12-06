@@ -1,5 +1,5 @@
 import type { AuthContext, BetterAuthOptions } from "@better-auth/core";
-import type { OAuthOptions } from "@better-auth/oauth-provider";
+import type { OAuthOptions, Scope } from "@better-auth/oauth-provider";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import type { JwtOptions } from "better-auth/plugins";
 import { jwt } from "better-auth/plugins/jwt";
@@ -115,7 +115,7 @@ export async function createJwtProof(input: {
 const PAIRWISE_SECRET = "test-pairwise-secret-key-32chars!!";
 
 export async function createIssuer(overrides?: {
-	accessTokenExpiresIn?: OAuthOptions["accessTokenExpiresIn"];
+	accessTokenExpiresIn?: OAuthOptions<Scope[]>["accessTokenExpiresIn"];
 	dpop?: OAuthOptions["dpop"];
 	jwt?: JwtOptions;
 	oidc4vci?: Partial<Oidc4vciOptions>;
@@ -141,10 +141,6 @@ export async function createIssuer(overrides?: {
 					"refresh_token",
 					PRE_AUTH_GRANT_TYPE,
 				],
-				silenceWarnings: {
-					oauthAuthServerConfig: true,
-					openidConfig: true,
-				},
 				...(overrides?.dpop ? { dpop: overrides.dpop } : {}),
 				...(overrides?.pairwise
 					? {

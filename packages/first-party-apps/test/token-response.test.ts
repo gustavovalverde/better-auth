@@ -126,7 +126,6 @@ describe("first-party apps - token response composition", () => {
 			loginPage: "/login",
 			consentPage: "/consent",
 			customTokenResponseFields: appFields,
-			silenceWarnings: { oauthAuthServerConfig: true, openidConfig: true },
 		});
 		const plugins = [
 			jwt({ jwt: { issuer: BASE_URL } }),
