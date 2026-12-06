@@ -117,6 +117,9 @@ export async function createJwtProof(input: {
 const PAIRWISE_SECRET = "test-pairwise-secret-key-32chars!!";
 
 export async function createIssuer(overrides?: {
+	baseURL?: BetterAuthOptions["baseURL"];
+	trustedOrigins?: BetterAuthOptions["trustedOrigins"];
+	account?: BetterAuthOptions["account"];
 	accessTokenExpiresIn?: OAuthOptions<Scope[]>["accessTokenExpiresIn"];
 	dpop?: OAuthOptions["dpop"];
 	disableOAuthJwt?: boolean;
@@ -130,7 +133,9 @@ export async function createIssuer(overrides?: {
 	pairwise?: boolean;
 }) {
 	const authOptions = {
-		baseURL: BASE_URL,
+		baseURL: overrides?.baseURL ?? BASE_URL,
+		trustedOrigins: overrides?.trustedOrigins,
+		account: overrides?.account,
 		rateLimit: overrides?.rateLimit,
 		disabledPaths: overrides?.disabledPaths,
 		advanced: {

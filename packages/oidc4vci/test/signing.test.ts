@@ -1,4 +1,10 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import {
+	defineRequestState,
+	hasRequestState,
+	tryGetCurrentAuthEndpointContext,
+} from "@better-auth/core/context";
+import { createAuthMiddleware } from "better-auth/api";
 import type { JWKOptions, Jwk, JwtOptions } from "better-auth/plugins/jwt";
 import { generateExportedKeyPair } from "better-auth/plugins/jwt";
 import type { JWK } from "jose";
@@ -17,6 +23,7 @@ import {
 	AUTH_BASE_URL,
 	BASE_URL,
 	CONFIG_ID,
+	CREDENTIAL_URL,
 	createIssuer,
 	createJwtProof,
 	readCredential,
@@ -441,6 +448,88 @@ it("keeps the public JWKS quota separate from signing lookups", async () => {
 	await jwtVerify(await status.text(), verify, { typ: "statuslist+jwt" });
 });
 
+it.each([
+	{ name: "static", baseURL: BASE_URL },
+	{
+		name: "dynamic",
+		baseURL: {
+			allowedHosts: ["localhost:3000", "*.example.com"],
+			fallback: BASE_URL,
+		},
+	},
+])(
+	"matches the public JWKS hook context with a $name base URL",
+	async ({ baseURL }) => {
+		const credentialState = defineRequestState(() => "anonymous");
+		const observe = vi.fn();
+		const jwksURL = `${AUTH_BASE_URL}/jwks`;
+		const issuer = await createIssuer({
+			baseURL,
+			disableOAuthJwt: true,
+			trustedOrigins: (request) =>
+				request?.url === CREDENTIAL_URL
+					? ["https://credential.example"]
+					: ["https://public.example"],
+			account: {
+				accountLinking: {
+					trustedProviders: (request) =>
+						request?.url === CREDENTIAL_URL ? ["github"] : ["google"],
+				},
+			},
+			plugins: [
+				{
+					id: "observe-jwks-context",
+					async onRequest(request, ctx) {
+						if (request.url === jwksURL) {
+							observe({
+								method: request.method,
+								headers: [...request.headers],
+								endpoint: tryGetCurrentAuthEndpointContext()?.path,
+								requestState: await hasRequestState(),
+								session: ctx.session,
+								trustedOrigins: ctx.trustedOrigins,
+								trustedProviders: ctx.trustedProviders,
+							});
+						}
+					},
+					hooks: {
+						before: [
+							{
+								matcher: (ctx) => ctx.path === "/oidc4vci/credential",
+								handler: createAuthMiddleware(async () => {
+									await credentialState.set("credential");
+								}),
+							},
+							{
+								matcher: (ctx) => ctx.path === "/jwks",
+								handler: createAuthMiddleware(async () => {
+									observe(await credentialState.get());
+								}),
+							},
+						],
+					},
+				},
+			],
+		});
+		const credential = await issue(issuer, CONFIG_ID);
+		const jwks = await issuer.customFetchImpl(jwksURL);
+		expect(jwks.status).toBe(200);
+		await jwtVerify(credential, createLocalJWKSet(await jwks.json()));
+		expect(observe.mock.calls).toHaveLength(4);
+		expect(observe.mock.calls.slice(0, 2)).toEqual(observe.mock.calls.slice(2));
+		expect(observe).toHaveBeenNthCalledWith(1, {
+			method: "GET",
+			headers: [],
+			endpoint: undefined,
+			requestState: false,
+			session: null,
+			trustedOrigins: expect.arrayContaining(["https://public.example"]),
+			trustedProviders: ["google"],
+		});
+		expect(observe).toHaveBeenNthCalledWith(2, "anonymous");
+	},
+);
+
 /** @see https://www.rfc-editor.org/rfc/rfc7515.html#section-5.2 */
 it("rejects credentials and status lists signed with a mismatched private key", async () => {
 	const { publicWebKey } = await generateExportedKeyPair();
@@ -512,6 +601,62 @@ it("aborts the built-in JWKS request when its publication hook stalls", async ()
 		vi.useRealTimers();
 	}
 });
+
+it.each(["while reading", "before headers"])(
+	"cancels the built-in JWKS body when the lookup times out %s",
+	async (phase) => {
+		const jwksRequest = Promise.withResolvers<Request>();
+		const releaseHeaders = Promise.withResolvers<void>();
+		const cancel = vi.fn();
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode('{"keys":'));
+			},
+			cancel,
+		});
+		const issuer = await createIssuer({
+			disableOAuthJwt: true,
+			plugins: [
+				{
+					id: "stream-jwks",
+					async onRequest(request) {
+						if (request.url === `${AUTH_BASE_URL}/jwks`) {
+							jwksRequest.resolve(request);
+							if (phase === "before headers") await releaseHeaders.promise;
+							return { response: new Response(stream) };
+						}
+					},
+				},
+			],
+		});
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const response = issuer.customFetchImpl(
+				`${AUTH_BASE_URL}/oidc4vci/status-list`,
+			);
+			const request = await jwksRequest.promise;
+			if (phase === "while reading") {
+				await vi.waitFor(() => expect(stream.locked).toBe(true));
+			}
+			await vi.advanceTimersByTimeAsync(5_000);
+			const res = await response;
+			expect(res.status).toBe(500);
+			expect(await res.json()).toMatchObject({
+				message:
+					"credential signing key is not available in the published JWKS",
+			});
+			expect(request.signal.aborted).toBe(true);
+			releaseHeaders.resolve();
+			await vi.waitFor(() => {
+				expect(cancel).toHaveBeenCalledExactlyOnceWith(request.signal.reason);
+				expect(stream.locked).toBe(false);
+			});
+		} finally {
+			releaseHeaders.resolve();
+			vi.useRealTimers();
+		}
+	},
+);
 
 it("times out a stalled JWKS lookup and removes the status entry", async () => {
 	const key = await generateExportedKeyPair();
