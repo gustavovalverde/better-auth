@@ -4,7 +4,7 @@ import {
 	sensitiveSessionMiddleware,
 } from "better-auth/api";
 import * as z from "zod";
-import { buildStatusListJwt } from "../status-list";
+import { buildStatusListJwt, PROVISIONAL_STATUS } from "../status-list";
 import type { Oidc4vciOptions } from "../types";
 import { resolveStatusListOptions } from "../utils/resolvers";
 
@@ -69,7 +69,10 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 				status: number;
 			}>({
 				model: "oidc4vciIssuedCredential",
-				where: [{ field: "id", value: credentialId }],
+				where: [
+					{ field: "id", value: credentialId },
+					{ field: "status", operator: "ne", value: PROVISIONAL_STATUS },
+				],
 			});
 			if (!credential) {
 				throw new APIError("NOT_FOUND");

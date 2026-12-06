@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { APIError, isAPIError } from "better-auth/api";
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import type { User } from "better-auth/types";
@@ -8,7 +9,7 @@ import {
 	DEFAULT_MAX_VALID_CREDENTIALS_PER_USER,
 } from "./constants";
 import { throwOidc4vciCredentialError, withCredentialStorage } from "./error";
-import { createStatusListEntry } from "./status-list";
+import { createStatusListEntry, PROVISIONAL_STATUS } from "./status-list";
 import type {
 	CredentialConfiguration,
 	Oidc4vciCredentialFormat,
@@ -58,7 +59,10 @@ export async function issueCredential(
 		binding: HolderBinding;
 		authorizationDetails: Record<string, unknown>[];
 		credentialIdentifier?: string;
-		completeIssuance?: (isFresh: () => boolean) => Promise<boolean>;
+		completeIssuance?: (
+			isFresh: () => boolean,
+			finalize: () => Promise<void>,
+		) => Promise<boolean>;
 	},
 ) {
 	const { cfg, user, binding } = input;
@@ -139,8 +143,31 @@ export async function issueCredential(
 			},
 		});
 		const isFresh = await assertFutureCredentialExpiry(options, exp);
-		if (input.completeIssuance && !(await input.completeIssuance(isFresh))) {
-			throw issuancePending;
+		const finalize = async () => {
+			await assertCredentialQuota(ctx, options, { userId: user.id, cfg });
+			const adapter = await getCurrentAdapter(ctx.context.adapter);
+			const updated = await withCredentialStorage(() =>
+				adapter.updateMany({
+					model: "oidc4vciIssuedCredential",
+					where: [
+						{ field: "id", value: entry.id },
+						{ field: "status", value: PROVISIONAL_STATUS },
+					],
+					update: { status: 0 },
+				}),
+			);
+			if (updated !== 1) {
+				throw new APIError("INTERNAL_SERVER_ERROR", {
+					error: "server_error",
+					error_description: "could not finalize the credential status entry",
+				});
+			}
+		};
+		if (input.completeIssuance) {
+			if (!(await input.completeIssuance(isFresh, finalize)))
+				throw issuancePending;
+		} else {
+			await finalize();
 		}
 		return credential;
 	} catch (error) {
@@ -172,8 +199,9 @@ async function assertCredentialQuota(
 	const issuedSince = new Date(
 		Date.now() - credentialLifetimeSeconds(options) * 1000,
 	);
+	const adapter = await getCurrentAdapter(ctx.context.adapter);
 	const valid = await withCredentialStorage(() =>
-		ctx.context.adapter.count({
+		adapter.count({
 			model: "oidc4vciIssuedCredential",
 			where: [
 				{ field: "userId", value: input.userId },

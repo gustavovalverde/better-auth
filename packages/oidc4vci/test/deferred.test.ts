@@ -1,4 +1,5 @@
 import { oauthProvider } from "@better-auth/oauth-provider";
+import type { BetterAuthOptions } from "better-auth";
 import { betterAuth } from "better-auth";
 import { base64url, exportJWK, generateKeyPair, jwtVerify } from "jose";
 import { describe, expect, it, vi } from "vitest";
@@ -184,6 +185,7 @@ it("allows retry after a signer failure and releases only one credential to conc
 async function startDeferred(
 	options?: Partial<Oidc4vciOptions>,
 	storage: "database" | "database and cache" | "cache only" = "database",
+	databaseHooks?: BetterAuthOptions["databaseHooks"],
 ) {
 	const oidc4vciOptions = {
 		credentialConfigurations: [{ id: CONFIG_ID, vct: "urn:example:kyc:v1" }],
@@ -192,6 +194,7 @@ async function startDeferred(
 	};
 	const issuer = await createIssuer({
 		oidc4vci: oidc4vciOptions,
+		databaseHooks,
 		secondaryStorage:
 			storage === "database" ? undefined : createSecondaryStorage(),
 		verification: {
@@ -265,10 +268,12 @@ it.each(["returns null", "throws"] as const)(
 );
 
 it.each(["database", "database and cache"] as const)(
-	"recovers an expired lease across issuer instances using %s and fences the old owner",
+	"recovers an expired lease at quota one using %s and fences the old owner",
 	async (storage) => {
 		const signing = Promise.withResolvers<void>();
 		const finishSigning = Promise.withResolvers<void>();
+		const successorSigning = Promise.withResolvers<void>();
+		const finishSuccessor = Promise.withResolvers<void>();
 		const resolveCredentialHeaders = vi
 			.fn<NonNullable<Oidc4vciOptions["resolveCredentialHeaders"]>>()
 			.mockImplementationOnce(async () => {
@@ -276,40 +281,67 @@ it.each(["database", "database and cache"] as const)(
 				await finishSigning.promise;
 				return {};
 			})
-			.mockReturnValue({});
+			.mockImplementationOnce(async () => {
+				successorSigning.resolve();
+				await finishSuccessor.promise;
+				return {};
+			});
 		const { adapter, poll, pollSecond, transaction_id } = await startDeferred(
 			{
+				maxValidCredentialsPerUser: 1,
 				resolveCredentialHeaders,
 			},
 			storage,
 		);
 		const first = poll();
+		let successor: Promise<Response> | undefined;
 		try {
 			await Promise.race([signing.promise, first]);
 			const busy = await pollSecond();
 			expect(busy.status).toBe(202);
 			expect(await busy.json()).toMatchObject({ transaction_id, interval: 1 });
 			expect(resolveCredentialHeaders).toHaveBeenCalledOnce();
+			expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(
+				1,
+			);
 
-			// Move beyond the lease without expiring the transaction or access token.
 			vi.useFakeTimers({ toFake: ["Date"] });
 			vi.setSystemTime(Date.now() + 61_000);
-			const polls = await Promise.all([pollSecond(), pollSecond()]);
-			expect(polls.filter(({ status }) => status === 200)).toHaveLength(1);
-			expect(
-				polls.every(({ status }) => [200, 202, 400].includes(status)),
-			).toBe(true);
-		} finally {
+			successor = pollSecond();
+			await Promise.race([successorSigning.promise, successor]);
+			expect(resolveCredentialHeaders).toHaveBeenCalledTimes(2);
+			// A paused signer leaves the same provisional row a crash would leave.
+			expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(
+				2,
+			);
+
 			finishSigning.resolve();
 			const stale = await first;
-			vi.useRealTimers();
-			expect(stale.status).toBe(400);
-			expect(await stale.json()).toMatchObject({
+			expect(stale.status).toBe(202);
+			expect(await stale.json()).toEqual({
+				transaction_id,
+				interval: 1,
+				error: "issuance_pending",
+			});
+
+			finishSuccessor.resolve();
+			const issued = await successor;
+			expect(issued.status).toBe(200);
+			expect(readCredential(await issued.json())).toBeTypeOf("string");
+			expect(
+				await adapter.findMany({ model: "oidc4vciIssuedCredential" }),
+			).toMatchObject([{ status: 0 }]);
+			const replay = await poll();
+			expect(replay.status).toBe(400);
+			expect(await replay.json()).toMatchObject({
 				error: "invalid_transaction_id",
 			});
+		} finally {
+			finishSigning.resolve();
+			finishSuccessor.resolve();
+			await Promise.allSettled([first, successor]);
+			vi.useRealTimers();
 		}
-		expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(1);
-		expect((await poll()).status).toBe(400);
 	},
 );
 
@@ -341,6 +373,105 @@ it.each(["database", "cache only"] as const)(
 		}
 	},
 );
+
+it.each([
+	["database", true],
+	["database and cache", true],
+	["database", false],
+] as const)(
+	"runs delete hooks once per completion and respects a veto using %s (transaction: %s)",
+	async (storage, transactional) => {
+		const before = vi.fn(async (_value: unknown) => false);
+		const after = vi.fn(async (_value: unknown) => {});
+		const update = vi.fn(async () => {});
+		const { adapter, poll, pollSecond } = await startDeferred(
+			undefined,
+			storage,
+			{
+				verification: {
+					delete: {
+						before: async (value, ctx) =>
+							ctx?.path === "/oidc4vci/credential/deferred"
+								? before(value)
+								: undefined,
+						after: async (value, ctx) => {
+							if (ctx?.path === "/oidc4vci/credential/deferred")
+								await after(value);
+						},
+					},
+					update: { before: update, after: update },
+				},
+			},
+		);
+		if (!transactional) {
+			vi.spyOn(adapter, "transaction").mockImplementation((fn) => fn(adapter));
+		}
+		const refused = await poll();
+		expect(refused.status).toBe(500);
+		expect(await refused.json()).toMatchObject({ error: "server_error" });
+		expect(before).toHaveBeenCalledOnce();
+		expect(after).not.toHaveBeenCalled();
+		expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
+
+		before.mockClear().mockResolvedValue(true);
+		const issued = await pollSecond();
+		expect(issued.status).toBe(200);
+		expect(readCredential(await issued.json())).toBeTypeOf("string");
+		expect(before).toHaveBeenCalledOnce();
+		expect(after).toHaveBeenCalledExactlyOnceWith(before.mock.calls[0]![0]);
+		expect(update).not.toHaveBeenCalled();
+		expect((await poll()).status).toBe(400);
+	},
+);
+
+it.each(["database", "cache only"] as const)(
+	"rejects an expired transaction after isReady resolves false using %s",
+	async (storage) => {
+		const isReady = vi.fn(async () => {
+			vi.setSystemTime(Date.now() + 31_000);
+			return false;
+		});
+		const { poll } = await startDeferred(
+			{
+				deferredIssuance: {
+					shouldDefer: () => true,
+					transactionExpiresInSeconds: 30,
+					isReady,
+				},
+			},
+			storage,
+		);
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			const expired = await poll();
+			expect(isReady).toHaveBeenCalledOnce();
+			expect(expired.status).toBe(400);
+			expect(await expired.json()).toMatchObject({
+				error: "invalid_transaction_id",
+			});
+		} finally {
+			vi.useRealTimers();
+		}
+	},
+);
+
+it("lets a signer finish after the lease expires when it still owns the claim", async () => {
+	const resolveCredentialHeaders = vi.fn(() => {
+		vi.setSystemTime(Date.now() + 61_000);
+		return {};
+	});
+	const { poll } = await startDeferred({ resolveCredentialHeaders });
+	vi.useFakeTimers({ toFake: ["Date"] });
+	try {
+		const issued = await poll();
+		expect(resolveCredentialHeaders).toHaveBeenCalledOnce();
+		expect(issued.status).toBe(200);
+		expect(readCredential(await issued.json())).toBeTypeOf("string");
+		expect((await poll()).status).toBe(400);
+	} finally {
+		vi.useRealTimers();
+	}
+});
 
 it("retains the approved record when the lease release fails after a clock delay", async () => {
 	const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;

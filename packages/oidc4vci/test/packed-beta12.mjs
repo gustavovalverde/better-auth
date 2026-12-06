@@ -59,6 +59,7 @@ async function createIssuer(
 	jwtOptions = {},
 	credentialOptions = {},
 	plugins = [],
+	extraOptions = {},
 ) {
 	const options = {
 		baseURL,
@@ -69,6 +70,7 @@ async function createIssuer(
 			enabled: true,
 			customRules: { "/jwks": { window: 10, max: 2 } },
 		},
+		...extraOptions,
 		plugins: [
 			jwt({
 				disableSettingJwtHeader: true,
@@ -181,6 +183,9 @@ async function requestCredential(
 			headers: authorization,
 			body: JSON.stringify({ transaction_id }),
 		});
+	const vetoed = await poll();
+	assert.equal(vetoed.status, 500);
+	assert.equal((await vetoed.json()).error, "server_error");
 	const issued = await poll();
 	assert.equal(issued.status, 200);
 	const replay = await poll();
@@ -362,14 +367,35 @@ const ordinaryJwt = await jwtVerify(
 	{ algorithms: ["EdDSA"], issuer: baseURL },
 );
 assert.notEqual(ordinaryJwt.protectedHeader.kid, externalRow.id);
+let deleteBefore = 0;
+let deleteAfter = 0;
 const deferred = await createIssuer(
 	[classical],
 	{},
 	{
 		deferredIssuance: { shouldDefer: () => true, intervalSeconds: 5 },
 	},
+	[],
+	{
+		databaseHooks: {
+			verification: {
+				delete: {
+					async before(_verification, ctx) {
+						if (ctx?.path === "/oidc4vci/credential/deferred") {
+							return ++deleteBefore > 1;
+						}
+					},
+					async after(_verification, ctx) {
+						if (ctx?.path === "/oidc4vci/credential/deferred") deleteAfter++;
+					},
+				},
+			},
+		},
+	},
 );
 const deferredResponse = await requestCredential(deferred, classical.id, true);
+assert.equal(deleteBefore, 2);
+assert.equal(deleteAfter, 1);
 const { credentials } = await deferredResponse.json();
 await jwtVerify(
 	credentials[0].credential.split("~")[0],
@@ -378,5 +404,5 @@ await jwtVerify(
 );
 
 console.log(
-	"Loaded 4 packed plugins and verified 4 credentials, including one deferred credential, 1 status list, and 2 default JWTs. Checked the clock, issuance context, publisher hooks, public JWKS quota, the resolver signal, and metadata-only algorithm discovery.",
+	"Loaded 4 packed plugins and verified 4 credentials, including one deferred credential, 1 status list, and 2 default JWTs. Checked the clock, issuance context, publisher hooks, verification delete veto, public JWKS quota, the resolver signal, and metadata-only algorithm discovery.",
 );

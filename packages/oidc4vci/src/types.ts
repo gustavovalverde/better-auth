@@ -235,10 +235,9 @@ export type Oidc4vciOptions = {
 	}) => Awaitable<Date>;
 	/**
 	 * Most valid credentials of one configuration a user may hold. A
-	 * credential counts until it is revoked or `credentialExpiresInSeconds`
-	 * after its issuance, and a credential request beyond the limit is refused
-	 * with `credential_request_denied`. This bounds the status list entries
-	 * and records one user can create.
+	 * credential counts after issuance completes and until it is revoked or
+	 * `credentialExpiresInSeconds` has passed. A credential request beyond
+	 * the limit is refused with `credential_request_denied`.
 	 *
 	 * @default 100
 	 */

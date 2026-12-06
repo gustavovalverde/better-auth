@@ -147,6 +147,7 @@ export async function createIssuer(overrides?: {
 	account?: BetterAuthOptions["account"];
 	secondaryStorage?: BetterAuthOptions["secondaryStorage"];
 	verification?: BetterAuthOptions["verification"];
+	databaseHooks?: BetterAuthOptions["databaseHooks"];
 	accessTokenExpiresIn?: OAuthOptions<Scope[]>["accessTokenExpiresIn"];
 	dpop?: OAuthOptions["dpop"];
 	disableOAuthJwt?: boolean;
@@ -165,6 +166,7 @@ export async function createIssuer(overrides?: {
 		account: overrides?.account,
 		secondaryStorage: overrides?.secondaryStorage,
 		verification: overrides?.verification,
+		databaseHooks: overrides?.databaseHooks,
 		session: overrides?.secondaryStorage
 			? { storeSessionInDatabase: true }
 			: undefined,

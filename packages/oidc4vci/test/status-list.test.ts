@@ -2,6 +2,7 @@ import { getListFromStatusListJWT } from "@owf/token-status-list";
 import { base64url, decodeJwt, exportJWK, generateKeyPair } from "jose";
 import { describe, expect, it, vi } from "vitest";
 import { oidc4vci } from "../src";
+import { PROVISIONAL_STATUS } from "../src/status-list";
 import {
 	AUTH_BASE_URL,
 	BASE_URL,
@@ -162,6 +163,53 @@ describe("oidc4vci - valid credentials per user", async () => {
 });
 
 describe("oidc4vci - status list entries", () => {
+	it("keeps an abandoned reservation out of the quota and published status changes", async () => {
+		const issuer = await createIssuer({
+			oidc4vci: { maxValidCredentialsPerUser: 1 },
+		});
+		const { tokens, user, headers } = await issuer.issueAccessToken();
+		const { adapter } = await issuer.auth.$context;
+		const model = "oidc4vciIssuedCredential";
+		const reserved = await adapter.create<
+			Record<string, unknown>,
+			{ id: string }
+		>({
+			model,
+			data: {
+				userId: user.id,
+				credentialConfigurationId: CONFIG_ID,
+				format: "dc+sd-jwt",
+				statusListId: "default",
+				statusListIndex: 0,
+				status: PROVISIONAL_STATUS,
+				createdAt: new Date(),
+			},
+		});
+		const list = await fetchStatusList(issuer);
+		expect(list.getStatus(0)).toBe(0);
+		await expect(
+			issuer.auth.api.updateCredentialStatus({
+				headers,
+				body: { credential_id: reserved.id, status: 1 },
+			}),
+		).rejects.toMatchObject({ status: "NOT_FOUND" });
+
+		const { proofJwt } = await createJwtProof({ nonce: await issuer.nonce() });
+		const issued = await issuer.requestCredential({
+			accessToken: tokens.access_token,
+			body: {
+				credential_configuration_id: CONFIG_ID,
+				proofs: { jwt: [proofJwt] },
+			},
+		});
+		expect(await statusIndex(issued)).toBeGreaterThan(0);
+		const records = await adapter.findMany<{ status: number }>({ model });
+		expect(records.map(({ status }) => status).sort()).toEqual([
+			PROVISIONAL_STATUS,
+			0,
+		]);
+	});
+
 	it.each(["wrong-key", "malformed"] as const)(
 		"releases the entry when the custom signer returns a %s signature",
 		async (kind) => {

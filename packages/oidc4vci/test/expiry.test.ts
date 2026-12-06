@@ -1,4 +1,5 @@
 import type { BetterAuthOptions } from "@better-auth/core";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { createLocalJWKSet, jwtVerify } from "jose";
 import { describe, expect, it, vi } from "vitest";
 import type { Oidc4vciOptions } from "../src";
@@ -335,13 +336,17 @@ describe.each(["immediate", "deferred"] as const)(
 		});
 
 		if (mode === "deferred") {
-			it.each(["vetoes", "throws"] as const)(
+			it.each(["returns null", "throws"] as const)(
 				"returns a JSON server error and leaves the transaction when consume %s",
 				async (failure) => {
 					const request = await prepareIssuance({});
-					const { adapter } = await request.issuer.auth.$context;
-					vi.spyOn(adapter, "consumeOne").mockImplementationOnce(async () => {
-						if (failure === "vetoes") return null;
+					const { adapter, internalAdapter } =
+						await request.issuer.auth.$context;
+					vi.spyOn(
+						internalAdapter,
+						"consumeVerificationValue",
+					).mockImplementationOnce(async () => {
+						if (failure === "returns null") return null;
 						throw new Error("test storage unavailable");
 					});
 
@@ -354,6 +359,36 @@ describe.each(["immediate", "deferred"] as const)(
 					expect((await request.issue()).status).toBe(200);
 				},
 			);
+
+			it("rolls back the database consume if writing the finalized status fails", async () => {
+				const request = await prepareIssuance({});
+				const { adapter, internalAdapter } = await request.issuer.auth.$context;
+				const consume =
+					internalAdapter.consumeVerificationValue.bind(internalAdapter);
+				vi.spyOn(
+					internalAdapter,
+					"consumeVerificationValue",
+				).mockImplementationOnce(async (identifier) => {
+					const consumed = await consume(identifier);
+					expect(consumed).not.toBeNull();
+					const txAdapter = await getCurrentAdapter(adapter);
+					const updateMany = txAdapter.updateMany.bind(txAdapter);
+					vi.spyOn(txAdapter, "updateMany").mockImplementation(
+						async (query) => {
+							if (query.model === issuedCredentialModel)
+								throw new Error("test status write failed");
+							return updateMany(query);
+						},
+					);
+					return consumed;
+				});
+
+				const refused = await request.issue();
+				expect(refused.status).toBe(500);
+				expect(await refused.json()).toMatchObject({ error: "server_error" });
+				expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+				expect((await request.issue()).status).toBe(200);
+			});
 
 			it("restores the original cache-only transaction after a slow consume", async () => {
 				const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
@@ -471,7 +506,7 @@ describe.each(["immediate", "deferred"] as const)(
 								{ field: "statusListIndex", value: statusListIndex },
 							],
 						});
-						expect(allocated?.status).toBe(0);
+						expect(allocated?.status).toBeLessThan(0);
 						expect(issuanceContext).toBe(snapshot);
 						return issuanceContext === evidence
 							? defaultExpiresAt

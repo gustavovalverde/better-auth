@@ -1,4 +1,8 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import {
+	getCurrentAdapter,
+	runWithTransaction,
+} from "@better-auth/core/context";
 import type { SecondaryStorage } from "@better-auth/core/db";
 import { APIError, createAuthEndpoint } from "better-auth/api";
 import type { Verification } from "better-auth/types";
@@ -29,6 +33,7 @@ type DeferredValue = {
 	jwk?: JWK;
 	extraCnf?: Record<string, unknown>;
 	lease?: { token: string; expiresAt: number };
+	completing?: true;
 };
 
 function invalidTransaction(description = "invalid transaction_id"): never {
@@ -57,7 +62,8 @@ async function findDeferredTransaction(
 		return verification;
 	}
 	// The cached copy locates the stored identifier, but cannot report claims or deletions.
-	const [stored] = await adapter.findMany<Verification>({
+	const currentAdapter = await getCurrentAdapter(adapter);
+	const [stored] = await currentAdapter.findMany<Verification>({
 		model: "verification",
 		where: [{ field: "identifier", value: verification.identifier }],
 		sortBy: { field: "createdAt", direction: "desc" },
@@ -234,18 +240,19 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 
 			if (
 				(cacheOnly && inFlight.has(identifier)) ||
+				value.completing ||
 				(value.lease && value.lease.expiresAt > Date.now())
 			)
 				return pending(true);
-			if (
-				typeof options.deferredIssuance?.isReady === "function" &&
-				!(await options.deferredIssuance.isReady({
+			if (typeof options.deferredIssuance?.isReady === "function") {
+				const ready = await options.deferredIssuance.isReady({
 					credentialConfigurationId: cfg.id,
 					userId,
 					clientId,
-				}))
-			) {
-				return pending(false);
+				});
+				if (!isLive(verification))
+					invalidTransaction("invalid or expired transaction_id");
+				if (!ready) return pending(false);
 			}
 
 			const lease = {
@@ -257,6 +264,11 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				? JSON.stringify(approved)
 				: verification.value;
 			const claimedValue = JSON.stringify({ ...approved, lease });
+			const completingValue = JSON.stringify({
+				...approved,
+				lease,
+				completing: true,
+			});
 			const owned = leaseGuard(verification.id, claimedValue);
 			if (cacheOnly) {
 				if (inFlight.has(identifier)) return pending(true);
@@ -301,42 +313,73 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 					binding: { jwk: value.jwk, extraCnf: value.extraCnf },
 					authorizationDetails,
 					credentialIdentifier: value.credentialIdentifier,
-					completeIssuance: async (isFresh) => {
-						if (cacheOnly)
-							return consumeCachedTransaction(
-								ctx,
-								cacheOnly,
-								identifier,
-								isFresh,
-							);
+					completeIssuance: async (isFresh, finalize) => {
+						if (cacheOnly) {
+							if (
+								!(await consumeCachedTransaction(
+									ctx,
+									cacheOnly,
+									identifier,
+									isFresh,
+								))
+							)
+								return false;
+							await finalize();
+							return true;
+						}
 						if (!isFresh()) return false;
-						const now = Date.now();
-						if (now < lease.expiresAt) {
-							completed = !!(await withCredentialStorage(() =>
-								adapter.consumeOne<Verification>({
+						completed = await runWithTransaction(adapter, async () => {
+							const txAdapter = await getCurrentAdapter(adapter);
+							// Only the owner can freeze the lease. Once frozen, no poll can
+							// take over while the internal adapter runs the delete hooks.
+							const completing = await withCredentialStorage(() =>
+								txAdapter.incrementOne<Verification>({
 									model: "verification",
 									where: [
 										...owned,
-										{
-											field: "expiresAt",
-											operator: "gt",
-											value: new Date(now),
-										},
+										{ field: "expiresAt", operator: "gt", value: new Date() },
 									],
+									increment: {},
+									set: { value: completingValue },
 								}),
-							));
-							if (completed) return true;
-						}
-						const current = await lookup();
-						if (!isLive(current))
-							invalidTransaction("invalid or expired transaction_id");
-						if (now < lease.expiresAt && current.value === claimedValue) {
-							throw new APIError("INTERNAL_SERVER_ERROR", {
-								error: "server_error",
-								error_description: "could not consume the deferred transaction",
-							});
-						}
-						return false;
+							);
+							if (completing?.value !== completingValue) {
+								const current = await lookup();
+								if (!isLive(current))
+									invalidTransaction("invalid or expired transaction_id");
+								if (current.value === claimedValue) {
+									throw new APIError("INTERNAL_SERVER_ERROR", {
+										error: "server_error",
+										error_description:
+											"could not complete the deferred transaction",
+									});
+								}
+								return false;
+							}
+							if (!isLive(verification))
+								invalidTransaction("invalid or expired transaction_id");
+							if (!isFresh()) return false;
+							const consumed = await withCredentialStorage(() =>
+								internalAdapter.consumeVerificationValue(identifier),
+							);
+							if (!consumed) {
+								if (!isLive(verification))
+									invalidTransaction("invalid or expired transaction_id");
+								throw new APIError("INTERNAL_SERVER_ERROR", {
+									error: "server_error",
+									error_description:
+										"could not consume the deferred transaction",
+								});
+							}
+							if (
+								consumed.id !== verification.id ||
+								consumed.value !== completingValue
+							)
+								invalidTransaction();
+							await finalize();
+							return true;
+						});
+						return completed;
 					},
 				});
 				if (credential !== null)
@@ -351,7 +394,14 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 					await withCredentialStorage(() =>
 						adapter.incrementOne({
 							model: "verification",
-							where: owned,
+							where: [
+								{ field: "id", value: verification.id },
+								{
+									field: "value",
+									operator: "in",
+									value: [claimedValue, completingValue],
+								},
+							],
 							increment: {},
 							set: { value: approvedValue },
 						}),

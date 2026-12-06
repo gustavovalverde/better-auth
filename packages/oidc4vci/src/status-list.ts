@@ -17,6 +17,7 @@ import {
 
 const ISSUED_CREDENTIAL_MODEL = "oidc4vciIssuedCredential";
 const ENTRY_PAGE_SIZE = 1000;
+export const PROVISIONAL_STATUS = -1;
 
 type StatusEntry = { statusListIndex: number; status: number };
 
@@ -85,7 +86,7 @@ async function isIndexAllocated(
 }
 
 /**
- * Records an issued credential at a random free index of a status list and
+ * Reserves a random free index of a status list for a credential and
  * returns the record. HAIP 1.0 §6.1 requires a unique, unpredictable index,
  * so the index is drawn at random; the unique (list, index) index refuses a
  * second record for one entry, which would let revoking one credential
@@ -113,7 +114,7 @@ export async function createStatusListEntry(
 					...data,
 					statusListId,
 					statusListIndex: index,
-					status: 0,
+					status: PROVISIONAL_STATUS,
 					createdAt: new Date(),
 				},
 			});
@@ -141,7 +142,7 @@ export async function createStatusListEntry(
 }
 
 /**
- * The entries of a list whose status is not valid. Adapters cap an unbounded
+ * The published status changes for a list. Adapters cap an unbounded
  * `findMany`, so the entries are read in pages.
  */
 async function findChangedEntries(
@@ -154,7 +155,7 @@ async function findChangedEntries(
 			model: ISSUED_CREDENTIAL_MODEL,
 			where: [
 				{ field: "statusListId", value: listId },
-				{ field: "status", operator: "ne", value: 0 },
+				{ field: "status", operator: "gt", value: 0 },
 			],
 			sortBy: { field: "statusListIndex", direction: "asc" },
 			limit: ENTRY_PAGE_SIZE,
