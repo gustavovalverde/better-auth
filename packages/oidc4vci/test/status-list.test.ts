@@ -1,9 +1,10 @@
 import { getListFromStatusListJWT } from "@owf/token-status-list";
-import { base64url, decodeJwt, generateKeyPair } from "jose";
-import { describe, expect, it } from "vitest";
+import { base64url, decodeJwt, exportJWK, generateKeyPair } from "jose";
+import { describe, expect, it, vi } from "vitest";
 import { oidc4vci } from "../src";
 import {
 	AUTH_BASE_URL,
+	BASE_URL,
 	CONFIG_ID,
 	createIssuer,
 	createJwtProof,
@@ -160,33 +161,57 @@ describe("oidc4vci - valid credentials per user", async () => {
 	});
 });
 
-describe("oidc4vci - status list entries", async () => {
-	const wrongKey = await generateKeyPair("EdDSA");
-	const issuer = await createIssuer({
-		oidc4vci: {
-			credentialSigner: async (data) => {
+describe("oidc4vci - status list entries", () => {
+	it.each(["wrong-key", "malformed"] as const)(
+		"releases the entry when the custom signer returns a %s signature",
+		async (kind) => {
+			const [selectedKey, wrongKey] = await Promise.all([
+				generateKeyPair("EdDSA"),
+				generateKeyPair("EdDSA"),
+			]);
+			const credentialSigner = vi.fn(async (data: string) => {
+				if (kind === "malformed") return "garbage";
 				const signature = await crypto.subtle.sign(
 					"Ed25519",
 					wrongKey.privateKey,
 					new TextEncoder().encode(data),
 				);
 				return base64url.encode(new Uint8Array(signature));
-			},
+			});
+			const issuer = await createIssuer({
+				disableOAuthJwt: true,
+				jwt: {
+					disableSettingJwtHeader: true,
+					jwt: { issuer: BASE_URL },
+					adapter: {
+						getJwks: async () => [
+							{
+								id: "external-1",
+								alg: "EdDSA",
+								publicKey: JSON.stringify(
+									await exportJWK(selectedKey.publicKey),
+								),
+								privateKey: "signer-slot-1",
+								createdAt: new Date(),
+							},
+						],
+					},
+				},
+				oidc4vci: { credentialSigner },
+			});
+			const request = await prepareRequest(issuer);
+			const res = await request.send();
+			expect(res.status).toBe(500);
+			expect(credentialSigner).toHaveBeenCalledTimes(1);
+
+			const { adapter } = await issuer.auth.$context;
+			const records = await adapter.findMany({
+				model: "oidc4vciIssuedCredential",
+				where: [{ field: "userId", value: request.user.id }],
+			});
+			expect(records).toHaveLength(0);
 		},
-	});
-
-	it("releases the entry when the custom signer uses a different key", async () => {
-		const request = await prepareRequest(issuer);
-		const res = await request.send();
-		expect(res.status).toBe(500);
-
-		const { adapter } = await issuer.auth.$context;
-		const records = await adapter.findMany({
-			model: "oidc4vciIssuedCredential",
-			where: [{ field: "userId", value: request.user.id }],
-		});
-		expect(records).toHaveLength(0);
-	});
+	);
 
 	it("rejects a status list size that is not an integer from 1 to 2^20", () => {
 		for (const size of [0, -8, 1.5, 2 ** 20 + 1, 2 ** 33]) {

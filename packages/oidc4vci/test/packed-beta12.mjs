@@ -1,0 +1,216 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { DatabaseSync } from "node:sqlite";
+import { firstPartyApps } from "@better-auth/first-party-apps";
+import { haip } from "@better-auth/haip";
+import { oauthProvider } from "@better-auth/oauth-provider";
+import { oidc4vci, PRE_AUTH_GRANT_TYPE } from "@better-auth/oidc4vci";
+import { oidc4vp } from "@better-auth/oidc4vp";
+import { betterAuth } from "better-auth";
+import { getMigrations } from "better-auth/db/migration";
+import { jwt } from "better-auth/plugins/jwt";
+import {
+	base64url,
+	createLocalJWKSet,
+	exportJWK,
+	generateKeyPair,
+	jwtVerify,
+	SignJWT,
+} from "jose";
+
+function packageJson(name) {
+	return JSON.parse(
+		readFileSync(
+			new URL(`./node_modules/${name}/package.json`, import.meta.url),
+		),
+	);
+}
+
+const require = createRequire(import.meta.url);
+const requireFromVci = createRequire(require.resolve("@better-auth/oidc4vci"));
+for (const name of ["better-auth", "@better-auth/core"]) {
+	assert.equal(packageJson(name).version, "1.8.0-beta.12");
+	assert.equal(requireFromVci.resolve(name), require.resolve(name));
+}
+for (const [name, plugin] of Object.entries({
+	oidc4vci,
+	oidc4vp,
+	haip,
+	"first-party-apps": firstPartyApps,
+})) {
+	assert.equal(typeof plugin, "function");
+	assert.equal(
+		packageJson(`@better-auth/${name}`).peerDependencies["better-auth"],
+		"^1.8.0-beta.12",
+	);
+}
+
+const baseURL = "http://localhost:3000";
+const authURL = `${baseURL}/api/auth`;
+const credentialURL = `${authURL}/oidc4vci/credential`;
+
+async function createIssuer(configurations, jwtOptions = {}, credentialSigner) {
+	const options = {
+		baseURL,
+		database: new DatabaseSync(":memory:"),
+		secret: "packed-plugin-test-secret-that-is-long-enough",
+		emailAndPassword: { enabled: true },
+		plugins: [
+			jwt({
+				disableSettingJwtHeader: true,
+				jwt: { issuer: baseURL },
+				...jwtOptions,
+			}),
+			oauthProvider({
+				loginPage: "/login",
+				consentPage: "/consent",
+				enforcePerClientResources: false,
+				resources: [authURL, credentialURL],
+				disableJwtPlugin: true,
+				grantTypes: ["authorization_code", PRE_AUTH_GRANT_TYPE],
+			}),
+			oidc4vci({
+				credentialConfigurations: configurations,
+				statusList: { signingAlgorithm: "EdDSA" },
+				credentialSigner,
+			}),
+		],
+	};
+	await (await getMigrations(options)).runMigrations();
+	const auth = betterAuth(options);
+	const session = await auth.api.signUpEmail({
+		body: {
+			email: "holder@example.com",
+			name: "Holder",
+			password: "example-test-password",
+		},
+		asResponse: true,
+	});
+	assert.equal(session.status, 200);
+	const cookie = session.headers
+		.getSetCookie()
+		.map((entry) => entry.split(";")[0])
+		.join("; ");
+	assert.ok(cookie);
+	return {
+		auth,
+		headers: new Headers({ cookie }),
+		fetch: (url, init) => auth.handler(new Request(url, init)),
+	};
+}
+
+async function issue({ auth, fetch, headers }, id) {
+	const client = await auth.api.adminCreateOAuthClient({
+		headers,
+		body: {
+			redirect_uris: ["https://wallet.example/cb"],
+			token_endpoint_auth_method: "none",
+			grant_types: ["authorization_code", PRE_AUTH_GRANT_TYPE],
+		},
+	});
+	const offer = await auth.api.createCredentialOffer({
+		headers,
+		body: { client_id: client.client_id, credential_configuration_id: id },
+	});
+	const { ["pre-authorized_code"]: code } =
+		offer.credential_offer.grants[PRE_AUTH_GRANT_TYPE];
+	const token = await fetch(`${authURL}/oauth2/token`, {
+		method: "POST",
+		body: new URLSearchParams({
+			grant_type: PRE_AUTH_GRANT_TYPE,
+			"pre-authorized_code": code,
+			client_id: client.client_id,
+		}),
+	});
+	assert.equal(token.status, 200, "redeem the credential offer");
+	const { access_token } = await token.json();
+	const nonce = await fetch(`${authURL}/oidc4vci/nonce`, {
+		method: "POST",
+	});
+	assert.equal(nonce.status, 200, "issue a proof nonce");
+	const { c_nonce } = await nonce.json();
+	const holder = await generateKeyPair("EdDSA");
+	const proof = await new SignJWT({ nonce: c_nonce })
+		.setProtectedHeader({
+			alg: "EdDSA",
+			typ: "openid4vci-proof+jwt",
+			jwk: await exportJWK(holder.publicKey),
+		})
+		.setAudience(baseURL)
+		.setIssuedAt()
+		.sign(holder.privateKey);
+	const response = await fetch(credentialURL, {
+		method: "POST",
+		headers: {
+			authorization: `Bearer ${access_token}`,
+			"content-type": "application/json",
+		},
+		body: JSON.stringify({
+			credential_configuration_id: id,
+			proofs: { jwt: [proof] },
+		}),
+	});
+	if (!response.ok) {
+		assert.fail(
+			`issue credential ${id}: ${response.status} ${await response.text()}`,
+		);
+	}
+	const { credentials } = await response.json();
+	return credentials[0].credential.split("~")[0];
+}
+
+const classical = { id: "classical", vct: "urn:example:classical" };
+const pq = {
+	id: "pq",
+	vct: "urn:example:pq",
+	signingAlgorithm: "ML-DSA-65",
+};
+const local = await createIssuer([classical, pq]);
+const localJwt = await issue(local, classical.id);
+const pqJwt = await issue(local, pq.id);
+const localJwks = createLocalJWKSet(await local.auth.api.getJwks());
+await jwtVerify(localJwt, localJwks, {
+	algorithms: ["EdDSA"],
+	issuer: baseURL,
+});
+const { payload } = await jwtVerify(pqJwt, localJwks, {
+	algorithms: ["ML-DSA-65"],
+	issuer: baseURL,
+});
+const status = await local.fetch(payload.status.status_list.uri);
+assert.equal(status.status, 200);
+await jwtVerify(await status.text(), localJwks, {
+	algorithms: ["EdDSA"],
+	issuer: baseURL,
+	typ: "statuslist+jwt",
+});
+
+const externalKey = await generateKeyPair("EdDSA", { extractable: false });
+const externalRow = {
+	id: "external-key",
+	publicKey: JSON.stringify(await exportJWK(externalKey.publicKey)),
+	privateKey: "opaque-handle",
+	createdAt: new Date(),
+};
+const external = await createIssuer(
+	[classical],
+	{ adapter: { getJwks: async () => [externalRow] } },
+	async (data) => {
+		const signature = await crypto.subtle.sign(
+			"Ed25519",
+			externalKey.privateKey,
+			new TextEncoder().encode(data),
+		);
+		return base64url.encode(new Uint8Array(signature));
+	},
+);
+const { protectedHeader } = await jwtVerify(
+	await issue(external, classical.id),
+	externalKey.publicKey,
+	{ algorithms: ["EdDSA"], issuer: baseURL },
+);
+assert.equal(protectedHeader.kid, externalRow.id);
+console.log(
+	"Loaded 4 packed plugins and verified 3 credentials and 1 status list.",
+);

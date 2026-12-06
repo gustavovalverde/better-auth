@@ -1,16 +1,20 @@
-import type { JWSAlgorithms, JwtOptions } from "better-auth/plugins/jwt";
+import type { JwtOptions } from "better-auth/plugins/jwt";
 import {
 	DEFAULT_STATUS_LIST_BITS,
 	DEFAULT_STATUS_LIST_ID,
 	DEFAULT_STATUS_LIST_SIZE,
 	DEFAULT_STATUS_LIST_TTL_SECONDS,
 } from "../constants";
-import type { Oidc4vciOptions, StatusListOptions } from "../types";
+import type {
+	Oidc4vciOptions,
+	Oidc4vciSigningAlgorithm,
+	StatusListOptions,
+} from "../types";
 
 export function resolveSigningAlgorithm(
-	algorithm: JWSAlgorithms | undefined,
+	algorithm: Oidc4vciSigningAlgorithm | undefined,
 	jwtOptions: JwtOptions | undefined,
-): JWSAlgorithms {
+): Oidc4vciSigningAlgorithm {
 	return algorithm ?? jwtOptions?.jwks?.keyPairConfig?.alg ?? "EdDSA";
 }
 

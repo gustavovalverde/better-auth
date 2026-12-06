@@ -5,6 +5,9 @@ import type { JWK } from "jose";
 
 export type Awaitable<T> = T | Promise<T>;
 
+/** Signing algorithms supported by the credential issuer. */
+export type Oidc4vciSigningAlgorithm = JWSAlgorithms | "ML-DSA-65";
+
 export type SdJwtDisclosureFrame = {
 	_sd?: string[];
 	_sd_decoy?: number;
@@ -143,7 +146,7 @@ export type Oidc4vciOptions = {
 		 * Issuer signing algorithm for this configuration. Defaults to the
 		 * JWT plugin's primary key algorithm (EdDSA when unset).
 		 */
-		signingAlgorithm?: JWSAlgorithms;
+		signingAlgorithm?: Oidc4vciSigningAlgorithm;
 		/** OAuth scope that requests this configuration (OID4VCI 1.0 §12.2.4). */
 		scope?: string;
 		sdJwt?: {
@@ -244,7 +247,7 @@ export type Oidc4vciOptions = {
 		 * to the JWT plugin's primary key algorithm for local signing.
 		 * A custom `jwt.sign` receives this option in its signing config.
 		 */
-		signingAlgorithm?: JWSAlgorithms;
+		signingAlgorithm?: Oidc4vciSigningAlgorithm;
 		/**
 		 * Identifier for the status list (single issuer default is "default").
 		 */
@@ -320,6 +323,7 @@ export type Oidc4vciOptions = {
 	 * signature produced by the key named in the protected header.
 	 * Issuance verifies the signature against the selected public JWK. The
 	 * adapter's `privateKey` field may contain an opaque key handle.
+	 * Provision an active key for each configured algorithm before issuing.
 	 */
 	credentialSigner?: (data: string) => Awaitable<string>;
 	/**

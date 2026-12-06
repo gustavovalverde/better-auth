@@ -1,7 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { StatusList } from "@owf/token-status-list";
 import { APIError } from "better-auth/api";
-import { resolveSigningKey } from "better-auth/plugins/jwt";
+import type { JWSAlgorithms } from "better-auth/plugins/jwt";
 import { base64url, decodeProtectedHeader, SignJWT } from "jose";
 import type { Oidc4vciOptions } from "./types";
 import {
@@ -10,6 +10,7 @@ import {
 	resolveSigningAlgorithm,
 	resolveStatusListOptions,
 } from "./utils/resolvers";
+import { resolveLocalSigningKey } from "./utils/signing-key";
 
 const ISSUED_CREDENTIAL_MODEL = "oidc4vciIssuedCredential";
 const ENTRY_PAGE_SIZE = 1000;
@@ -220,7 +221,8 @@ export async function buildStatusListJwt(
 			payload,
 			{ typ },
 			{
-				signingAlgorithm,
+				// Beta.12's callback type predates the plugin's ML-DSA-65 option.
+				signingAlgorithm: signingAlgorithm as JWSAlgorithms | undefined,
 			},
 		);
 		if (
@@ -235,11 +237,11 @@ export async function buildStatusListJwt(
 		return token;
 	}
 
-	const { alg, kid, privateKey, publicJwk } = (await resolveSigningKey(
+	const { alg, kid, privateKey, publicJwk } = await resolveLocalSigningKey(
 		ctx,
 		jwtOptions,
-		{ signingAlgorithm: resolveSigningAlgorithm(signingAlgorithm, jwtOptions) },
-	))!;
+		resolveSigningAlgorithm(signingAlgorithm, jwtOptions),
+	);
 	const additionalHeaders = await options.resolveCredentialHeaders?.({
 		alg,
 		kid,

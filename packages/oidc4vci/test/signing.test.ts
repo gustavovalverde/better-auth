@@ -1,4 +1,4 @@
-import type { Jwk } from "better-auth/plugins/jwt";
+import type { JWKOptions, Jwk } from "better-auth/plugins/jwt";
 import { generateExportedKeyPair } from "better-auth/plugins/jwt";
 import type { JWK } from "jose";
 import {
@@ -89,11 +89,14 @@ function verifier(rows: Jwk[]) {
 
 it("issues a verifiable credential when the raw signer owns the private key", async () => {
 	const key = await generateKeyPair("EdDSA", { extractable: false });
+	const readPrivateKey = vi.fn(() => "signer-slot-1");
 	const row: Jwk = {
 		id: "external-1",
 		alg: "EdDSA",
 		publicKey: JSON.stringify(await exportJWK(key.publicKey)),
-		privateKey: "signer-slot-1",
+		get privateKey() {
+			return readPrivateKey();
+		},
 		createdAt: new Date(),
 	};
 	const getJwks = vi.fn(async () => [row]);
@@ -126,10 +129,78 @@ it("issues a verifiable credential when the raw signer owns the private key", as
 	});
 	expect(protectedHeader.kid).toBe(row.id);
 	expect(getJwks).toHaveBeenCalledTimes(1);
+	expect(readPrivateKey).not.toHaveBeenCalled();
 	expect(credentialSigner).toHaveBeenCalledExactlyOnceWith(
 		credential.split(".").slice(0, 2).join("."),
 	);
 });
+
+it.each([
+	{ case: "a missing", algorithm: "ML-DSA-65", expired: false },
+	{ case: "an expired", algorithm: "EdDSA", expired: true },
+] as const)(
+	"refuses $case external signing key before provisioning or signing",
+	async ({ algorithm, expired }) => {
+		const key = await generateKeyPair("EdDSA");
+		let provisioned = 0;
+		const createJwk = async () => {
+			provisioned++;
+			throw new Error("external signing must not provision a local key");
+		};
+		const credentialSigner = vi.fn(async () => "unused");
+		const issuer = await createIssuer({
+			disableOAuthJwt: true,
+			jwt: {
+				disableSettingJwtHeader: true,
+				jwt: { issuer: BASE_URL },
+				jwks: {
+					keyPairConfigs: [
+						{ alg: "ML-DSA-65" },
+						{ alg: "EdDSA" },
+					] as JWKOptions[],
+				},
+				adapter: {
+					getJwks: async () => [
+						{
+							id: "external-1",
+							alg: "EdDSA",
+							publicKey: JSON.stringify(await exportJWK(key.publicKey)),
+							privateKey: "signer-slot-1",
+							createdAt: new Date(0),
+							...(expired && { expiresAt: new Date(1) }),
+						},
+					],
+					createJwk,
+				},
+			},
+			oidc4vci: {
+				credentialConfigurations: [
+					{
+						id: CONFIG_ID,
+						vct: "urn:example:kyc:v1",
+						signingAlgorithm: algorithm,
+					},
+				],
+				credentialSigner,
+			},
+		});
+		const { tokens } = await issuer.issueAccessToken();
+		const { proofJwt } = await createJwtProof({ nonce: await issuer.nonce() });
+		const res = await issuer.requestCredential({
+			accessToken: tokens.access_token,
+			body: {
+				credential_configuration_id: CONFIG_ID,
+				proofs: { jwt: [proofJwt] },
+			},
+		});
+		expect(provisioned).toBe(0);
+		expect(credentialSigner).not.toHaveBeenCalled();
+		expect(res.status).toBe(500);
+		expect(await res.json()).toMatchObject({
+			message: `no active ${algorithm} key for credentialSigner`,
+		});
+	},
+);
 
 it("uses the key selected for the credential headers even if the key rotates before signing", async () => {
 	const { adapter, rows } = await createEncryptedKeyring();
@@ -259,7 +330,7 @@ it.skipIf(!supportsMlDsa)(
 				jwks: {
 					disablePrivateKeyEncryption: true,
 					keyPairConfig: { alg: "RS256", modulusLength: 3072 },
-					keyPairConfigs: [{ alg: "ML-DSA-65" }, { alg: "ES256" }],
+					keyPairConfigs: [{ alg: "ES256" }],
 				},
 			},
 			oidc4vci: {
