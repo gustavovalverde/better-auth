@@ -146,13 +146,6 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 			if (!user) {
 				throw new APIError("BAD_REQUEST", { message: "user not found" });
 			}
-			if (
-				!(await ctx.context.internalAdapter.consumeVerificationValue(
-					identifier,
-				))
-			) {
-				invalidTransaction();
-			}
 
 			const credential = await issueCredential(ctx, options, {
 				cfg,
@@ -160,6 +153,16 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				binding: { jwk: value.jwk, extraCnf: value.extraCnf },
 				authorizationDetails,
 				credentialIdentifier: value.credentialIdentifier,
+				async completeIssuance() {
+					// Only the winning poll may return its signed credential.
+					if (
+						!(await ctx.context.internalAdapter.consumeVerificationValue(
+							identifier,
+						))
+					) {
+						invalidTransaction();
+					}
+				},
 			});
 			return ctx.json({ credentials: [{ credential }] });
 		},

@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { base64url, exportJWK, generateKeyPair, jwtVerify } from "jose";
+import { describe, expect, it, vi } from "vitest";
 import {
+	BASE_URL,
 	CONFIG_ID,
 	createIssuer,
 	createJwtProof,
@@ -75,5 +77,98 @@ describe("oidc4vci - deferred issuance", async () => {
 		});
 		expect(again.status).toBe(400);
 		expect((await again.json()).error).toBe("invalid_transaction_id");
+	});
+});
+
+/** @see https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#name-deferred-credential-endpoin */
+it("allows retry after a signer failure and releases only one credential to concurrent polls", async () => {
+	const key = await generateKeyPair("EdDSA");
+	const publicJwk = await exportJWK(key.publicKey);
+	const kid = "deferred-key";
+	const bothSigning = Promise.withResolvers<void>();
+	const finishSigning = Promise.withResolvers<void>();
+	let signingRetries = 0;
+	const signer = vi.fn(async (data: string) => {
+		if (++signingRetries === 2) bothSigning.resolve();
+		await finishSigning.promise;
+		const signature = await crypto.subtle.sign(
+			"Ed25519",
+			key.privateKey,
+			new TextEncoder().encode(data),
+		);
+		return base64url.encode(new Uint8Array(signature));
+	});
+	signer.mockRejectedValueOnce(new Error("offline test signer"));
+
+	const issuer = await createIssuer({
+		disableOAuthJwt: true,
+		jwt: {
+			disableSettingJwtHeader: true,
+			jwt: { issuer: BASE_URL },
+			jwks: { remoteUrl: `${BASE_URL}/keys`, keyPairConfig: { alg: "EdDSA" } },
+		},
+		oidc4vci: {
+			deferredIssuance: { shouldDefer: () => true },
+			credentialSigner: signer,
+			getCredentialSigningKeys: () => [
+				{
+					id: kid,
+					publicKey: JSON.stringify(publicJwk),
+					createdAt: new Date(),
+				},
+			],
+			resolvePublishedJwks: () => ({ keys: [{ ...publicJwk, kid }] }),
+		},
+	});
+	const { adapter } = await issuer.auth.$context;
+	const { tokens } = await issuer.issueAccessToken();
+	const { proofJwt } = await createJwtProof({ nonce: await issuer.nonce() });
+	const deferred = await issuer.requestCredential({
+		accessToken: tokens.access_token,
+		body: {
+			credential_configuration_id: CONFIG_ID,
+			proofs: { jwt: [proofJwt] },
+		},
+	});
+	expect(deferred.status).toBe(202);
+	const { transaction_id } = await deferred.json();
+	expect(transaction_id).toBeTypeOf("string");
+
+	const poll = () =>
+		issuer.requestCredential({
+			accessToken: tokens.access_token,
+			url: DEFERRED_URL,
+			body: { transaction_id },
+		});
+	const failed = await poll();
+	expect(failed.status).toBe(500);
+	expect(signer).toHaveBeenCalledTimes(1);
+	expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
+
+	const retries = [poll(), poll()];
+	await Promise.race([bothSigning.promise, ...retries]);
+	finishSigning.resolve();
+	const [first, second] = (await Promise.all(retries)).sort(
+		(a, b) => a.status - b.status,
+	);
+	expect(first!.status).toBe(200);
+	expect(signer).toHaveBeenCalledTimes(3);
+	const credential = readCredential(await first!.json()).split("~")[0]!;
+	const { payload } = await jwtVerify<{
+		status: { status_list: { idx: number } };
+	}>(credential, key.publicKey, { algorithms: ["EdDSA"] });
+	expect(second!.status).toBe(400);
+	expect(await second!.json()).toMatchObject({
+		error: "invalid_transaction_id",
+	});
+	const entries = await adapter.findMany({ model: "oidc4vciIssuedCredential" });
+	expect(entries).toMatchObject([
+		{ statusListIndex: payload.status.status_list.idx },
+	]);
+
+	const replay = await poll();
+	expect(replay.status).toBe(400);
+	expect(await replay.json()).toMatchObject({
+		error: "invalid_transaction_id",
 	});
 });

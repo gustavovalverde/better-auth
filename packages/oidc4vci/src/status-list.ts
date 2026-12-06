@@ -11,8 +11,8 @@ import {
 	resolveStatusListOptions,
 } from "./utils/resolvers";
 import {
-	assertPublishedSigningKey,
 	resolveLocalSigningKey,
+	resolvePublishedVerificationKey,
 } from "./utils/signing-key";
 
 const ISSUED_CREDENTIAL_MODEL = "oidc4vciIssuedCredential";
@@ -253,7 +253,7 @@ export async function buildStatusListJwt(
 		format: typ,
 		credentialConfigurationId: "__status_list__",
 	});
-	await assertPublishedSigningKey(ctx, options, signingKey);
+	await resolvePublishedVerificationKey(ctx, options, signingKey);
 	return new SignJWT(payload)
 		.setProtectedHeader({ ...additionalHeaders, alg, kid, typ })
 		.sign(privateKey);

@@ -1,4 +1,7 @@
+import { jwt } from "better-auth/plugins/jwt";
+import { getTestInstance } from "better-auth/test";
 import { describe, expect, it } from "vitest";
+import { oidc4vci } from "../src";
 import { AUTH_BASE_URL, BASE_URL, CONFIG_ID, createIssuer } from "./issuer";
 import {
 	createOpenid4vciTestClient,
@@ -73,5 +76,62 @@ describe("oidc4vci - issuer metadata and offers", async () => {
 				"urn:ietf:params:oauth:grant-type:pre-authorized_code"
 			]?.tx_code,
 		).toEqual({ input_mode: "numeric", length: 4 });
+	});
+});
+
+/** @see https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#name-credential-issuer-metadata */
+it.each([false, true])(
+	"advertises explicit algorithms from a metadata-only deployment (JWT plugin: %s)",
+	async (withJwt) => {
+		const { customFetchImpl } = await getTestInstance({
+			baseURL: BASE_URL,
+			plugins: [
+				...(withJwt ? [jwt()] : []),
+				oidc4vci({
+					credentialConfigurations: [
+						{ id: "rsa", vct: "urn:example:rsa", signingAlgorithm: "RS256" },
+						{ id: "pq", vct: "urn:example:pq", signingAlgorithm: "ML-DSA-65" },
+						{ id: "default", vct: "urn:example:default" },
+					],
+				}),
+			],
+		});
+		const res = await customFetchImpl(
+			`${AUTH_BASE_URL}/.well-known/openid-credential-issuer`,
+		);
+		expect(res.status).toBe(200);
+		const { credential_configurations_supported: configurations } =
+			await res.json();
+		expect(configurations.rsa.credential_signing_alg_values_supported).toEqual([
+			"RS256",
+		]);
+		expect(configurations.pq.credential_signing_alg_values_supported).toEqual([
+			"ML-DSA-65",
+		]);
+		expect(
+			configurations.default.credential_signing_alg_values_supported,
+		).toEqual(withJwt ? ["EdDSA"] : undefined);
+	},
+);
+
+/** @see https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#name-credential-issuer-metadata */
+it("serves explicit signing metadata when both issuance routes are disabled", async () => {
+	const issuer = await createIssuer({
+		disabledPaths: ["/oidc4vci/credential", "/oidc4vci/credential/deferred"],
+		oidc4vci: {
+			credentialConfigurations: [
+				{ id: CONFIG_ID, vct: "urn:example:kyc:v1", signingAlgorithm: "RS256" },
+			],
+			deferredIssuance: { shouldDefer: () => true },
+		},
+	});
+	const res = await issuer.customFetchImpl(
+		`${AUTH_BASE_URL}/.well-known/openid-credential-issuer`,
+	);
+	expect(res.status).toBe(200);
+	expect(await res.json()).toMatchObject({
+		credential_configurations_supported: {
+			[CONFIG_ID]: { credential_signing_alg_values_supported: ["RS256"] },
+		},
 	});
 });

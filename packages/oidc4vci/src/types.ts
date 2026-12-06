@@ -360,6 +360,7 @@ export type Oidc4vciOptions = {
 	/**
 	 * Return the same public JWKS as the route configured in the JWT
 	 * plugin's `jwks.remoteUrl`. Use the route's JWKS builder directly.
+	 * Issuance waits up to five seconds for the published JWKS.
 	 */
 	resolvePublishedJwks?: (
 		ctx: GenericEndpointContext,

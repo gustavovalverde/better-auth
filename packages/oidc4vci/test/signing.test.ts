@@ -390,6 +390,112 @@ it("refuses credentials when the built-in JWKS route is disabled", async () => {
 	});
 });
 
+/** @see https://www.rfc-editor.org/rfc/rfc7517.html#section-5 */
+it("refuses a credential key hidden by the public JWKS route", async () => {
+	const issuer = await createIssuer({
+		disableOAuthJwt: true,
+		plugins: [
+			{
+				id: "filter-published-keys",
+				async onRequest(request) {
+					if (request.url === `${AUTH_BASE_URL}/jwks`) {
+						return { response: Response.json({ keys: [] }) };
+					}
+				},
+			},
+		],
+	});
+	const jwks = await issuer.customFetchImpl(`${AUTH_BASE_URL}/jwks`);
+	expect(await jwks.json()).toEqual({ keys: [] });
+
+	const res = await requestCredential(issuer, CONFIG_ID);
+	expect(res.status).toBe(500);
+	expect(await res.json()).toMatchObject({
+		message: "credential signing key is not available in the published JWKS",
+	});
+	const { adapter } = await issuer.auth.$context;
+	expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
+});
+
+/** @see https://www.rfc-editor.org/rfc/rfc7515.html#section-5.2 */
+it("rejects a signature from a private key that does not match the published key", async () => {
+	const { publicWebKey } = await generateExportedKeyPair();
+	const { privateWebKey } = await generateExportedKeyPair();
+	const row: Jwk = {
+		id: "mismatched-key",
+		alg: "EdDSA",
+		publicKey: JSON.stringify(publicWebKey),
+		privateKey: JSON.stringify(privateWebKey),
+		createdAt: new Date(),
+	};
+	const issuer = await createIssuer({
+		disableOAuthJwt: true,
+		jwt: {
+			disableSettingJwtHeader: true,
+			jwt: { issuer: BASE_URL },
+			jwks: { disablePrivateKeyEncryption: true },
+			adapter: { getJwks: async () => [row] },
+		},
+	});
+	const jwks = await issuer.customFetchImpl(`${AUTH_BASE_URL}/jwks`);
+	expect(await jwks.json()).toMatchObject({
+		keys: [{ ...publicWebKey, kid: row.id }],
+	});
+
+	const res = await requestCredential(issuer, CONFIG_ID);
+	expect(res.status).toBe(500);
+	const { adapter } = await issuer.auth.$context;
+	expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
+});
+
+it("times out a stalled JWKS lookup and removes the status entry", async () => {
+	const key = await generateExportedKeyPair();
+	const credentialSigner = vi.fn(() => {
+		throw new Error("signer must not be called");
+	});
+	const publishedJwks = Promise.withResolvers<{ keys: JWK[] }>();
+	const resolvePublishedJwks = vi.fn(() => publishedJwks.promise);
+	const issuer = await createIssuer({
+		disableOAuthJwt: true,
+		jwt: {
+			disableSettingJwtHeader: true,
+			jwt: { issuer: BASE_URL },
+			jwks: { remoteUrl: `${BASE_URL}/keys`, keyPairConfig: { alg: "EdDSA" } },
+		},
+		oidc4vci: {
+			credentialSigner,
+			getCredentialSigningKeys: () => [
+				{
+					id: "stalled-publisher-key",
+					publicKey: JSON.stringify(key.publicWebKey),
+					createdAt: new Date(),
+				},
+			],
+			resolvePublishedJwks,
+		},
+	});
+
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		const response = requestCredential(issuer, CONFIG_ID);
+		await vi.waitFor(() => expect(resolvePublishedJwks).toHaveBeenCalledOnce());
+		const { adapter } = await issuer.auth.$context;
+		expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(1);
+
+		await vi.advanceTimersByTimeAsync(5_000);
+		const res = await response;
+		expect(res.status).toBe(500);
+		expect(await res.json()).toMatchObject({
+			message: "credential signing key is not available in the published JWKS",
+		});
+		expect(credentialSigner).not.toHaveBeenCalled();
+		expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
+	} finally {
+		publishedJwks.resolve({ keys: [] });
+		vi.useRealTimers();
+	}
+});
+
 it.each([
 	{ use: "enc" },
 	{ key_ops: ["encrypt"] },

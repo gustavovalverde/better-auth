@@ -1,7 +1,6 @@
 import { SDJwtVcInstance } from "@sd-jwt/sd-jwt-vc";
 import { APIError } from "better-auth/api";
-import type { JWK } from "jose";
-import { base64url, compactVerify, importJWK } from "jose";
+import { base64url, compactVerify } from "jose";
 import { DEFAULT_SD_DISCLOSURES, SD_HASH_ALG } from "../constants";
 import type { RequestedClaim, SdJwtDisclosureFrame } from "../types";
 
@@ -74,15 +73,15 @@ export async function issueSdJwtCredential(input: {
 	signingKey: {
 		alg: string;
 		kid: string;
-		publicJwk: JWK;
 		privateKey?: CryptoKey | Uint8Array;
 	};
+	verificationKey: CryptoKey;
 	disclosureFrame?: SdJwtDisclosureFrame;
 	format: string;
 	additionalHeaders?: Record<string, unknown>;
 	credentialSigner?: (data: string) => Promise<string> | string;
 }) {
-	const { alg, kid, publicJwk } = input.signingKey;
+	const { alg, kid } = input.signingKey;
 
 	const hasher = async (data: string | ArrayBuffer, hashAlg: string) => {
 		if (hashAlg !== SD_HASH_ALG) {
@@ -99,18 +98,8 @@ export async function issueSdJwtCredential(input: {
 
 	const saltGenerator = async (length: number) => randomSalt(length);
 
-	let signer: (data: string) => Promise<string>;
-	const { credentialSigner } = input;
-	if (credentialSigner) {
-		const publicKey = await importJWK(publicJwk, alg);
-		signer = async (data: string) => {
-			const signature = await credentialSigner(data);
-			await compactVerify(`${data}.${signature}`, publicKey, {
-				algorithms: [alg],
-			});
-			return signature;
-		};
-	} else {
+	let sign = input.credentialSigner;
+	if (!sign) {
 		const { privateKey } = input.signingKey;
 		const signParams = WEB_CRYPTO_SIGN_PARAMS[alg];
 		if (!signParams) {
@@ -123,7 +112,7 @@ export async function issueSdJwtCredential(input: {
 				message: "credential signing key must be asymmetric",
 			});
 		}
-		signer = async (data: string) => {
+		sign = async (data: string) => {
 			const signature = await crypto.subtle.sign(
 				signParams,
 				privateKey,
@@ -134,7 +123,13 @@ export async function issueSdJwtCredential(input: {
 	}
 
 	const sdjwt = new SDJwtVcInstance({
-		signer,
+		signer: async (data) => {
+			const signature = await sign(data);
+			await compactVerify(`${data}.${signature}`, input.verificationKey, {
+				algorithms: [alg],
+			});
+			return signature;
+		},
 		signAlg: alg,
 		hasher,
 		hashAlg: SD_HASH_ALG,

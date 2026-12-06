@@ -54,6 +54,7 @@ async function createIssuer(
 	configurations,
 	jwtOptions = {},
 	credentialOptions = {},
+	plugins = [],
 ) {
 	const options = {
 		baseURL,
@@ -79,6 +80,7 @@ async function createIssuer(
 				statusList: { signingAlgorithm: "EdDSA" },
 				...credentialOptions,
 			}),
+			...plugins,
 		],
 	};
 	await (await getMigrations(options)).runMigrations();
@@ -104,7 +106,7 @@ async function createIssuer(
 	};
 }
 
-async function issue({ auth, fetch, headers }, id) {
+async function requestCredential({ auth, fetch, headers }, id) {
 	const client = await auth.api.adminCreateOAuthClient({
 		headers,
 		body: {
@@ -144,7 +146,7 @@ async function issue({ auth, fetch, headers }, id) {
 		.setAudience(baseURL)
 		.setIssuedAt()
 		.sign(holder.privateKey);
-	const response = await fetch(credentialURL, {
+	return fetch(credentialURL, {
 		method: "POST",
 		headers: {
 			authorization: `Bearer ${access_token}`,
@@ -155,6 +157,10 @@ async function issue({ auth, fetch, headers }, id) {
 			proofs: { jwt: [proof] },
 		}),
 	});
+}
+
+async function issue(issuer, id) {
+	const response = await requestCredential(issuer, id);
 	if (!response.ok) {
 		assert.fail(
 			`issue credential ${id}: ${response.status} ${await response.text()}`,
@@ -170,15 +176,30 @@ const pq = {
 	vct: "urn:example:pq",
 	signingAlgorithm: "ML-DSA-65",
 };
-const local = await createIssuer([classical, pq], {
-	jwks: { keyPairConfigs: [{ alg: "ML-DSA-65" }] },
-});
+let hidePublishedKeys = false;
+const local = await createIssuer(
+	[classical, pq],
+	{ jwks: { keyPairConfigs: [{ alg: "ML-DSA-65" }] } },
+	{},
+	[
+		{
+			id: "filter-published-keys",
+			async onRequest(request) {
+				if (hidePublishedKeys && request.url === `${authURL}/jwks`) {
+					return { response: Response.json({ keys: [] }) };
+				}
+			},
+		},
+	],
+);
 const pqJwt = await issue(local, pq.id);
 const { token } = await local.auth.api.signJWT({
 	body: { payload: { sub: "user" } },
 });
 const localJwt = await issue(local, classical.id);
-const localJwks = createLocalJWKSet(await local.auth.api.getJwks());
+const localJwksResponse = await local.fetch(`${authURL}/jwks`);
+assert.equal(localJwksResponse.status, 200);
+const localJwks = createLocalJWKSet(await localJwksResponse.json());
 await jwtVerify(token, localJwks, {
 	algorithms: ["EdDSA"],
 	issuer: baseURL,
@@ -198,6 +219,36 @@ await jwtVerify(await status.text(), localJwks, {
 	issuer: baseURL,
 	typ: "statuslist+jwt",
 });
+
+const localContext = await local.auth.$context;
+const issuedModel = { model: "oidc4vciIssuedCredential" };
+assert.equal(await localContext.adapter.count(issuedModel), 2);
+hidePublishedKeys = true;
+assert.deepEqual(await (await local.fetch(`${authURL}/jwks`)).json(), {
+	keys: [],
+});
+const unavailable = await requestCredential(local, classical.id);
+assert.equal(unavailable.status, 500);
+assert.equal(
+	(await unavailable.json()).message,
+	"credential signing key is not available in the published JWKS",
+);
+assert.equal(await localContext.adapter.count(issuedModel), 2);
+
+const metadataOnly = betterAuth({
+	baseURL,
+	secret: "packed-plugin-test-secret-that-is-long-enough",
+	plugins: [oidc4vci({ credentialConfigurations: [pq] })],
+});
+const metadata = await metadataOnly.handler(
+	new Request(`${authURL}/.well-known/openid-credential-issuer`),
+);
+assert.equal(metadata.status, 200);
+assert.deepEqual(
+	(await metadata.json()).credential_configurations_supported.pq
+		.credential_signing_alg_values_supported,
+	["ML-DSA-65"],
+);
 
 const externalKey = await generateKeyPair("EdDSA", { extractable: false });
 const externalPublicJwk = await exportJWK(externalKey.publicKey);
@@ -256,5 +307,5 @@ const ordinaryJwt = await jwtVerify(
 );
 assert.notEqual(ordinaryJwt.protectedHeader.kid, externalRow.id);
 console.log(
-	"Loaded 4 packed plugins and verified 3 credentials, 1 status list, and 2 default JWTs, including one after external issuance.",
+	"Loaded 4 packed plugins and verified 3 credentials, 1 status list, and 2 default JWTs, including one after external issuance. Checked publisher hooks and metadata-only algorithm discovery.",
 );

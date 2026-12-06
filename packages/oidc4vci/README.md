@@ -1,12 +1,16 @@
 # OID4VCI signing
 
-Set `signingAlgorithm` on a credential configuration to choose the algorithm for the issuer's signature. A configuration that omits it uses the JWT plugin's primary algorithm. Each SD-JWT VC configuration advertises its one algorithm in `credential_signing_alg_values_supported`.
+Set `signingAlgorithm` on a credential configuration to choose the algorithm for the issuer's signature. A configuration that omits it uses the JWT plugin's primary algorithm. SD-JWT VC configurations advertise their explicit algorithm or the JWT plugin's primary algorithm in `credential_signing_alg_values_supported`.
+
+A deployment that serves issuer metadata without issuing credentials can declare the algorithms of the issuer it describes without configuring signing keys or installing the JWT plugin. If the deployment omits the JWT plugin, set `signingAlgorithm` on each configuration whose algorithm you want to advertise.
 
 When the JWT plugin signs ordinary JWTs locally, list every non-primary credential algorithm in `jwks.keyPairConfigs`. Better Auth beta.12 also advertises these algorithms for ID tokens. For credential-only algorithms, configure a custom `jwt.sign` that selects ordinary JWT keys and declare the credential algorithm on the OID4VCI configuration. A custom JWT key adapter requires `jwt.sign` for non-primary local credential algorithms. Keep retired public keys available for as long as credentials they signed can still be presented. If you use the built-in JWKS endpoint, set `advanced.database.defaultFindManyLimit` high enough to publish those keys alongside the active keys.
 
 If an external service holds your private key, configure `credentialSigner` and provide its public key metadata through `getCredentialSigningKeys`, which accepts ML-DSA-65 keys. Keep external keys and handles in the external signer's keyring. If you previously stored opaque handles in the JWT plugin's `jwks` table, move them out before using ordinary JWT signing. Use the protected header's `kid` to choose the external key, sign the supplied `header.payload` string, and return the base64url-encoded signature.
 
-Publish external keys through a custom JWKS and set the JWT plugin's `jwks.remoteUrl` to that endpoint. For any custom JWKS, pass the route's JWKS builder as `resolvePublishedJwks` so issuance can read the published key set in process. With the built-in publisher, keep its configured JWKS path enabled. Issuance requires the selected key to resolve as a signature-verification key in the published set.
+Publish external keys through a custom JWKS and set the JWT plugin's `jwks.remoteUrl` to that endpoint. For any custom JWKS, pass the route's JWKS builder as `resolvePublishedJwks` so issuance can read the published key set in process. With the built-in publisher, issuance makes an anonymous GET through the Better Auth router at the configured JWKS path. Keep that route enabled and publish the selected key in its response, including after any hooks run.
+
+Issuance waits up to five seconds to read the published key set and verifies each credential signature with the selected key from that set. A lookup or signature failure removes the status entry and returns an error.
 
 The following plugin options use RS256 with a 3072-bit key for the default credential configuration and ML-DSA-65 for an opt-in configuration. Use them with the OAuth provider plugin and your issuer's credential settings. ML-DSA-65 requires issuer and verifier runtimes with ML-DSA Web Crypto support. Its public key is an [AKP JWK](https://www.rfc-editor.org/rfc/rfc9964.html#section-3).
 
@@ -50,3 +54,7 @@ Set `resolveCredentialExpiry` to cap a credential's validity at the holder's evi
 To revalidate the evidence used for the claims, import `credentialIssuanceContext` from `@better-auth/oidc4vci` and return `{ ...claims, [credentialIssuanceContext]: evidenceVersion }` from `resolveClaims`. The plugin passes that value to `resolveCredentialExpiry` as `issuanceContext` and keeps it out of the signed credential.
 
 The issuer calls `resolveCredentialExpiry` after allocating the status entry and before signing, including when completing a deferred request. The callback also receives the entry's `statusListId` and `statusListIndex`. If the evidence has been revoked, return a date at or before the current time. The endpoint returns `credential_request_denied` and removes the unsigned status entry. Credential quota accounting uses `credentialExpiresInSeconds`.
+
+## Deferred issuance
+
+The wallet can poll with the same `transaction_id` after a signing failure, as long as the transaction and access token are still valid. The issuer consumes the transaction after successful signing. If polls overlap, only one receives a credential.

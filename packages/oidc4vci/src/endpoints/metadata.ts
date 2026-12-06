@@ -78,10 +78,10 @@ function buildCredentialConfigurations(
 		configurations[cfg.id] = {
 			format,
 			...(isSdJwt ? { vct: cfg.vct } : {}),
-			...(isSdJwt && jwtPlugin
+			...(isSdJwt && (cfg.signingAlgorithm || jwtPlugin)
 				? {
 						credential_signing_alg_values_supported: [
-							resolveSigningAlgorithm(cfg.signingAlgorithm, jwtPlugin.options),
+							resolveSigningAlgorithm(cfg.signingAlgorithm, jwtPlugin?.options),
 						],
 					}
 				: {}),

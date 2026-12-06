@@ -27,9 +27,9 @@ import {
 } from "./utils/resolvers";
 import { buildDisclosureFrame, issueSdJwtCredential } from "./utils/sd-jwt";
 import {
-	assertPublishedSigningKey,
 	resolveExternalSigningKey,
 	resolveLocalSigningKey,
+	resolvePublishedVerificationKey,
 } from "./utils/signing-key";
 
 export type HolderBinding = {
@@ -55,6 +55,7 @@ export async function issueCredential(
 		binding: HolderBinding;
 		authorizationDetails: Record<string, unknown>[];
 		credentialIdentifier?: string;
+		completeIssuance?: () => Promise<void>;
 	},
 ) {
 	const { cfg, user, binding } = input;
@@ -129,6 +130,10 @@ export async function issueCredential(
 			},
 		});
 		assertFutureCredentialExpiry(exp);
+		if (input.completeIssuance) {
+			await input.completeIssuance();
+			assertFutureCredentialExpiry(exp);
+		}
 		return credential;
 	} catch (error) {
 		await ctx.context.adapter.delete({
@@ -242,11 +247,16 @@ async function signCredential(
 		format,
 		credentialConfigurationId: cfg.id,
 	});
-	await assertPublishedSigningKey(ctx, options, signingKey);
+	const verificationKey = await resolvePublishedVerificationKey(
+		ctx,
+		options,
+		signingKey,
+	);
 	assertFutureCredentialExpiry(input.exp);
 	return issueSdJwtCredential({
 		payload,
 		signingKey,
+		verificationKey,
 		disclosureFrame,
 		format,
 		additionalHeaders,

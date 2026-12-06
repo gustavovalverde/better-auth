@@ -59,18 +59,27 @@ export function oidc4vci(options: Oidc4vciOptions) {
 	}
 	const { getCredentialIssuerMetadata, wellKnownAliasEndpoints } =
 		createMetadataEndpoints(options);
+	const credential = createCredentialEndpoint(options);
+	const deferredCredential = createDeferredCredentialEndpoint(options);
 
 	return {
 		id: "oidc4vci",
 		schema,
 		options,
 		init(ctx) {
-			validateSigningKeyOptions(ctx.getPlugin("jwt")?.options, options);
 			// The pre-authorized_code grant requires oauth-provider. A metadata-only
 			// deployment (no oauth-provider) still serves the issuer well-known
 			// documents, so register the grant only when the provider is present.
 			if (!ctx.getPlugin("oauth-provider")) {
 				return;
+			}
+			const disabledPaths = ctx.options.disabledPaths ?? [];
+			if (
+				!disabledPaths.includes(credential.path) ||
+				(typeof options.deferredIssuance?.shouldDefer === "function" &&
+					!disabledPaths.includes(deferredCredential.path))
+			) {
+				validateSigningKeyOptions(ctx.getPlugin("jwt")?.options, options);
 			}
 			extendOAuthProvider(ctx, {
 				grants: {
@@ -122,12 +131,12 @@ export function oidc4vci(options: Oidc4vciOptions) {
 			 * oauth-provider issued for this endpoint, its DPoP proof when the
 			 * token is bound, and one proof of possession bound to a `c_nonce`.
 			 */
-			credential: createCredentialEndpoint(options),
+			credential,
 
 			/**
 			 * OIDC4VCI deferred credential endpoint.
 			 */
-			deferredCredential: createDeferredCredentialEndpoint(options),
+			deferredCredential,
 		},
 		rateLimit: [
 			{

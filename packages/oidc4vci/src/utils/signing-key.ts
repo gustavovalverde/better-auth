@@ -1,7 +1,10 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { getCurrentAdapter } from "@better-auth/core/context";
-import { normalizePathname } from "@better-auth/core/utils/url";
-import { APIError } from "better-auth/api";
+import {
+	getCurrentAdapter,
+	runWithAdapter,
+	runWithRequestState,
+} from "@better-auth/core/context";
+import { APIError, router } from "better-auth/api";
 import { symmetricDecrypt } from "better-auth/crypto";
 import type { JWKOptions, JwtOptions } from "better-auth/plugins/jwt";
 import { createJwk } from "better-auth/plugins/jwt";
@@ -191,26 +194,36 @@ async function readPublishedJwks(
 	const jwt = ctx.context.getPlugin("jwt")!;
 	if (jwt.options?.jwks?.remoteUrl) return options.resolvePublishedJwks?.(ctx);
 
-	const endpoint = jwt.endpoints.getJwks;
 	const baseURL = ctx.context.baseURL.replace(/\/+$/, "");
-	const request = new Request(`${baseURL}${endpoint.path}`);
-	const path = normalizePathname(request.url, new URL(baseURL).pathname);
-	if (ctx.context.options.disabledPaths?.includes(path)) return undefined;
-	return endpoint({
-		context: ctx.context,
-		path: endpoint.path,
-		request,
-		headers: request.headers,
-	});
+	const request = new Request(`${baseURL}${jwt.endpoints.getJwks.path}`);
+	// Use a fresh anonymous request so the issuer's public JWKS hooks run
+	// without the credential request's session or request-scoped state.
+	const { handler } = router(
+		{ ...ctx.context, session: null, newSession: null },
+		ctx.context.options,
+	);
+	const response = await runWithAdapter(ctx.context.adapter, () =>
+		runWithRequestState(new WeakMap(), () => handler(request)),
+	);
+	if (response.status === 200) return response.json();
 }
 
-export async function assertPublishedSigningKey(
+export async function resolvePublishedVerificationKey(
 	ctx: GenericEndpointContext,
 	options: Oidc4vciOptions,
 	key: ReturnType<typeof publicSigningKey>,
 ) {
+	let timeout: ReturnType<typeof setTimeout> | undefined;
 	try {
-		const jwks = await readPublishedJwks(ctx, options);
+		const jwks = await Promise.race([
+			readPublishedJwks(ctx, options),
+			new Promise<never>((_, reject) => {
+				timeout = setTimeout(
+					() => reject(new Error("published JWKS lookup timed out")),
+					5_000,
+				);
+			}),
+		]);
 		if (jwks) {
 			const verificationKey = await createLocalJWKSet(jwks)({
 				alg: key.alg,
@@ -220,7 +233,7 @@ export async function assertPublishedSigningKey(
 				(await calculateJwkThumbprint(await exportJWK(verificationKey))) ===
 				(await calculateJwkThumbprint(key.publicJwk))
 			) {
-				return;
+				return verificationKey;
 			}
 		}
 	} catch (error) {
@@ -228,6 +241,8 @@ export async function assertPublishedSigningKey(
 			"OID4VCI could not read the published JWKS",
 			error,
 		);
+	} finally {
+		clearTimeout(timeout);
 	}
 	throw unpublishedSigningKey();
 }
