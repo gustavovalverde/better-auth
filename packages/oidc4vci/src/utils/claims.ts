@@ -50,6 +50,8 @@ function copyJsonClaim(
 	)
 		throw new TypeError("credential claim must use plain JSON values");
 
+	if (Object.getOwnPropertySymbols(value).length)
+		throw new TypeError("credential claim must use string keys");
 	visiting.add(value);
 	const copy = array
 		? Array.from(value, (item) => copyJsonClaim(item, visiting))

@@ -65,6 +65,7 @@ async function createIssuer(
 	credentialOptions = {},
 	plugins = [],
 	extraOptions = {},
+	oauthOptions = {},
 ) {
 	const options = {
 		baseURL,
@@ -94,6 +95,7 @@ async function createIssuer(
 					"refresh_token",
 					PRE_AUTH_GRANT_TYPE,
 				],
+				...oauthOptions,
 			}),
 			oidc4vci({
 				credentialConfigurations: configurations,
@@ -520,9 +522,10 @@ const fromPar = await authorizationCodeIssuer.fetch(
 	})}`,
 	{ headers: authorizationCodeIssuer.headers },
 );
-const rarCode = new URL(fromPar.headers.get("location")).searchParams.get(
-	"code",
-);
+const rarLocation = new URL(fromPar.headers.get("location"), baseURL);
+const rarCode = (
+	await consentReview(authorizationCodeIssuer, rarLocation)
+).searchParams.get("code");
 assert.ok(rarCode);
 const rar = await exchange({
 	grant_type: "authorization_code",
@@ -545,3 +548,461 @@ assert.equal(rarCredential.status, 200, await rarCredential.clone().text());
 console.log(
 	"Loaded 4 packed plugins with the published OAuth provider beta.12 and verified 8 credential deliveries, a refresh sharing its grant spend, a PAR claim selection, 1 status list, and 2 default JWTs.",
 );
+
+const credentialScopes = [
+	{ ...classical, scope: "profile" },
+	{ id: "secondary", vct: "urn:example:secondary", scope: "email" },
+];
+const redirectUri = "https://wallet.example/cb";
+const reviewDetail = (claims) => ({
+	type: "openid_credential",
+	credential_configuration_id: classical.id,
+	locations: [baseURL],
+	claims: claims.map((name) => ({ path: [name] })),
+});
+const reviewIssuer = (oauthOptions = {}, credentialOptions = {}) =>
+	createIssuer(
+		credentialScopes,
+		{},
+		{ authorizationServers: [authURL], ...credentialOptions },
+		[haip({ requireDpop: false })],
+		{ rateLimit: { enabled: false } },
+		oauthOptions,
+	);
+const reviewWallet = (issuer, body = {}) =>
+	issuer.auth.api.adminCreateOAuthClient({
+		headers: issuer.headers,
+		body: {
+			redirect_uris: [redirectUri],
+			token_endpoint_auth_method: "none",
+			grant_types: ["authorization_code", "refresh_token"],
+			skip_consent: true,
+			...body,
+		},
+	});
+const countGrants = async (issuer) =>
+	(await issuer.auth.$context).adapter.count({
+		model: "oidc4vciAuthorizationGrant",
+	});
+async function pushReview(
+	issuer,
+	wallet,
+	{
+		scope = "openid profile offline_access",
+		details = [reviewDetail(["name"])],
+		resources = [credentialURL],
+	} = {},
+) {
+	const verifier = randomBytes(48).toString("base64url");
+	const basic = wallet.token_endpoint_auth_method === "client_secret_basic";
+	const client = basic ? {} : { client_id: wallet.client_id };
+	const headers = basic
+		? {
+				authorization: `Basic ${btoa(wallet.client_id + ":" + wallet.client_secret)}`,
+			}
+		: {};
+	const body = new URLSearchParams({
+		...client,
+		scope,
+		response_type: "code",
+		redirect_uri: redirectUri,
+		code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+		code_challenge_method: "S256",
+	});
+	for (const resource of resources) body.append("resource", resource);
+	if (details) body.set("authorization_details", JSON.stringify(details));
+	const par = await issuer.fetch(`${authURL}/oauth2/par`, {
+		method: "POST",
+		body,
+		headers,
+	});
+	const token = (params) =>
+		issuer.fetch(`${authURL}/oauth2/token`, {
+			method: "POST",
+			headers,
+			body: new URLSearchParams({
+				...client,
+				resource: credentialURL,
+				...params,
+			}),
+		});
+	if (!par.ok) return { par, token };
+	const url = `${authURL}/oauth2/authorize?${new URLSearchParams({ client_id: wallet.client_id, request_uri: (await par.clone().json()).request_uri })}`;
+	const authorization = await issuer.fetch(url, { headers: issuer.headers });
+	return {
+		par,
+		token,
+		verifier,
+		location: new URL(authorization.headers.get("location"), baseURL),
+	};
+}
+async function consentReview(issuer, location) {
+	assert.equal(location.pathname, "/consent");
+	const headers = new Headers(issuer.headers);
+	headers.set("content-type", "application/json");
+	headers.set("origin", baseURL);
+	const response = await issuer.fetch(`${authURL}/oauth2/consent`, {
+		method: "POST",
+		headers,
+		body: JSON.stringify({
+			accept: true,
+			oauth_query: location.searchParams.toString(),
+		}),
+	});
+	assert.equal(response.status, 200, await response.clone().text());
+	return new URL((await response.json()).url, baseURL);
+}
+async function redeemReview(issuer, pushed, params = {}) {
+	assert.equal(pushed.par.status, 201, await pushed.par.clone().text());
+	const location =
+		pushed.location.pathname === "/consent"
+			? await consentReview(issuer, pushed.location)
+			: pushed.location;
+	const code = location.searchParams.get("code");
+	assert.ok(code, location.href);
+	return pushed.token({
+		grant_type: "authorization_code",
+		code_verifier: pushed.verifier,
+		redirect_uri: redirectUri,
+		code,
+		...params,
+	});
+}
+
+const packedReview = {
+	async "fresh readable consent for each requested claim selection"() {
+		const issuer = await reviewIssuer();
+		const wallet = await reviewWallet(issuer, { skip_consent: false });
+		const first = await pushReview(issuer, wallet);
+		const firstReadable = first.location.searchParams.get(
+			"oidc4vci_authorization_details",
+		);
+		assert.ok(
+			(await consentReview(issuer, first.location)).searchParams.has("code"),
+		);
+		const second = await pushReview(issuer, wallet, {
+			details: [reviewDetail(["email"])],
+		});
+		assert.equal(second.location.pathname, "/consent");
+		assert.deepEqual(JSON.parse(firstReadable), [reviewDetail(["name"])]);
+		assert.deepEqual(
+			JSON.parse(
+				second.location.searchParams.get("oidc4vci_authorization_details"),
+			),
+			[reviewDetail(["email"])],
+		);
+	},
+	async "token-request detail narrowing and refusal of broader claims"() {
+		const issuer = await reviewIssuer();
+		const wallet = await reviewWallet(issuer);
+		const first = await pushReview(issuer, wallet, {
+			details: [reviewDetail(["name", "email"])],
+		});
+		const narrowed = await redeemReview(issuer, first, {
+			authorization_details: JSON.stringify([reviewDetail(["name"])]),
+		});
+		assert.equal(narrowed.status, 200, await narrowed.clone().text());
+		const result = await narrowed.json();
+		const selected = result.authorization_details[0];
+		assert.deepEqual(selected.claims, [{ path: ["name"] }]);
+		assert.equal(
+			(
+				await requestCredential(
+					issuer,
+					{ credential_identifier: selected.credential_identifiers[0] },
+					false,
+					result.access_token,
+				)
+			).status,
+			200,
+		);
+		const second = await pushReview(issuer, wallet);
+		const broadened = await redeemReview(issuer, second, {
+			authorization_details: JSON.stringify([reviewDetail(["email"])]),
+		});
+		assert.equal(broadened.status, 400);
+		assert.equal(
+			(await broadened.json()).error,
+			"invalid_authorization_details",
+		);
+	},
+	async "reserved claim cannot be injected into a credential grant"() {
+		const issuer = await reviewIssuer({
+			customAccessTokenClaims: () => ({ oidc4vci_grant: "deployment-value" }),
+		});
+		const wallet = await reviewWallet(issuer);
+		const response = await redeemReview(
+			issuer,
+			await pushReview(issuer, wallet),
+		);
+		assert.equal(response.status, 400);
+		assert.match(
+			(await response.json()).error_description,
+			/reserved.*oidc4vci_grant|oidc4vci_grant.*reserved/,
+		);
+		assert.equal(await countGrants(issuer), 0);
+	},
+	async "reserved claim on an OAuth resource refuses token delivery"() {
+		const issuer = await reviewIssuer();
+		await issuer.auth.api.adminUpdateOAuthResource({
+			headers: issuer.headers,
+			params: { identifier: credentialURL },
+			body: {
+				customClaims: { oidc4vci_grant: "resource-value" },
+			},
+		});
+		const wallet = await reviewWallet(issuer);
+		const response = await redeemReview(
+			issuer,
+			await pushReview(issuer, wallet),
+		);
+		assert.equal(response.status, 400, await response.clone().text());
+		assert.match(
+			(await response.json()).error_description,
+			/reserved.*oidc4vci_grant/,
+		);
+		assert.equal(await countGrants(issuer), 0);
+	},
+	async "credential grant survives first redemption for another resource"() {
+		const issuer = await reviewIssuer();
+		const wallet = await reviewWallet(issuer);
+		const pushed = await pushReview(issuer, wallet, {
+			details: null,
+			resources: [authURL, credentialURL],
+		});
+		const first = await redeemReview(issuer, pushed, { resource: authURL });
+		assert.equal(first.status, 200, await first.clone().text());
+		const { refresh_token } = await first.json();
+		const next = await pushed.token({
+			grant_type: "refresh_token",
+			refresh_token,
+		});
+		assert.equal(next.status, 200, await next.clone().text());
+		const { access_token } = await next.json();
+		const credential = await requestCredential(
+			issuer,
+			classical.id,
+			false,
+			access_token,
+		);
+		assert.equal(credential.status, 200, await credential.clone().text());
+		assert.equal(await countGrants(issuer), 1);
+	},
+	async "mixed scope and details, Basic identity, and refresh identifiers"() {
+		const issuer = await reviewIssuer();
+		const publicWallet = await reviewWallet(issuer);
+		const mixed = await pushReview(issuer, publicWallet, {
+			scope: "openid profile email offline_access",
+		});
+		const response = await redeemReview(issuer, mixed);
+		assert.equal(response.status, 200, await response.clone().text());
+		const token = await response.json();
+		assert.equal(
+			(await requestCredential(issuer, "secondary", false, token.access_token))
+				.status,
+			200,
+		);
+		const refresh = await mixed.token({
+			grant_type: "refresh_token",
+			refresh_token: token.refresh_token,
+		});
+		assert.equal(refresh.status, 200);
+		const renewed = await refresh.json();
+		assert.deepEqual(
+			renewed.authorization_details,
+			token.authorization_details,
+		);
+		const basicWallet = await reviewWallet(issuer, {
+			token_endpoint_auth_method: "client_secret_basic",
+		});
+		const basic = await redeemReview(
+			issuer,
+			await pushReview(issuer, basicWallet),
+		);
+		assert.equal(basic.status, 200, await basic.clone().text());
+	},
+	async "a detail does not grant another configuration sharing its scope"() {
+		const issuer = await reviewIssuer(
+			{},
+			{
+				credentialConfigurations: [
+					...credentialScopes,
+					{ id: "same-scope", vct: "urn:example:same-scope", scope: "profile" },
+				],
+			},
+		);
+		const wallet = await reviewWallet(issuer);
+		const pushed = await pushReview(issuer, wallet, {
+			scope: "openid offline_access",
+		});
+		const response = await redeemReview(issuer, pushed);
+		assert.equal(response.status, 200, await response.clone().text());
+		const { access_token } = await response.json();
+		const unrelated = await requestCredential(
+			issuer,
+			"same-scope",
+			false,
+			access_token,
+		);
+		assert.equal(unrelated.status, 403);
+	},
+	async "pre-authorized grants use the same table"() {
+		const issuer = await reviewIssuer();
+		assert.equal(await countGrants(issuer), 0);
+		assert.equal((await requestCredential(issuer, classical.id)).status, 200);
+		assert.equal(await countGrants(issuer), 1);
+	},
+	async "policy refusal and client deletion leave no grant records"() {
+		let veto = false;
+		const issuer = await reviewIssuer({
+			beforeTokenIssuance() {
+				if (veto) throw new Error("test policy refused");
+			},
+		});
+		const wallet = await reviewWallet(issuer);
+		assert.equal(
+			(await redeemReview(issuer, await pushReview(issuer, wallet))).status,
+			200,
+		);
+		veto = true;
+		assert.equal(
+			(await redeemReview(issuer, await pushReview(issuer, wallet))).status,
+			500,
+		);
+		assert.equal(await countGrants(issuer), 1);
+		const deleted = await issuer.auth.api.deleteOAuthClient({
+			headers: issuer.headers,
+			body: { client_id: wallet.client_id },
+			asResponse: true,
+		});
+		assert.equal(deleted.status, 200);
+		assert.equal(await countGrants(issuer), 0);
+	},
+	async "advertised authorization servers require issuer locations"() {
+		const issuer = await reviewIssuer();
+		const wallet = await reviewWallet(issuer);
+		const { locations, ...unlocated } = reviewDetail(["name"]);
+		const { par } = await pushReview(issuer, wallet, { details: [unlocated] });
+		assert.equal(par.status, 400);
+		assert.equal((await par.json()).error, "invalid_authorization_details");
+	},
+	async "expired grants and bindings are purged during the next exchange"() {
+		const issuer = await reviewIssuer();
+		const wallet = await reviewWallet(issuer);
+		const first = await redeemReview(
+			issuer,
+			await pushReview(issuer, wallet, { scope: "openid profile" }),
+		);
+		assert.equal(first.status, 200);
+		const { adapter } = await issuer.auth.$context;
+		const grantModel = "oidc4vciAuthorizationGrant";
+		const tokenModel = "oidc4vciAuthorizationToken";
+		const old = await adapter.findOne({
+			model: grantModel,
+			where: [{ field: "clientId", value: wallet.client_id }],
+		});
+		const expiresAt = new Date(Date.now() - 1000);
+		await adapter.updateMany({
+			model: grantModel,
+			where: [{ field: "id", value: old.id }],
+			update: { expiresAt },
+		});
+		await adapter.updateMany({
+			model: tokenModel,
+			where: [{ field: "grantId", value: old.id }],
+			update: { expiresAt },
+		});
+		assert.equal(
+			(await redeemReview(issuer, await pushReview(issuer, wallet))).status,
+			200,
+		);
+		assert.equal(await adapter.count({ model: grantModel }), 1);
+		assert.equal(await adapter.count({ model: tokenModel }), 1);
+		assert.equal(
+			await adapter.findOne({
+				model: grantModel,
+				where: [{ field: "id", value: old.id }],
+			}),
+			null,
+		);
+	},
+	async "machine tokens remain outside the user grant contract"() {
+		const issuer = await reviewIssuer({
+			scopes: ["openid", "profile", "email", "offline_access", "m2m:read"],
+			clientPrivileges: ({ user }) => user.email === "holder@example.com",
+			grantTypes: [
+				"authorization_code",
+				"refresh_token",
+				"client_credentials",
+				PRE_AUTH_GRANT_TYPE,
+			],
+		});
+		const wallet = await reviewWallet(issuer, {
+			grant_types: ["client_credentials"],
+			client_credentials_scopes: ["m2m:read"],
+			token_endpoint_auth_method: "client_secret_basic",
+		});
+		const response = await issuer.fetch(`${authURL}/oauth2/token`, {
+			method: "POST",
+			headers: {
+				authorization: `Basic ${btoa(wallet.client_id + ":" + wallet.client_secret)}`,
+			},
+			body: new URLSearchParams({
+				grant_type: "client_credentials",
+				scope: "m2m:read",
+				resource: credentialURL,
+			}),
+		});
+		assert.equal(response.status, 200, await response.clone().text());
+		const { access_token } = await response.json();
+		const refused = await requestCredential(
+			issuer,
+			classical.id,
+			false,
+			access_token,
+		);
+		assert.equal(refused.status, 401);
+		assert.equal((await refused.json()).error, "invalid_token");
+		assert.equal(await countGrants(issuer), 0);
+	},
+	async "symbol-keyed mandatory claim is refused"() {
+		const issuer = await reviewIssuer(
+			{},
+			{ resolveClaims: () => ({ name: { [Symbol("name")]: "Holder" } }) },
+		);
+		const wallet = await reviewWallet(issuer);
+		const mandatory = reviewDetail(["name"]);
+		mandatory.claims[0].mandatory = true;
+		const response = await redeemReview(
+			issuer,
+			await pushReview(issuer, wallet, { details: [mandatory] }),
+		);
+		assert.equal(response.status, 200);
+		const token = await response.json();
+		const credential = await requestCredential(
+			issuer,
+			{
+				credential_identifier:
+					token.authorization_details[0].credential_identifiers[0],
+			},
+			false,
+			token.access_token,
+		);
+		assert.equal(credential.status, 400);
+		assert.match(
+			(await credential.json()).error_description,
+			/missing required claims/,
+		);
+	},
+};
+let failures = 0;
+for (const [name, run] of Object.entries(packedReview)) {
+	try {
+		await run();
+		console.log(`PASS ${name}`);
+	} catch (error) {
+		failures++;
+		console.error(`FAIL ${name}`, error);
+	}
+}
+assert.equal(failures, 0, "packed wallet regressions");

@@ -478,10 +478,26 @@ it.each([false, true])(
 			headers,
 			redirect: "manual",
 		});
-		const redirect = new URL(
-			authorized.headers.get("location") ?? "",
-			BASE_URL,
-		);
+		let redirect = new URL(authorized.headers.get("location") ?? "", BASE_URL);
+		if (withDetails) {
+			expect(redirect.pathname).toBe("/consent");
+			const consentHeaders = new Headers(headers);
+			consentHeaders.set("origin", BASE_URL);
+			consentHeaders.set("content-type", "application/json");
+			const consent = await server.customFetchImpl(
+				`${AUTH_BASE_URL}/oauth2/consent`,
+				{
+					method: "POST",
+					headers: consentHeaders,
+					body: JSON.stringify({
+						accept: true,
+						oauth_query: redirect.searchParams.toString(),
+					}),
+				},
+			);
+			expect(consent.status, await consent.clone().text()).toBe(200);
+			redirect = new URL((await consent.json()).url, BASE_URL);
+		}
 		const code = redirect.searchParams.get("code");
 		expect(code).toBeTruthy();
 		expect(redirect.searchParams.get("iss")).toBe(BASE_URL);

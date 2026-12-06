@@ -12,7 +12,10 @@ import { APIError } from "better-auth/api";
  * codes, `c_nonce`, credential identifiers, transaction ids) is keyed by the
  * provider's own token hash so it follows the provider's `storeTokens` policy.
  */
-export function getProviderApi(ctx: GenericEndpointContext): OAuthProviderApi {
+export function getProviderApi(
+	ctx: GenericEndpointContext,
+	grantType?: Parameters<typeof getOAuthProviderApi>[2],
+): OAuthProviderApi {
 	const provider = ctx.context.getPlugin("oauth-provider");
 	if (!provider) {
 		throw new APIError("INTERNAL_SERVER_ERROR", {
@@ -20,7 +23,7 @@ export function getProviderApi(ctx: GenericEndpointContext): OAuthProviderApi {
 			error_description: "oidc4vci requires the oauth-provider plugin",
 		});
 	}
-	return getOAuthProviderApi(ctx, provider.options);
+	return getOAuthProviderApi(ctx, provider.options, grantType);
 }
 
 export async function hashIssuerToken(

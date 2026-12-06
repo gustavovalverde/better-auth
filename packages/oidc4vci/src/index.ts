@@ -1,10 +1,14 @@
 import { extendOAuthProvider } from "@better-auth/oauth-provider";
 import type { BetterAuthPlugin } from "better-auth";
+import { createAuthMiddleware, isAPIError } from "better-auth/api";
 import {
-	AUTHORIZATION_GRANT_MODEL,
 	adaptCredentialAuthorizationRequest,
-	addCredentialTokenDetails,
+	recordCredentialConsent,
+} from "./authorization-details";
+import {
 	credentialAuthorizationGrantExtension,
+	deleteCredentialGrants,
+	finishCredentialAuthorization,
 } from "./authorization-grant";
 import { MAX_STATUS_LIST_SIZE, PROTECTED_CREDENTIAL_CLAIMS } from "./constants";
 import { createCredentialEndpoint } from "./endpoints/credential";
@@ -99,10 +103,9 @@ export function oidc4vci(options: Oidc4vciOptions) {
 							delete: {
 								after: async (user: { id: string }) => {
 									await deleteUserCredentialQuotas(ctx.adapter, user.id);
-									await ctx.adapter.deleteMany({
-										model: AUTHORIZATION_GRANT_MODEL,
-										where: [{ field: "userId", value: user.id }],
-									});
+									await deleteCredentialGrants(ctx.adapter, [
+										{ field: "userId", value: user.id },
+									]);
 								},
 							},
 						},
@@ -134,11 +137,29 @@ export function oidc4vci(options: Oidc4vciOptions) {
 					matcher: ({ path }) => path === "/oauth2/par",
 					handler: adaptCredentialAuthorizationRequest(options),
 				},
+				{
+					matcher: ({ path }) => path === "/oauth2/consent",
+					handler: recordCredentialConsent,
+				},
 			],
 			after: [
 				{
 					matcher: ({ path }) => path === "/oauth2/token",
-					handler: addCredentialTokenDetails,
+					handler: finishCredentialAuthorization(options),
+				},
+				{
+					matcher: ({ path }) => path === "/oauth2/delete-client",
+					handler: createAuthMiddleware(async (ctx) => {
+						const clientId: unknown = ctx.body?.client_id;
+						if (
+							typeof clientId !== "string" ||
+							isAPIError(ctx.context.returned)
+						)
+							return;
+						await deleteCredentialGrants(ctx.context.adapter, [
+							{ field: "clientId", value: clientId },
+						]);
+					}),
 				},
 			],
 		},

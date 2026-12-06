@@ -12,15 +12,20 @@ import {
 	createIssuanceApproval,
 	findIssuanceApproval,
 } from "./approval";
+import {
+	assertReservedGrantClaim,
+	bindCredentialAccessToken,
+	purgeExpiredCredentialGrants,
+	registerCredentialGrant,
+} from "./authorization-grant";
 import { readCredentialClock } from "./clock";
-import { CREDENTIAL_GRANT_CLAIM, VERIFICATION_TYPES } from "./constants";
+import { VERIFICATION_TYPES } from "./constants";
 import {
 	requireCredentialTransactions,
 	withCredentialTransaction,
 } from "./quota";
 import type { Oidc4vciOptions } from "./types";
 import { resolveRequestedClaims } from "./utils/claims";
-import { hashCredentialAccessToken } from "./utils/token";
 
 const PRE_AUTH_GRANT_TYPE =
 	"urn:ietf:params:oauth:grant-type:pre-authorized_code";
@@ -222,12 +227,8 @@ export function createPreAuthorizedCodeHandler(
 		} satisfies OAuthAuthorizationDetail;
 		const approval = {
 			type: VERIFICATION_TYPES.CREDENTIAL_IDENTIFIER,
-			userId: user.id,
-			clientId: client.clientId,
-			credentialConfigurationId: detail.credential_configuration_id,
-			requestedClaims: resolveRequestedClaims(detail.claims),
 			issuerState: value.issuerState,
-		} satisfies Omit<CredentialApprovalValue, "tokenHash">;
+		} satisfies CredentialApprovalValue;
 		const approvalIdentifier = await provider.hashToken(
 			credentialIdentifier,
 			"credential_identifier",
@@ -271,19 +272,46 @@ export function createPreAuthorizedCodeHandler(
 				confirmation,
 				authorizationDetails: [detail],
 				accessTokenClaims: {
-					[CREDENTIAL_GRANT_CLAIM]: `pre_authorized_code:${credentialIdentifier}`,
 					credential_configuration_id: value.credentialConfigurationId,
 					issuer_state: value.issuerState,
 				},
 			});
+			const payload = await transactionalProvider.validateAccessToken(
+				tokens.access_token,
+				client.clientId,
+			);
+			assertReservedGrantClaim(payload);
+			const expiresAt = new Date(
+				(Math.floor(now / 1000) + tokens.expires_in) * 1000,
+			);
+			const grant = await registerCredentialGrant(
+				adapter,
+				{
+					providerGrant: `pre_authorized_code:${verification.id}`,
+					userId: user.id,
+					clientId: client.clientId,
+					configurations: [
+						{
+							id: detail.credential_configuration_id,
+							requestedClaims: resolveRequestedClaims(detail.claims),
+							credentialIdentifier,
+						},
+					],
+				},
+				expiresAt,
+			);
+			await bindCredentialAccessToken(
+				adapter,
+				grant,
+				tokens.access_token,
+				expiresAt,
+			);
+			await purgeExpiredCredentialGrants(adapter, new Date(now));
 			await createIssuanceApproval(
 				adapter,
 				approvalIdentifier,
-				{
-					...approval,
-					tokenHash: await hashCredentialAccessToken(tokens.access_token),
-				},
-				new Date((Math.floor(now / 1000) + tokens.expires_in) * 1000),
+				approval,
+				expiresAt,
 			);
 			return tokens;
 		});

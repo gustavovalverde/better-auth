@@ -69,9 +69,9 @@ The issuer keeps protected claims such as `iss`, `iat`, `nbf`, `exp`, `cnf`, `st
 
 ## Credential grants
 
-Set `scope` on a configuration to issue it through the OAuth authorization-code flow. Allow the scope in the OAuth provider and the wallet client. HAIP requires a scope on every advertised configuration. Wallets can use `openid_credential` authorization details at PAR to select the configuration and top-level claims. The issuer stores the selection at code redemption in `oidc4vciAuthorizationGrant`. A scope-only grant uses the configuration's default disclosures.
+Set `scope` on a configuration to issue it through the OAuth authorization-code flow. Allow the scope in the OAuth provider and the wallet client. HAIP requires a scope on every advertised configuration. Wallets can use `openid_credential` authorization details at PAR to select the configuration and top-level claims. The consent page reads the requested configurations and claims from the `oidc4vci_authorization_details` parameter of the signed OAuth query. Each detail request requires fresh consent. A token request can narrow that selection, and refresh preserves its credential identifiers. A scope-only grant uses the configuration's default disclosures.
 
-A grant can publish one credential per configuration. The issuer writes the status and a unique grant spend in `oidc4vciCredentialSpend` in the same transaction. Refreshing an access token leaves the grant reference unchanged. Spend rows persist after credentials expire.
+The issuer stores both kinds of grants in `oidc4vciAuthorizationGrant` after token issuance and binds credential access tokens to the record. A grant can publish one credential per configuration. The issuer writes the status and a unique grant spend in `oidc4vciCredentialSpend` in the same transaction. Refreshing an access token leaves the grant reference unchanged. Spend rows persist after credentials expire.
 
 Redeeming a pre-authorized code stores the token exchange and its credential approval together. If storage fails before the transaction commits, the wallet can redeem the same code again. The issuer saves the configuration and approved claim selection from the grant's authorization details. A request by configuration ID or credential identifier spends that same approval upon publication.
 
@@ -79,7 +79,7 @@ A deferred poll uses an access token from the originating grant. Publication con
 
 The issuer stores pre-authorized codes, their approvals, and deferred transactions in `oidc4vciApproval` even when you configure secondary storage. The offer URI uses an encrypted copy of the code in `oidc4vciOffer`. Redemption clears that copy and the transaction-code verifier atomically. Retrieving the URI after redemption returns HTTP 410. Migrate any policy that relied on verification delete-before hooks before upgrading, because the hooks no longer see OIDC4VCI approvals. `authorizeCredentialOffer` and `resolveClaims` can enforce policies in their respective stages.
 
-Complete or discard pending deferred transactions before applying the schema update. Reissue outstanding offers and have wallets re-authorize after the upgrade. Credential issuance refuses access tokens from pre-upgrade grants, including tokens obtained by refreshing those grants.
+Complete or discard pending deferred transactions before applying the schema update. Reissue outstanding offers and have wallets re-authorize after the upgrade. Credential issuance refuses user access tokens from pre-upgrade grants, including tokens obtained by refreshing those grants.
 
 ## Credential quota
 

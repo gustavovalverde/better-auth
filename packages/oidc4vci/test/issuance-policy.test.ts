@@ -427,6 +427,44 @@ it.each([false, true])(
 
 for (const { name, enabled } of quotaDatabases) {
 	it.runIf(enabled)(
+		`removes a deleted OAuth client's credential grant and token binding on ${name}`,
+		async () => {
+			const {
+				databases: [database],
+				migrate,
+			} = await createQuotaDatabases(name);
+			const issuer = await createIssuer({ database, migrateDatabase: migrate });
+			const { clientId, headers } = await issuer.issueAccessToken();
+			const { adapter } = await issuer.auth.$context;
+			expect(await adapter.count({ model: "oidc4vciAuthorizationGrant" })).toBe(
+				1,
+			);
+			expect(await adapter.count({ model: "oidc4vciAuthorizationToken" })).toBe(
+				1,
+			);
+			const deleted = await issuer.customFetchImpl(
+				`${AUTH_BASE_URL}/oauth2/delete-client`,
+				{
+					method: "POST",
+					headers: new Headers([
+						...headers,
+						["content-type", "application/json"],
+						["origin", new URL(AUTH_BASE_URL).origin],
+					]),
+					body: JSON.stringify({ client_id: clientId }),
+				},
+			);
+			expect(deleted.status, await deleted.clone().text()).toBe(200);
+			expect(await adapter.count({ model: "oidc4vciAuthorizationGrant" })).toBe(
+				0,
+			);
+			expect(await adapter.count({ model: "oidc4vciAuthorizationToken" })).toBe(
+				0,
+			);
+		},
+	);
+
+	it.runIf(enabled)(
 		`publishes one credential when immediate and deferred requests race on ${name}`,
 		async () => {
 			const {

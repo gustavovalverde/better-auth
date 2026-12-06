@@ -73,10 +73,29 @@ export const schema = {
 				references: { model: "user", field: "id", onDelete: "cascade" },
 				index: true,
 			},
-			clientId: { type: "string", required: true },
+			clientId: { type: "string", required: true, index: true },
+			expiresAt: { type: "date", required: false, index: true },
 			configurations: { type: "string", required: true },
 		},
 		indexes: [{ fields: ["providerGrant"], unique: true }],
+	},
+	oidc4vciAuthorizationToken: {
+		modelName: "oidc4vciToken",
+		fields: {
+			tokenHash: { type: "string", required: true },
+			grantId: {
+				type: "string",
+				required: true,
+				references: {
+					model: "oidc4vciAuthorizationGrant",
+					field: "id",
+					onDelete: "cascade",
+				},
+				index: true,
+			},
+			expiresAt: { type: "date", required: true, index: true },
+		},
+		indexes: [{ fields: ["tokenHash"], unique: true }],
 	},
 	oidc4vciCredentialSpend: {
 		fields: {

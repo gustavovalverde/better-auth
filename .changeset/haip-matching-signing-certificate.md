@@ -3,3 +3,5 @@
 ---
 
 Attach the configured certificate chain to a credential or locally signed status list only when the leaf certificate matches the signing key.
+
+For HAIP issuers, set an OAuth `scope` on each credential configuration. A missing scope now prevents startup.

@@ -1,238 +1,105 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { defineRequestState } from "@better-auth/core/context";
-import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
+import type { DBTransactionAdapter, Where } from "@better-auth/core/db/adapter";
 import type { OAuthProviderExtension } from "@better-auth/oauth-provider";
 import { createHash } from "@better-auth/utils/hash";
 import { APIError, createAuthMiddleware } from "better-auth/api";
-import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
-import * as z from "zod";
+import type { ApprovedConfiguration } from "./authorization-details";
 import {
-	CREDENTIAL_GRANT_CLAIM,
-	PROTECTED_CREDENTIAL_CLAIMS,
-} from "./constants";
-import type {
-	CredentialConfiguration,
-	Oidc4vciOptions,
-	RequestedClaim,
-} from "./types";
-import { defaultRequestedClaims, resolveRequestedClaims } from "./utils/claims";
-import {
-	resolveCredentialAudience,
-	resolveCredentialIssuer,
-} from "./utils/resolvers";
+	invalidDetails,
+	parseScopes,
+	readAuthorizationDetails,
+	requireCredentialConsent,
+	selectApprovedConfigurations,
+} from "./authorization-details";
+import { readCredentialClock } from "./clock";
+import { CREDENTIAL_GRANT_CLAIM } from "./constants";
+import { withCredentialTransaction } from "./quota";
+import type { Oidc4vciOptions } from "./types";
+import { resolveCredentialAudience } from "./utils/resolvers";
+import { getProviderApi, hashCredentialAccessToken } from "./utils/token";
 
 export const AUTHORIZATION_GRANT_MODEL = "oidc4vciAuthorizationGrant";
-
-const REQUEST_SELECTION = "oidc4vci_selection";
-
-const selectionSchema = z
-	.array(
-		z.object({
-			type: z.literal("openid_credential"),
-			credential_configuration_id: z.string().min(1),
-			locations: z.array(z.string()).min(1).optional(),
-			claims: z
-				.array(
-					z.object({
-						path: z.tuple([z.string().min(1)]),
-						mandatory: z.boolean().optional(),
-					}),
-				)
-				.optional(),
-		}),
-	)
-	.min(1);
-
-type ApprovedConfiguration = {
-	id: string;
-	scope: string;
-	requestedClaims: RequestedClaim[];
-	credentialIdentifier?: string;
-};
-
-const credentialTokenDetails = defineRequestState<
-	{
-		type: "openid_credential";
-		credential_configuration_id: string;
-		credential_identifiers: string[];
-		claims: { path: string[]; mandatory?: boolean }[];
-	}[]
->(() => []);
-
-async function setCredentialTokenDetails(
-	configurations: ApprovedConfiguration[],
-) {
-	await credentialTokenDetails.set(
-		configurations.flatMap((cfg) =>
-			cfg.credentialIdentifier
-				? [
-						{
-							type: "openid_credential",
-							credential_configuration_id: cfg.id,
-							credential_identifiers: [cfg.credentialIdentifier],
-							claims: cfg.requestedClaims.map(({ name, mandatory }) => ({
-								path: [name],
-								...(mandatory && { mandatory }),
-							})),
-						},
-					]
-				: [],
-		),
-	);
-}
-
-export const addCredentialTokenDetails = createAuthMiddleware(async (ctx) => {
-	const result = ctx.context.returned;
-	if (!result || typeof result !== "object" || !("access_token" in result))
-		return;
-	const details = await credentialTokenDetails.get();
-	if (details.length)
-		return ctx.json({ ...result, authorization_details: details });
-});
+export const AUTHORIZATION_TOKEN_MODEL = "oidc4vciAuthorizationToken";
 
 type AuthorizationGrant = {
 	id: string;
 	userId: string;
 	clientId: string;
 	configurations: string;
+	expiresAt: Date | null;
 };
 
-function invalidDetails(description: string): never {
-	throw new APIError("BAD_REQUEST", {
-		error: "invalid_authorization_details",
-		error_description: description,
-	});
-}
+type GrantRegistration = {
+	providerGrant: string;
+	userId: string;
+	clientId: string;
+	configurations: ApprovedConfiguration[];
+};
 
-function forCredentialAudience(
-	ctx: GenericEndpointContext,
-	options: Oidc4vciOptions,
-	resources: string[] | undefined,
-) {
-	return (
-		resources?.length === 1 &&
-		resources[0] === resolveCredentialAudience(ctx, options)
-	);
-}
+type TokenBinding = {
+	grantId: string;
+	expiresAt: Date;
+};
 
-function approvedConfiguration(
-	cfg: CredentialConfiguration,
-	scope: string,
-	selection?: z.infer<typeof selectionSchema>[number]["claims"],
-): ApprovedConfiguration {
-	return {
-		id: cfg.id,
-		scope,
-		requestedClaims: selection?.length
-			? resolveRequestedClaims(selection)
-			: defaultRequestedClaims(cfg),
-	};
-}
+type GrantIssuance = {
+	registration: GrantRegistration;
+	existing?: AuthorizationGrant;
+	credentialAudience: boolean;
+	scopes: string[];
+	grantId: string;
+};
 
-/** Translate credential details into scopes before the provider validates PAR. */
-export function adaptCredentialAuthorizationRequest(options: Oidc4vciOptions) {
-	return createAuthMiddleware(async (ctx) => {
-		const body = ctx.body as Record<string, unknown> | undefined;
-		if (!body || body.authorization_details === undefined) return;
-		let raw: unknown;
-		if (typeof body.authorization_details === "string") {
-			try {
-				raw = JSON.parse(body.authorization_details);
-			} catch {
-				return; // Let the provider report malformed authorization details.
-			}
-		}
-		if (
-			!Array.isArray(raw) ||
-			!raw.some(
-				(detail: unknown) =>
-					!!detail &&
-					typeof detail === "object" &&
-					"type" in detail &&
-					detail.type === "openid_credential",
-			)
-		)
-			return;
-
-		const audience = resolveCredentialAudience(ctx, options);
-		const resources =
-			typeof body.resource === "string" ? [body.resource] : body.resource;
-		if (
-			resources !== undefined &&
-			(!Array.isArray(resources) ||
-				!forCredentialAudience(ctx, options, resources))
-		) {
-			invalidDetails(
-				"credential authorization details require the credential resource",
-			);
-		}
-		if (body[REQUEST_SELECTION] !== undefined) {
-			invalidDetails("invalid credential authorization details");
-		}
-		const selection = selectionSchema.safeParse(raw);
-		if (!selection.success)
-			invalidDetails(
-				"credential authorization details must select top-level claims",
-			);
-		const configurations = new Map<string, ApprovedConfiguration>();
-		for (const {
-			credential_configuration_id: id,
-			locations,
-			claims,
-		} of selection.data) {
-			const cfg = options.credentialConfigurations.find(
-				(candidate) => candidate.id === id,
-			);
-			if (!cfg?.scope || configurations.has(id)) {
-				invalidDetails(
-					"credential authorization details must select a configured scope once",
-				);
-			}
-			if (
-				locations &&
-				!locations.includes(resolveCredentialIssuer(ctx, options))
-			) {
-				invalidDetails(
-					"credential authorization details do not include this issuer",
-				);
-			}
-			if (
-				claims?.some(
-					({ path, mandatory }) =>
-						!mandatory && PROTECTED_CREDENTIAL_CLAIMS.has(path[0]),
-				)
-			) {
-				invalidDetails("protected claims cannot be selectively disclosed");
-			}
-			configurations.set(id, approvedConfiguration(cfg, cfg.scope, claims));
-		}
-		if (body.scope !== undefined && typeof body.scope !== "string") {
-			throw new APIError("BAD_REQUEST", { error: "invalid_scope" });
-		}
-		const scope = new Set(
-			typeof body.scope === "string"
-				? body.scope.split(" ").filter(Boolean)
-				: [],
-		);
-		for (const cfg of configurations.values()) scope.add(cfg.scope);
-		body[REQUEST_SELECTION] = await symmetricEncrypt({
-			key: ctx.context.secret,
-			data: JSON.stringify({
-				clientId: body.client_id,
-				codeChallenge: body.code_challenge,
-				audience,
-				configurations: Array.from(configurations.values()),
-			}),
-		});
-		body.resource = audience;
-		body.scope = Array.from(scope).join(" ");
-		// The provider reads the amended body for its validation and stored request.
-		Reflect.deleteProperty(body, "authorization_details");
-	});
-}
+const grantIssuance = defineRequestState<GrantIssuance | undefined>(
+	() => undefined,
+);
 
 function grantKey(grantId: string) {
 	return createHash("SHA-256", "hex").digest(grantId);
+}
+
+export async function registerCredentialGrant(
+	adapter: DBTransactionAdapter,
+	registration: GrantRegistration,
+	expiresAt: Date,
+) {
+	const grant = await adapter.create<
+		{
+			providerGrant: string;
+			userId: string;
+			clientId: string;
+			configurations: string;
+			expiresAt: Date;
+		},
+		AuthorizationGrant
+	>({
+		model: AUTHORIZATION_GRANT_MODEL,
+		data: {
+			...registration,
+			providerGrant: await grantKey(registration.providerGrant),
+			configurations: JSON.stringify(registration.configurations),
+			expiresAt,
+		},
+	});
+	if (!grant) throw new Error("could not register the credential grant");
+	return grant;
+}
+
+export async function bindCredentialAccessToken(
+	adapter: DBTransactionAdapter,
+	grant: AuthorizationGrant,
+	accessToken: string,
+	expiresAt: Date,
+) {
+	const token = await adapter.create({
+		model: AUTHORIZATION_TOKEN_MODEL,
+		data: {
+			tokenHash: await hashCredentialAccessToken(accessToken),
+			grantId: grant.id,
+			expiresAt,
+		},
+	});
+	if (!token) throw new Error("could not bind the credential access token");
 }
 
 async function registeredGrant(adapter: DBTransactionAdapter, grantId: string) {
@@ -242,10 +109,59 @@ async function registeredGrant(adapter: DBTransactionAdapter, grantId: string) {
 	});
 }
 
+export async function findCredentialGrant(
+	adapter: DBTransactionAdapter,
+	accessToken: string,
+) {
+	const binding = await adapter.findOne<TokenBinding>({
+		model: AUTHORIZATION_TOKEN_MODEL,
+		where: [
+			{
+				field: "tokenHash",
+				value: await hashCredentialAccessToken(accessToken),
+			},
+		],
+	});
+	if (!binding) return null;
+	return adapter.findOne<AuthorizationGrant>({
+		model: AUTHORIZATION_GRANT_MODEL,
+		where: [{ field: "id", value: binding.grantId }],
+	});
+}
+
+export function grantConfigurations(
+	grant: Pick<AuthorizationGrant, "configurations">,
+) {
+	return JSON.parse(grant.configurations) as ApprovedConfiguration[];
+}
+
+export function assertReservedGrantClaim(payload: Record<string, unknown>) {
+	if (Object.hasOwn(payload, CREDENTIAL_GRANT_CLAIM)) {
+		throw new APIError("BAD_REQUEST", {
+			error: "invalid_request",
+			error_description: `reserved credential grant claim ${CREDENTIAL_GRANT_CLAIM} is configured`,
+		});
+	}
+}
+
+function issuerToken(
+	options: Oidc4vciOptions,
+	ctx: GenericEndpointContext,
+	resources?: string[],
+) {
+	return (
+		resources?.length === 1 &&
+		resources[0] === resolveCredentialAudience(ctx, options)
+	);
+}
+
 export function credentialAuthorizationGrantExtension(
 	options: Oidc4vciOptions,
-): Pick<OAuthProviderExtension, "beforeTokenIssuance" | "claims"> {
+): Pick<OAuthProviderExtension, "beforeAuthorization" | "beforeTokenIssuance"> {
 	return {
+		async beforeAuthorization({ ctx, query, client }) {
+			await requireCredentialConsent(ctx, options, query, client.clientId);
+		},
 		async beforeTokenIssuance({
 			ctx,
 			grantType,
@@ -256,102 +172,229 @@ export function credentialAuthorizationGrantExtension(
 			grantId,
 			verificationValue,
 		}) {
-			if (!user || !grantId || !forCredentialAudience(ctx, options, resources))
-				return;
-			if (grantType !== "authorization_code") return;
-
-			const query = verificationValue?.query;
-			const sealed: unknown = query && Reflect.get(query, REQUEST_SELECTION);
-			let configurations: ApprovedConfiguration[];
-			if (typeof sealed === "string") {
-				let selection: {
-					clientId: string;
-					codeChallenge?: string;
-					audience: string;
-					configurations: ApprovedConfiguration[];
-				};
-				try {
-					selection = JSON.parse(
-						await symmetricDecrypt({ key: ctx.context.secret, data: sealed }),
-					);
-				} catch {
-					invalidDetails("invalid credential authorization selection");
-				}
+			if (!user || !grantId) return;
+			const credentialAudience = issuerToken(options, ctx, resources);
+			if (grantType === "refresh_token") {
+				const existing = await registeredGrant(ctx.context.adapter, grantId);
 				if (
-					selection.clientId !== client.clientId ||
-					selection.codeChallenge !== query?.code_challenge ||
-					selection.audience !== resolveCredentialAudience(ctx, options)
+					!existing?.expiresAt ||
+					existing.userId !== user.id ||
+					existing.clientId !== client.clientId
+				)
+					return;
+				if (
+					(ctx.body as Record<string, unknown> | undefined)
+						?.authorization_details !== undefined
 				)
 					invalidDetails(
-						"credential authorization selection does not match the grant",
+						"refresh uses the credential selection approved at code redemption",
 					);
-				configurations = selection.configurations
-					.filter(({ scope }) => scopes.includes(scope))
-					.map((cfg) => ({
-						...cfg,
-						credentialIdentifier: crypto.randomUUID(),
-					}));
-			} else {
-				configurations = options.credentialConfigurations.flatMap((cfg) =>
-					cfg.scope && scopes.includes(cfg.scope)
-						? [approvedConfiguration(cfg, cfg.scope)]
-						: [],
-				);
+				await grantIssuance.set({
+					existing,
+					credentialAudience,
+					scopes,
+					grantId,
+					registration: {
+						providerGrant: grantId,
+						userId: user.id,
+						clientId: client.clientId,
+						configurations: grantConfigurations(existing),
+					},
+				});
+				return;
 			}
+			if (grantType !== "authorization_code" || !verificationValue) return;
+			const { query } = verificationValue;
+			const originalResources =
+				typeof query.resource === "string" ? [query.resource] : query.resource;
+			if (
+				!credentialAudience &&
+				!originalResources?.includes(resolveCredentialAudience(ctx, options))
+			)
+				return;
+			const authorization = await readAuthorizationDetails(
+				ctx,
+				options,
+				query,
+				client.clientId,
+			);
+			const configurations = selectApprovedConfigurations(
+				ctx,
+				options,
+				parseScopes(query.scope),
+				authorization,
+			);
 			if (!configurations.length) return;
-			const grant = await ctx.context.adapter.create({
-				model: AUTHORIZATION_GRANT_MODEL,
-				data: {
-					providerGrant: await grantKey(grantId),
+			await grantIssuance.set({
+				credentialAudience,
+				scopes,
+				grantId,
+				registration: {
+					providerGrant: grantId,
 					userId: user.id,
 					clientId: client.clientId,
-					configurations: JSON.stringify(configurations),
+					configurations,
 				},
 			});
-			if (!grant)
-				throw new APIError("INTERNAL_SERVER_ERROR", {
-					error: "server_error",
-					error_description: "could not register the credential grant",
-				});
-			await setCredentialTokenDetails(configurations);
-		},
-		claims: {
-			async accessToken({ ctx, grantId, user, client, resources }) {
-				if (
-					!grantId ||
-					!user ||
-					!forCredentialAudience(ctx, options, resources)
-				)
-					return {};
-				const grant = await registeredGrant(ctx.context.adapter, grantId);
-				if (
-					!grant ||
-					grant.userId !== user.id ||
-					grant.clientId !== client.clientId
-				)
-					return {};
-				return { [CREDENTIAL_GRANT_CLAIM]: `authorization_code:${grant.id}` };
-			},
 		},
 	};
 }
 
-export async function findApprovedConfiguration(
-	adapter: DBTransactionAdapter,
-	grantId: string,
-	userId: string,
-	clientId: string | undefined,
-	request: { configurationId?: string; identifier?: string },
+function credentialDetails(
+	configurations: ApprovedConfiguration[],
+	scopes: string[],
 ) {
-	const grant = await adapter.findOne<AuthorizationGrant>({
-		model: AUTHORIZATION_GRANT_MODEL,
-		where: [{ field: "id", value: grantId }],
-	});
-	if (!grant || grant.userId !== userId || grant.clientId !== clientId) return;
-	return (JSON.parse(grant.configurations) as ApprovedConfiguration[]).find(
-		(cfg) =>
-			request.identifier
-				? cfg.credentialIdentifier === request.identifier
-				: !cfg.credentialIdentifier && cfg.id === request.configurationId,
+	return configurations.flatMap((cfg) =>
+		cfg.credentialIdentifier && cfg.scope && scopes.includes(cfg.scope)
+			? [
+					{
+						type: "openid_credential",
+						credential_configuration_id: cfg.id,
+						credential_identifiers: [cfg.credentialIdentifier],
+						claims: cfg.requestedClaims.map(({ name, mandatory }) => ({
+							path: [name],
+							...(mandatory && { mandatory }),
+						})),
+					},
+				]
+			: [],
 	);
+}
+
+export function finishCredentialAuthorization(options: Oidc4vciOptions) {
+	return createAuthMiddleware(async (ctx) => {
+		const response = ctx.context.returned;
+		if (
+			!response ||
+			typeof response !== "object" ||
+			!("access_token" in response) ||
+			typeof response.access_token !== "string"
+		)
+			return;
+		const accessToken = response.access_token;
+		const issuance = await grantIssuance.get();
+
+		if (!issuance) {
+			if (ctx.body?.grant_type !== "refresh_token") return;
+			// A repeated refresh can return an earlier provider response without
+			// entering beforeTokenIssuance again.
+			const grant = await findCredentialGrant(ctx.context.adapter, accessToken);
+			if (!grant) return;
+			const details = credentialDetails(
+				grantConfigurations(grant),
+				parseScopes(Reflect.get(response, "scope")),
+			);
+			if (details.length)
+				return ctx.json({ ...response, authorization_details: details });
+			return;
+		}
+
+		if (issuance.credentialAudience) {
+			const payload = await getProviderApi(ctx).validateAccessToken(
+				accessToken,
+				issuance.registration.clientId,
+			);
+			assertReservedGrantClaim(payload);
+		}
+		const expire = Reflect.get(response, "expires_at") as unknown;
+		if (typeof expire !== "number" || !Number.isFinite(expire))
+			throw new APIError("INTERNAL_SERVER_ERROR", { error: "server_error" });
+		const accessExpiry = new Date(expire * 1000);
+
+		const registered = await withCredentialTransaction(ctx, async (adapter) => {
+			const { now } = await readCredentialClock(options, adapter);
+			let expiresAt = accessExpiry;
+			if (typeof Reflect.get(response, "refresh_token") === "string") {
+				const [refresh] = await adapter.findMany<{ expiresAt: Date }>({
+					model: "oauthRefreshToken",
+					where: [
+						{ field: "grantId", value: issuance.grantId },
+						{ field: "clientId", value: issuance.registration.clientId },
+						{ field: "revoked", value: null },
+					],
+					sortBy: { field: "expiresAt", direction: "desc" },
+					limit: 1,
+				});
+				if (refresh && refresh.expiresAt > expiresAt)
+					expiresAt = refresh.expiresAt;
+			}
+			const existing = issuance.existing;
+			if (existing) {
+				if (!existing.expiresAt || existing.expiresAt <= new Date(now)) return;
+				await adapter.updateMany({
+					model: AUTHORIZATION_GRANT_MODEL,
+					where: [
+						{ field: "id", value: existing.id },
+						{ field: "expiresAt", operator: "lt", value: expiresAt },
+					],
+					update: { expiresAt },
+				});
+			}
+			const grant =
+				existing ??
+				(await registerCredentialGrant(
+					adapter,
+					issuance.registration,
+					expiresAt,
+				));
+			if (issuance.credentialAudience)
+				await bindCredentialAccessToken(
+					adapter,
+					grant,
+					accessToken,
+					accessExpiry,
+				);
+			await purgeExpiredCredentialGrants(adapter, new Date(now));
+			return true;
+		});
+
+		if (registered && issuance.credentialAudience) {
+			const details = credentialDetails(
+				issuance.registration.configurations,
+				issuance.scopes,
+			);
+			if (details.length)
+				return ctx.json({ ...response, authorization_details: details });
+		}
+	});
+}
+
+export async function purgeExpiredCredentialGrants(
+	adapter: DBTransactionAdapter,
+	now: Date,
+) {
+	await adapter.deleteMany({
+		model: AUTHORIZATION_GRANT_MODEL,
+		where: [{ field: "expiresAt", value: null }],
+	});
+	for (const model of [AUTHORIZATION_TOKEN_MODEL, AUTHORIZATION_GRANT_MODEL]) {
+		await adapter.deleteMany({
+			model,
+			where: [{ field: "expiresAt", operator: "lte", value: now }],
+		});
+	}
+}
+
+export async function deleteCredentialGrants(
+	adapter: DBTransactionAdapter,
+	where: Where[],
+) {
+	for (;;) {
+		const grants = await adapter.findMany<{ id: string }>({
+			model: AUTHORIZATION_GRANT_MODEL,
+			where,
+			select: ["id"],
+			limit: 100,
+		});
+		if (!grants.length) return;
+		const ids = grants.map(({ id }) => id);
+		await adapter.deleteMany({
+			model: AUTHORIZATION_TOKEN_MODEL,
+			where: [{ field: "grantId", operator: "in", value: ids }],
+		});
+		await adapter.deleteMany({
+			model: AUTHORIZATION_GRANT_MODEL,
+			where: [{ field: "id", operator: "in", value: ids }],
+		});
+	}
 }
