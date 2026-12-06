@@ -73,7 +73,16 @@ export const schema = {
 				references: { model: "user", field: "id", onDelete: "cascade" },
 				index: true,
 			},
-			clientId: { type: "string", required: true, index: true },
+			clientId: {
+				type: "string",
+				required: true,
+				references: {
+					model: "oauthClient",
+					field: "clientId",
+					onDelete: "cascade",
+				},
+				index: true,
+			},
 			expiresAt: { type: "date", required: false, index: true },
 			configurations: { type: "string", required: true },
 		},
@@ -83,6 +92,7 @@ export const schema = {
 		modelName: "oidc4vciToken",
 		fields: {
 			tokenHash: { type: "string", required: true },
+			clientId: { type: "string", required: true, index: true },
 			grantId: {
 				type: "string",
 				required: true,

@@ -1,5 +1,4 @@
 import type {
-	OAuthAuthorizationDetail,
 	OAuthExtensionGrantHandler,
 	OAuthProviderApi,
 } from "@better-auth/oauth-provider";
@@ -12,11 +11,14 @@ import {
 	createIssuanceApproval,
 	findIssuanceApproval,
 } from "./approval";
+import { narrowCredentialSelection } from "./authorization-details";
 import {
 	assertReservedGrantClaim,
 	bindCredentialAccessToken,
+	credentialDetails,
 	purgeExpiredCredentialGrants,
 	registerCredentialGrant,
+	requireGrantClient,
 } from "./authorization-grant";
 import { readCredentialClock } from "./clock";
 import { VERIFICATION_TYPES } from "./constants";
@@ -219,12 +221,14 @@ export function createPreAuthorizedCodeHandler(
 
 		const credentialIdentifier = generateRandomString(32, "a-z", "A-Z", "0-9");
 
-		const detail = {
-			type: "openid_credential",
-			credential_configuration_id: value.credentialConfigurationId,
-			credential_identifiers: [credentialIdentifier],
-			claims: value.claims,
-		} satisfies OAuthAuthorizationDetail;
+		const configurations = narrowCredentialSelection(ctx, options, [
+			{
+				id: value.credentialConfigurationId,
+				requestedClaims: resolveRequestedClaims(value.claims),
+				credentialIdentifier,
+			},
+		]);
+		const details = credentialDetails(ctx, options, configurations, scopes);
 		const approval = {
 			type: VERIFICATION_TYPES.CREDENTIAL_IDENTIFIER,
 			issuerState: value.issuerState,
@@ -239,7 +243,7 @@ export function createPreAuthorizedCodeHandler(
 			record: verification,
 			reject: () => invalidGrant("invalid pre-authorized code"),
 		};
-		return withCredentialTransaction(ctx, async (adapter) => {
+		const tokens = await withCredentialTransaction(ctx, async (adapter) => {
 			const { now } = await readCredentialClock(options, adapter);
 			await commitIssuanceApprovals(adapter, [codeApproval], new Date(now));
 			const cleared = await adapter.updateMany({
@@ -270,7 +274,11 @@ export function createPreAuthorizedCodeHandler(
 				user,
 				resources,
 				confirmation,
-				authorizationDetails: [detail],
+				// beta.12 interprets locations as access-token audiences. OID4VCI
+				// uses the issuer URL here and the credential endpoint as the audience.
+				authorizationDetails: details.map(
+					({ locations: _locations, ...detail }) => detail,
+				),
 				accessTokenClaims: {
 					credential_configuration_id: value.credentialConfigurationId,
 					issuer_state: value.issuerState,
@@ -290,13 +298,7 @@ export function createPreAuthorizedCodeHandler(
 					providerGrant: `pre_authorized_code:${verification.id}`,
 					userId: user.id,
 					clientId: client.clientId,
-					configurations: [
-						{
-							id: detail.credential_configuration_id,
-							requestedClaims: resolveRequestedClaims(detail.claims),
-							credentialIdentifier,
-						},
-					],
+					configurations,
 				},
 				expiresAt,
 			);
@@ -315,6 +317,8 @@ export function createPreAuthorizedCodeHandler(
 			);
 			return tokens;
 		});
+		await requireGrantClient(ctx, client.clientId);
+		return { ...tokens, authorization_details: details };
 	};
 }
 

@@ -5,11 +5,7 @@ import { createHMAC } from "@better-auth/utils/hmac";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import * as z from "zod";
 import { PROTECTED_CREDENTIAL_CLAIMS } from "./constants";
-import type {
-	CredentialConfiguration,
-	Oidc4vciOptions,
-	RequestedClaim,
-} from "./types";
+import type { Oidc4vciOptions, RequestedClaim } from "./types";
 import { defaultRequestedClaims, resolveRequestedClaims } from "./utils/claims";
 import {
 	resolveAuthorizationServers,
@@ -20,6 +16,7 @@ import { getProviderApi } from "./utils/token";
 
 const DETAILS = "oidc4vci_authorization_details";
 const REQUESTED_SCOPES = "oidc4vci_requested_scopes";
+const DETAIL_CONFIGURATIONS = "oidc4vci_detail_configurations";
 const SIGNATURE = "oidc4vci_selection_signature";
 const acceptedSelection = defineRequestState<string | undefined>(
 	() => undefined,
@@ -43,8 +40,6 @@ const detailsSchema = z
 		}),
 	)
 	.min(1);
-
-type CredentialDetail = z.infer<typeof detailsSchema>[number];
 
 export type ApprovedConfiguration = {
 	id: string;
@@ -86,6 +81,7 @@ function parseCredentialDetails(
 	ctx: GenericEndpointContext,
 	options: Oidc4vciOptions,
 	raw: unknown,
+	allowEmptyClaims = false,
 ) {
 	const parsed = detailsSchema.safeParse(raw);
 	if (!parsed.success)
@@ -100,6 +96,8 @@ function parseCredentialDetails(
 		locations,
 		claims,
 	} of parsed.data) {
+		if (!allowEmptyClaims && claims?.length === 0)
+			invalidDetails("claims must be a nonempty array when provided");
 		if (ids.has(id))
 			invalidDetails("select each credential configuration once");
 		ids.add(id);
@@ -127,6 +125,7 @@ function detailsInput(
 	challenge: unknown,
 	details: string,
 	scopes: string,
+	configurationIds: string,
 ) {
 	return JSON.stringify([
 		DETAILS,
@@ -135,92 +134,157 @@ function detailsInput(
 		challenge ?? null,
 		details,
 		scopes,
+		configurationIds,
 	]);
 }
 
-function detailsConfiguration(
-	cfg: CredentialConfiguration,
-	detail: CredentialDetail,
-): ApprovedConfiguration {
-	return {
-		id: cfg.id,
-		scope: cfg.scope,
-		requestedClaims: detail.claims?.length
-			? resolveRequestedClaims(detail.claims)
-			: defaultRequestedClaims(cfg),
-		credentialIdentifier: crypto.randomUUID(),
-	};
+export function credentialClaimPaths(claims: RequestedClaim[]) {
+	return claims.map(
+		({ name, mandatory }): { path: [string]; mandatory?: true } => ({
+			path: [name],
+			...(mandatory && { mandatory }),
+		}),
+	);
+}
+
+export function credentialLocations(
+	ctx: GenericEndpointContext,
+	options: Oidc4vciOptions,
+) {
+	return resolveAuthorizationServers(options)?.length
+		? { locations: [resolveCredentialIssuer(ctx, options)] }
+		: {};
+}
+
+function selectsCredentialResource(
+	ctx: GenericEndpointContext,
+	options: Oidc4vciOptions,
+	request: object,
+) {
+	const resource: unknown = Reflect.get(request, "resource");
+	const resources = typeof resource === "string" ? [resource] : resource;
+	return (
+		Array.isArray(resources) &&
+		resources.includes(resolveCredentialAudience(ctx, options))
+	);
 }
 
 /** Requests fresh consent with a readable, authenticated selection. */
 export function adaptCredentialAuthorizationRequest(options: Oidc4vciOptions) {
 	return createAuthMiddleware(async (ctx) => {
-		const body = ctx.body as Record<string, unknown> | undefined;
-		if (!body || body.authorization_details === undefined) return;
-		const raw = decodeDetails(body.authorization_details);
-		if (!containsCredentialDetails(raw)) return;
+		const pushed = ctx.path === "/oauth2/par";
+		const parameters = (
+			pushed || ctx.method === "POST" ? ctx.body : ctx.query
+		) as Record<string, unknown> | undefined;
+		if (!parameters || (!pushed && parameters.request_uri !== undefined))
+			return;
+		const raw = decodeDetails(parameters.authorization_details);
+		const hasDetails = containsCredentialDetails(raw);
+		if (!hasDetails && !selectsCredentialResource(ctx, options, parameters))
+			return;
 		if (
-			body[DETAILS] !== undefined ||
-			body[SIGNATURE] !== undefined ||
-			body[REQUESTED_SCOPES] !== undefined
+			parameters[DETAILS] !== undefined ||
+			parameters[SIGNATURE] !== undefined ||
+			parameters[REQUESTED_SCOPES] !== undefined ||
+			parameters[DETAIL_CONFIGURATIONS] !== undefined
 		)
 			invalidDetails("unexpected credential authorization parameters");
 
-		const details = parseCredentialDetails(ctx, options, raw);
-		if (body.scope !== undefined && typeof body.scope !== "string")
+		const explicit = hasDetails
+			? parseCredentialDetails(ctx, options, raw)
+			: [];
+		const scope = parseScopes(parameters.scope);
+		const potentialScope = options.credentialConfigurations.some(
+			({ scope: value }) => value && scope.includes(value),
+		);
+		if (!hasDetails && !potentialScope && parameters.scope !== undefined)
+			return;
+		if (parameters.scope !== undefined && typeof parameters.scope !== "string")
 			throw new APIError("BAD_REQUEST", { error: "invalid_scope" });
-		const requestedScopes = parseScopes(body.scope).join(" ");
-		const scope = new Set(parseScopes(requestedScopes));
-		for (const detail of details) {
-			const cfg = options.credentialConfigurations.find(
-				({ id }) => id === detail.credential_configuration_id,
-			);
-			if (!cfg?.scope)
+
+		const provider = getProviderApi(ctx, "authorization_code");
+		const providerOptions = ctx.context.getPlugin("oauth-provider")?.options;
+		let client: Awaited<ReturnType<typeof provider.getClient>> = null;
+		if (pushed) {
+			await provider.challengeDpopNonce();
+			({ client } = await provider.authenticateClient({
+				requireCredentials: false,
+			}));
+		} else if (typeof parameters.client_id === "string") {
+			client = await provider.getClient(parameters.client_id);
+		}
+		if (!client) return;
+
+		const allowedScopes = client.scopes ?? providerOptions?.scopes ?? [];
+		const defaults = providerOptions?.clientRegistrationDefaultScopes;
+		const requestedScopes =
+			parameters.scope === undefined
+				? allowedScopes.filter((value) => !defaults || defaults.includes(value))
+				: scope;
+		const selections = new Map(
+			explicit.map((detail) => [detail.credential_configuration_id, detail]),
+		);
+		const effectiveScopes = new Set(requestedScopes);
+		for (const { credential_configuration_id: id } of explicit) {
+			const scope = options.credentialConfigurations.find(
+				(cfg) => cfg.id === id,
+			)?.scope;
+			if (!scope)
 				invalidDetails(
 					"credential authorization details must select a configured scope",
 				);
-			scope.add(cfg.scope);
+			effectiveScopes.add(scope);
 		}
-		const prompts = new Set(parseScopes(body.prompt));
+		for (const cfg of options.credentialConfigurations) {
+			const detail = selections.get(cfg.id);
+			if (!detail && (!cfg.scope || !requestedScopes.includes(cfg.scope)))
+				continue;
+			selections.set(cfg.id, {
+				type: "openid_credential",
+				credential_configuration_id: cfg.id,
+				...credentialLocations(ctx, options),
+				...detail,
+				claims:
+					detail?.claims ?? credentialClaimPaths(defaultRequestedClaims(cfg)),
+			});
+		}
+		if (!selections.size) return;
+		const prompts = new Set(parseScopes(parameters.prompt));
 		if (prompts.has("none"))
-			invalidDetails("credential authorization details require fresh consent");
+			invalidDetails("credential authorization requires fresh consent");
 		prompts.add("consent");
 
-		const provider = getProviderApi(ctx, "authorization_code");
-		await provider.challengeDpopNonce();
-		const { clientId } = await provider.authenticateClient({
-			requireCredentials: false,
-		});
-
 		const audience = resolveCredentialAudience(ctx, options);
-		// An explicit list can include other resources. The provider still validates
-		// that list and authenticates any request that has not already been proved.
-		const resources =
-			typeof body.resource === "string" ? [body.resource] : body.resource;
 		if (
-			resources !== undefined &&
-			(!Array.isArray(resources) || !resources.includes(audience))
+			parameters.resource !== undefined &&
+			!selectsCredentialResource(ctx, options, parameters)
 		)
 			invalidDetails(
 				"credential authorization details require the credential resource",
 			);
-		const readable = JSON.stringify(details);
-		body[DETAILS] = readable;
-		body[REQUESTED_SCOPES] = requestedScopes;
-		body[SIGNATURE] = await hmac.sign(
+		const readable = JSON.stringify(Array.from(selections.values()));
+		const scopes = requestedScopes.join(" ");
+		const configurationIds = JSON.stringify(
+			explicit.map((detail) => detail.credential_configuration_id),
+		);
+		parameters[DETAILS] = readable;
+		parameters[REQUESTED_SCOPES] = scopes;
+		parameters[DETAIL_CONFIGURATIONS] = configurationIds;
+		parameters[SIGNATURE] = await hmac.sign(
 			ctx.context.secret,
 			detailsInput(
-				clientId,
+				client.clientId,
 				audience,
-				body.code_challenge,
+				parameters.code_challenge,
 				readable,
-				requestedScopes,
+				scopes,
+				configurationIds,
 			),
 		);
-		body.resource ??= audience;
-		body.scope = Array.from(scope).join(" ");
-		body.prompt = Array.from(prompts).join(" ");
-		Reflect.deleteProperty(body, "authorization_details");
+		parameters.resource ??= audience;
+		parameters.scope = Array.from(effectiveScopes).join(" ");
+		parameters.prompt = Array.from(prompts).join(" ");
+		if (hasDetails) Reflect.deleteProperty(parameters, "authorization_details");
 	});
 }
 
@@ -245,12 +309,19 @@ export async function readAuthorizationDetails(
 	const readable: unknown = Reflect.get(query, DETAILS);
 	const signature: unknown = Reflect.get(query, SIGNATURE);
 	const scopes: unknown = Reflect.get(query, REQUESTED_SCOPES);
-	if (readable === undefined && signature === undefined && scopes === undefined)
+	const configurationIds: unknown = Reflect.get(query, DETAIL_CONFIGURATIONS);
+	if (
+		readable === undefined &&
+		signature === undefined &&
+		scopes === undefined &&
+		configurationIds === undefined
+	)
 		return;
 	if (
 		typeof readable !== "string" ||
 		typeof signature !== "string" ||
 		typeof scopes !== "string" ||
+		typeof configurationIds !== "string" ||
 		!(await hmac.verify(
 			ctx.context.secret,
 			detailsInput(
@@ -259,6 +330,7 @@ export async function readAuthorizationDetails(
 				Reflect.get(query, "code_challenge"),
 				readable,
 				scopes,
+				configurationIds,
 			),
 			signature,
 		))
@@ -267,9 +339,14 @@ export async function readAuthorizationDetails(
 			"credential authorization selection does not match the grant",
 		);
 	return {
-		details: parseCredentialDetails(ctx, options, decodeDetails(readable)),
+		details: parseCredentialDetails(
+			ctx,
+			options,
+			decodeDetails(readable),
+			true,
+		),
+		detailIds: new Set(JSON.parse(configurationIds) as string[]),
 		signature,
-		scopes: parseScopes(scopes),
 	};
 }
 
@@ -286,14 +363,19 @@ export async function requireCredentialConsent(
 		clientId,
 	);
 	if (
-		selected &&
-		!parseScopes(Reflect.get(query, "prompt")).includes("consent") &&
-		(await acceptedSelection.get()) !== selected.signature
+		(!selected &&
+			selectsCredentialResource(ctx, options, query) &&
+			options.credentialConfigurations.some(
+				({ scope }) =>
+					scope && parseScopes(Reflect.get(query, "scope")).includes(scope),
+			)) ||
+		(selected &&
+			!parseScopes(Reflect.get(query, "prompt")).includes("consent") &&
+			(await acceptedSelection.get()) !== selected.signature)
 	) {
 		throw new APIError("BAD_REQUEST", {
 			error: "consent_required",
-			error_description:
-				"credential authorization details require fresh consent",
+			error_description: "credential authorization requires fresh consent",
 		});
 	}
 }
@@ -303,33 +385,36 @@ export function parseScopes(scope: unknown) {
 }
 
 export function selectApprovedConfigurations(
-	ctx: GenericEndpointContext,
 	options: Oidc4vciOptions,
 	scopes: string[],
-	authorization?: { details: CredentialDetail[]; scopes: string[] },
+	authorization: NonNullable<
+		Awaited<ReturnType<typeof readAuthorizationDetails>>
+	>,
 ) {
-	const details = new Map(
-		authorization?.details.map((detail) => [
-			detail.credential_configuration_id,
-			detail,
-		]),
-	);
-	const configurations = options.credentialConfigurations.flatMap((cfg) => {
-		if (!cfg.scope || !scopes.includes(cfg.scope)) return [];
-		const detail = details.get(cfg.id);
-		if (!detail && authorization && !authorization.scopes.includes(cfg.scope))
-			return [];
+	return authorization.details.flatMap((detail): ApprovedConfiguration[] => {
+		const id = detail.credential_configuration_id;
+		const cfg = options.credentialConfigurations.find(
+			(candidate) => candidate.id === id,
+		);
+		if (!cfg?.scope || !scopes.includes(cfg.scope)) return [];
 		return [
-			detail
-				? detailsConfiguration(cfg, detail)
-				: {
-						id: cfg.id,
-						scope: cfg.scope,
-						requestedClaims: defaultRequestedClaims(cfg),
-					},
+			{
+				id,
+				scope: cfg.scope,
+				requestedClaims: resolveRequestedClaims(detail.claims ?? []),
+				credentialIdentifier: authorization.detailIds.has(id)
+					? crypto.randomUUID()
+					: undefined,
+			},
 		];
 	});
+}
 
+export function narrowCredentialSelection(
+	ctx: GenericEndpointContext,
+	options: Oidc4vciOptions,
+	configurations: ApprovedConfiguration[],
+) {
 	const requested = (ctx.body as Record<string, unknown> | undefined)
 		?.authorization_details;
 	if (requested === undefined) return configurations;
@@ -338,14 +423,17 @@ export function selectApprovedConfigurations(
 		options,
 		decodeDetails(requested),
 	);
+	const issuer = resolveCredentialIssuer(ctx, options);
 	const byId = new Map(configurations.map((cfg) => [cfg.id, cfg]));
 	for (const detail of narrowing) {
+		if (detail.locations?.some((location) => location !== issuer))
+			invalidDetails("credential location was not authorized");
 		const current = byId.get(detail.credential_configuration_id);
 		if (!current) invalidDetails("credential configuration was not authorized");
 		const authorized = new Map(
 			current.requestedClaims.map((claim) => [claim.name, claim]),
 		);
-		const selected = detail.claims?.length
+		const selected = detail.claims
 			? resolveRequestedClaims(detail.claims)
 			: current.requestedClaims;
 		const claims = selected.map(({ name, mandatory }) => {

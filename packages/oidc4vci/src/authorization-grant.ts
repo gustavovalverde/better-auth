@@ -1,12 +1,20 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { defineRequestState } from "@better-auth/core/context";
 import type { DBTransactionAdapter, Where } from "@better-auth/core/db/adapter";
-import type { OAuthProviderExtension } from "@better-auth/oauth-provider";
+import type {
+	OAuthAuthorizationDetail,
+	OAuthOptions,
+	OAuthProviderExtension,
+} from "@better-auth/oauth-provider";
 import { createHash } from "@better-auth/utils/hash";
 import { APIError, createAuthMiddleware } from "better-auth/api";
+import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import type { ApprovedConfiguration } from "./authorization-details";
 import {
+	credentialClaimPaths,
+	credentialLocations,
 	invalidDetails,
+	narrowCredentialSelection,
 	parseScopes,
 	readAuthorizationDetails,
 	requireCredentialConsent,
@@ -46,9 +54,12 @@ type GrantIssuance = {
 	registration: GrantRegistration;
 	existing?: AuthorizationGrant;
 	credentialAudience: boolean;
-	scopes: string[];
-	grantId: string;
 };
+
+const REFRESH_BINDING = "oidc4vci_refresh_binding";
+const DEFAULT_REFRESH_TOKEN_TTL = 30 * 24 * 60 * 60;
+
+const revocationCallbacks = new WeakSet<OAuthOptions<string[]>>();
 
 const grantIssuance = defineRequestState<GrantIssuance | undefined>(
 	() => undefined,
@@ -96,6 +107,7 @@ export async function bindCredentialAccessToken(
 		data: {
 			tokenHash: await hashCredentialAccessToken(accessToken),
 			grantId: grant.id,
+			clientId: grant.clientId,
 			expiresAt,
 		},
 	});
@@ -149,25 +161,37 @@ function issuerToken(
 	ctx: GenericEndpointContext,
 	resources?: string[],
 ) {
-	return (
-		resources?.length === 1 &&
-		resources[0] === resolveCredentialAudience(ctx, options)
-	);
+	return resources?.includes(resolveCredentialAudience(ctx, options)) ?? false;
 }
 
 export function credentialAuthorizationGrantExtension(
 	options: Oidc4vciOptions,
-): Pick<OAuthProviderExtension, "beforeAuthorization" | "beforeTokenIssuance"> {
+): Pick<
+	OAuthProviderExtension,
+	"beforeAuthorization" | "beforeTokenIssuance" | "tokenResponseFields"
+> {
 	return {
 		async beforeAuthorization({ ctx, query, client }) {
 			await requireCredentialConsent(ctx, options, query, client.clientId);
+		},
+		async tokenResponseFields({ ctx, grantType }) {
+			const issuance = await grantIssuance.get();
+			if (grantType !== "refresh_token" || !issuance?.credentialAudience)
+				return {};
+			// The provider caches its response before endpoint after-hooks run.
+			// Carry the validated grant into that cached response and strip it whenever it is delivered.
+			return {
+				[REFRESH_BINDING]: await symmetricEncrypt({
+					key: ctx.context.secret,
+					data: issuance.registration.providerGrant,
+				}),
+			};
 		},
 		async beforeTokenIssuance({
 			ctx,
 			grantType,
 			user,
 			client,
-			scopes,
 			resources,
 			grantId,
 			verificationValue,
@@ -192,8 +216,6 @@ export function credentialAuthorizationGrantExtension(
 				await grantIssuance.set({
 					existing,
 					credentialAudience,
-					scopes,
-					grantId,
 					registration: {
 						providerGrant: grantId,
 						userId: user.id,
@@ -218,17 +240,19 @@ export function credentialAuthorizationGrantExtension(
 				query,
 				client.clientId,
 			);
-			const configurations = selectApprovedConfigurations(
+			if (!authorization) return;
+			const configurations = narrowCredentialSelection(
 				ctx,
 				options,
-				parseScopes(query.scope),
-				authorization,
+				selectApprovedConfigurations(
+					options,
+					parseScopes(query.scope),
+					authorization,
+				),
 			);
 			if (!configurations.length) return;
 			await grantIssuance.set({
 				credentialAudience,
-				scopes,
-				grantId,
 				registration: {
 					providerGrant: grantId,
 					userId: user.id,
@@ -240,21 +264,23 @@ export function credentialAuthorizationGrantExtension(
 	};
 }
 
-function credentialDetails(
+export function credentialDetails(
+	ctx: GenericEndpointContext,
+	options: Oidc4vciOptions,
 	configurations: ApprovedConfiguration[],
 	scopes: string[],
-) {
+): OAuthAuthorizationDetail[] {
 	return configurations.flatMap((cfg) =>
-		cfg.credentialIdentifier && cfg.scope && scopes.includes(cfg.scope)
+		cfg.credentialIdentifier && (!cfg.scope || scopes.includes(cfg.scope))
 			? [
 					{
 						type: "openid_credential",
 						credential_configuration_id: cfg.id,
 						credential_identifiers: [cfg.credentialIdentifier],
-						claims: cfg.requestedClaims.map(({ name, mandatory }) => ({
-							path: [name],
-							...(mandatory && { mandatory }),
-						})),
+						...credentialLocations(ctx, options),
+						...(cfg.requestedClaims.length && {
+							claims: credentialClaimPaths(cfg.requestedClaims),
+						}),
 					},
 				]
 			: [],
@@ -272,91 +298,195 @@ export function finishCredentialAuthorization(options: Oidc4vciOptions) {
 		)
 			return;
 		const accessToken = response.access_token;
-		const issuance = await grantIssuance.get();
-
-		if (!issuance) {
-			if (ctx.body?.grant_type !== "refresh_token") return;
-			// A repeated refresh can return an earlier provider response without
-			// entering beforeTokenIssuance again.
-			const grant = await findCredentialGrant(ctx.context.adapter, accessToken);
-			if (!grant) return;
-			const details = credentialDetails(
-				grantConfigurations(grant),
-				parseScopes(Reflect.get(response, "scope")),
-			);
-			if (details.length)
-				return ctx.json({ ...response, authorization_details: details });
-			return;
+		const { [REFRESH_BINDING]: refreshBinding, ...publicResponse } =
+			response as Record<string, unknown>;
+		let issuance = await grantIssuance.get();
+		if (
+			!issuance &&
+			typeof refreshBinding === "string" &&
+			ctx.body?.grant_type === "refresh_token"
+		) {
+			const grantId = await symmetricDecrypt({
+				key: ctx.context.secret,
+				data: refreshBinding,
+			});
+			const existing = await registeredGrant(ctx.context.adapter, grantId);
+			if (existing) {
+				if (ctx.body.authorization_details !== undefined)
+					invalidDetails(
+						"refresh uses the credential selection approved at code redemption",
+					);
+				issuance = {
+					existing,
+					credentialAudience: true,
+					registration: {
+						providerGrant: grantId,
+						userId: existing.userId,
+						clientId: existing.clientId,
+						configurations: grantConfigurations(existing),
+					},
+				};
+			}
 		}
+		if (!issuance)
+			return refreshBinding === undefined
+				? undefined
+				: ctx.json(publicResponse);
 
-		if (issuance.credentialAudience) {
+		const { registration, existing, credentialAudience } = issuance;
+		if (credentialAudience) {
 			const payload = await getProviderApi(ctx).validateAccessToken(
 				accessToken,
-				issuance.registration.clientId,
+				registration.clientId,
 			);
 			assertReservedGrantClaim(payload);
 		}
-		const expire = Reflect.get(response, "expires_at") as unknown;
+		const expire = publicResponse.expires_at;
 		if (typeof expire !== "number" || !Number.isFinite(expire))
 			throw new APIError("INTERNAL_SERVER_ERROR", { error: "server_error" });
 		const accessExpiry = new Date(expire * 1000);
-
-		const registered = await withCredentialTransaction(ctx, async (adapter) => {
-			const { now } = await readCredentialClock(options, adapter);
-			let expiresAt = accessExpiry;
-			if (typeof Reflect.get(response, "refresh_token") === "string") {
-				const [refresh] = await adapter.findMany<{ expiresAt: Date }>({
-					model: "oauthRefreshToken",
-					where: [
-						{ field: "grantId", value: issuance.grantId },
-						{ field: "clientId", value: issuance.registration.clientId },
-						{ field: "revoked", value: null },
-					],
-					sortBy: { field: "expiresAt", direction: "desc" },
-					limit: 1,
-				});
-				if (refresh && refresh.expiresAt > expiresAt)
-					expiresAt = refresh.expiresAt;
-			}
-			const existing = issuance.existing;
-			if (existing) {
-				if (!existing.expiresAt || existing.expiresAt <= new Date(now)) return;
-				await adapter.updateMany({
-					model: AUTHORIZATION_GRANT_MODEL,
-					where: [
-						{ field: "id", value: existing.id },
-						{ field: "expiresAt", operator: "lt", value: expiresAt },
-					],
-					update: { expiresAt },
-				});
-			}
-			const grant =
-				existing ??
-				(await registerCredentialGrant(
-					adapter,
-					issuance.registration,
-					expiresAt,
-				));
-			if (issuance.credentialAudience)
-				await bindCredentialAccessToken(
-					adapter,
-					grant,
-					accessToken,
-					accessExpiry,
-				);
-			await purgeExpiredCredentialGrants(adapter, new Date(now));
-			return true;
-		});
-
-		if (registered && issuance.credentialAudience) {
-			const details = credentialDetails(
-				issuance.registration.configurations,
-				issuance.scopes,
-			);
-			if (details.length)
-				return ctx.json({ ...response, authorization_details: details });
+		const accessTTL = publicResponse.expires_in;
+		const providerTTL =
+			ctx.context.getPlugin("oauth-provider")?.options.refreshTokenExpiresIn;
+		// beta.12 does not return the refresh expiry. The configured lifetime is
+		// an upper bound when a resource shortens it. The provider still verifies
+		// the actual refresh token before calling beforeTokenIssuance.
+		const expiresAt =
+			typeof publicResponse.refresh_token === "string" &&
+			typeof accessTTL === "number"
+				? new Date(
+						Math.max(
+							expire,
+							expire - accessTTL + (providerTTL ?? DEFAULT_REFRESH_TOKEN_TTL),
+						) * 1000,
+					)
+				: accessExpiry;
+		// In MongoDB, the first write initializes the unique token index.
+		// A transactional read must not hold that collection open during setup.
+		const alreadyBound =
+			existing &&
+			credentialAudience &&
+			(await findCredentialGrant(ctx.context.adapter, accessToken))?.id ===
+				existing.id;
+		try {
+			await withCredentialTransaction(ctx, async (adapter) => {
+				const { now } = await readCredentialClock(options, adapter);
+				const grant = existing
+					? await registeredGrant(adapter, registration.providerGrant)
+					: await registerCredentialGrant(adapter, registration, expiresAt);
+				if (!grant?.expiresAt || grant.expiresAt <= new Date(now)) return;
+				if (existing) {
+					await adapter.updateMany({
+						model: AUTHORIZATION_GRANT_MODEL,
+						where: [
+							{ field: "id", value: grant.id },
+							{ field: "expiresAt", operator: "lt", value: expiresAt },
+						],
+						update: { expiresAt },
+					});
+				}
+				if (credentialAudience && !alreadyBound) {
+					await bindCredentialAccessToken(
+						adapter,
+						grant,
+						accessToken,
+						accessExpiry,
+					);
+				}
+				await purgeExpiredCredentialGrants(adapter, new Date(now));
+			});
+		} catch (error) {
+			// A competing refresh can insert the same binding first. Roll back
+			// before reading it, including on adapters that abort on unique errors.
+			if (
+				!existing ||
+				!credentialAudience ||
+				(await findCredentialGrant(ctx.context.adapter, accessToken))?.id !==
+					existing.id
+			)
+				throw error;
 		}
+
+		await requireGrantClient(ctx, registration.clientId);
+
+		const stored = credentialAudience
+			? await findCredentialGrant(ctx.context.adapter, accessToken)
+			: null;
+		const details = stored
+			? credentialDetails(
+					ctx,
+					options,
+					grantConfigurations(stored),
+					parseScopes(publicResponse.scope),
+				)
+			: [];
+		if (details.length)
+			return ctx.json({ ...publicResponse, authorization_details: details });
+		if (refreshBinding !== undefined) return ctx.json(publicResponse);
 	});
+}
+
+/** The provider reports grant revocations through its public callback. */
+export function registerGrantRevocation(provider: OAuthOptions<string[]>) {
+	if (revocationCallbacks.has(provider)) return;
+	const callback = provider.onTokenRevoked;
+	provider.onTokenRevoked = async (event) => {
+		try {
+			const grantId = event.type === "access_token" ? undefined : event.grantId;
+			if (grantId) {
+				const providerGrant = await grantKey(grantId);
+				await withCredentialTransaction(event.ctx, async (adapter) => {
+					await deleteCredentialGrants(adapter, [
+						{ field: "providerGrant", value: providerGrant },
+						{ field: "clientId", value: event.clientId },
+					]);
+				});
+			}
+		} finally {
+			await callback?.(event);
+		}
+	};
+	revocationCallbacks.add(provider);
+}
+
+function usesApplicationClientCascade(ctx: GenericEndpointContext) {
+	const { id, options } = ctx.context.adapter;
+	return (
+		id === "mongodb-adapter" ||
+		(id === "prisma" && options?.provider === "mongodb")
+	);
+}
+
+export async function deleteClientCredentialGrants(
+	ctx: GenericEndpointContext,
+	clientId: string,
+) {
+	if (!usesApplicationClientCascade(ctx)) return;
+	const where = [{ field: "clientId", value: clientId }];
+	await withCredentialTransaction(ctx, async (adapter) => {
+		await adapter.deleteMany({ model: AUTHORIZATION_GRANT_MODEL, where });
+		await adapter.deleteMany({ model: AUTHORIZATION_TOKEN_MODEL, where });
+	});
+}
+
+export async function requireGrantClient(
+	ctx: GenericEndpointContext,
+	clientId: string,
+) {
+	if (!usesApplicationClientCascade(ctx)) return;
+	// A deletion can overlap registration on MongoDB. Check again after
+	// commit, without turning a temporary lookup failure into a lost grant.
+	try {
+		if (await getProviderApi(ctx).getClient(clientId)) return;
+		await deleteClientCredentialGrants(ctx, clientId);
+	} catch (error) {
+		ctx.context.logger.error(
+			"Could not verify credential grant client after commit",
+			error,
+		);
+		return;
+	}
+	throw new APIError("BAD_REQUEST", { error: "invalid_client" });
 }
 
 export async function purgeExpiredCredentialGrants(

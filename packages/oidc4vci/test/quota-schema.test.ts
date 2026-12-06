@@ -1,5 +1,7 @@
+import { oauthProvider } from "@better-auth/oauth-provider";
 import { betterAuth } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
+import { jwt } from "better-auth/plugins/jwt";
 import { expect, it } from "vitest";
 import { oidc4vci, schema } from "../src";
 import { createQuotaDatabases, quotaDatabases } from "./quota-databases";
@@ -30,10 +32,19 @@ for (const { name, enabled } of quotaDatabases) {
 				signedExpiresAt: _expires,
 				...fields
 			} = issued.fields;
+			const provider = () =>
+				oauthProvider({
+					loginPage: "/login",
+					consentPage: "/consent",
+				});
+			const keys = jwt();
 			const oldConfig = {
+				baseURL: "http://localhost:3000",
 				database,
 				secret: "test-secret-for-upgrading-the-credential-quota",
 				plugins: [
+					keys,
+					provider(),
 					{
 						...plugin,
 						schema: {
@@ -74,7 +85,10 @@ for (const { name, enabled } of quotaDatabases) {
 				},
 			});
 
-			const currentConfig = { ...oldConfig, plugins: [plugin] };
+			const currentConfig = {
+				...oldConfig,
+				plugins: [keys, provider(), plugin],
+			};
 			const migration = await getMigrations(currentConfig);
 			const sql = await migration.compileMigrations();
 			expect(sql).toContain("oidc4vciCredentialQuota");

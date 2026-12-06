@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { betterAuth } from "better-auth";
 import { decodeJwt } from "jose";
+import type { Kysely } from "kysely";
 import { expect, it } from "vitest";
 import {
 	AUTH_BASE_URL,
@@ -139,10 +140,29 @@ async function authorizeWallet(
 		`${AUTH_BASE_URL}/oauth2/authorize?${query}`,
 		{ headers, redirect: "manual" },
 	);
-	const code = new URL(
+	let location = new URL(
 		authorization.headers.get("location") ?? "",
 		AUTH_BASE_URL,
-	).searchParams.get("code");
+	);
+	if (location.pathname === "/consent") {
+		const consentHeaders = new Headers(headers);
+		consentHeaders.set("content-type", "application/json");
+		consentHeaders.set("origin", new URL(AUTH_BASE_URL).origin);
+		const consent = await issuer.customFetchImpl(
+			`${AUTH_BASE_URL}/oauth2/consent`,
+			{
+				method: "POST",
+				headers: consentHeaders,
+				body: JSON.stringify({
+					accept: true,
+					oauth_query: location.searchParams.toString(),
+				}),
+			},
+		);
+		expect(consent.status, await consent.clone().text()).toBe(200);
+		location = new URL((await consent.json()).url, AUTH_BASE_URL);
+	}
+	const code = location.searchParams.get("code");
 	expect(code).toBeTruthy();
 	const response = await issuer.customFetchImpl(
 		`${AUTH_BASE_URL}/oauth2/token`,
@@ -434,6 +454,30 @@ for (const { name, enabled } of quotaDatabases) {
 				migrate,
 			} = await createQuotaDatabases(name);
 			const issuer = await createIssuer({ database, migrateDatabase: migrate });
+			if (name === "MySQL") {
+				// MySQL ignores inline REFERENCES in the built-in Kysely migration.
+				// Apply the table-level constraint as documented for this adapter.
+				await (database as { db: Kysely<unknown> }).db.schema
+					.alterTable("oidc4vciAuthorizationGrant")
+					.addForeignKeyConstraint(
+						"oidc4vci_grant_client_fk",
+						["clientId"],
+						"oauthClient",
+						["clientId"],
+					)
+					.onDelete("cascade")
+					.execute();
+				await (database as { db: Kysely<unknown> }).db.schema
+					.alterTable("oidc4vciToken")
+					.addForeignKeyConstraint(
+						"oidc4vci_token_grant_fk",
+						["grantId"],
+						"oidc4vciAuthorizationGrant",
+						["id"],
+					)
+					.onDelete("cascade")
+					.execute();
+			}
 			const { clientId, headers } = await issuer.issueAccessToken();
 			const { adapter } = await issuer.auth.$context;
 			expect(await adapter.count({ model: "oidc4vciAuthorizationGrant" })).toBe(
@@ -442,19 +486,26 @@ for (const { name, enabled } of quotaDatabases) {
 			expect(await adapter.count({ model: "oidc4vciAuthorizationToken" })).toBe(
 				1,
 			);
-			const deleted = await issuer.customFetchImpl(
-				`${AUTH_BASE_URL}/oauth2/delete-client`,
-				{
-					method: "POST",
-					headers: new Headers([
-						...headers,
-						["content-type", "application/json"],
-						["origin", new URL(AUTH_BASE_URL).origin],
-					]),
-					body: JSON.stringify({ client_id: clientId }),
-				},
-			);
-			expect(deleted.status, await deleted.clone().text()).toBe(200);
+			if (name === "MongoDB") {
+				const deleted = await issuer.customFetchImpl(
+					`${AUTH_BASE_URL}/oauth2/delete-client`,
+					{
+						method: "POST",
+						headers: new Headers([
+							...headers,
+							["content-type", "application/json"],
+							["origin", new URL(AUTH_BASE_URL).origin],
+						]),
+						body: JSON.stringify({ client_id: clientId }),
+					},
+				);
+				expect(deleted.status, await deleted.clone().text()).toBe(200);
+			} else {
+				await adapter.delete({
+					model: "oauthClient",
+					where: [{ field: "clientId", value: clientId }],
+				});
+			}
 			expect(await adapter.count({ model: "oidc4vciAuthorizationGrant" })).toBe(
 				0,
 			);

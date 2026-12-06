@@ -10,7 +10,7 @@ import {
 } from "../authorization-grant";
 import { VERIFICATION_TYPES } from "../constants";
 import {
-	throwBearerTokenError,
+	throwAccessTokenError,
 	throwOidc4vciCredentialError,
 	withCredentialStorage,
 } from "../error";
@@ -21,8 +21,9 @@ import type {
 } from "../types";
 import { hashIssuerToken } from "./token";
 
-function rejectCredentialConfiguration(): never {
-	throwBearerTokenError({
+function rejectCredentialConfiguration(scheme: "Bearer" | "DPoP"): never {
+	throwAccessTokenError({
+		scheme,
 		status: "FORBIDDEN",
 		error: "insufficient_scope",
 		errorDescription:
@@ -63,6 +64,7 @@ export async function authorizeCredentialGrant(
 	const authorization = parseAccessTokenAuthorization(
 		ctx.headers?.get("authorization"),
 	);
+	const scheme = authorization?.scheme === "DPoP" ? "DPoP" : "Bearer";
 	assertReservedGrantClaim(tokenPayload);
 	const grant =
 		authorization &&
@@ -70,7 +72,8 @@ export async function authorizeCredentialGrant(
 			findCredentialGrant(ctx.context.adapter, authorization.token),
 		));
 	if (!grant?.expiresAt) {
-		throwBearerTokenError({
+		throwAccessTokenError({
+			scheme,
 			status: "FORBIDDEN",
 			error: "insufficient_scope",
 			errorDescription:
@@ -78,7 +81,7 @@ export async function authorizeCredentialGrant(
 		});
 	}
 	if (grant.userId !== userId || grant.clientId !== clientId)
-		rejectCredentialConfiguration();
+		rejectCredentialConfiguration(scheme);
 
 	const approved = grantConfigurations(grant).find((configuration) =>
 		request.identifier
@@ -90,7 +93,7 @@ export async function authorizeCredentialGrant(
 		if (request.identifier) reject();
 		if (request.configurationId)
 			requireConfiguration(options, request.configurationId);
-		rejectCredentialConfiguration();
+		rejectCredentialConfiguration(scheme);
 	}
 	const cfg = requireConfiguration(options, approved.id);
 	const selection = {
@@ -100,11 +103,11 @@ export async function authorizeCredentialGrant(
 	};
 	if (approved.scope) {
 		if (!parseScopes(tokenPayload.scope).includes(approved.scope))
-			rejectCredentialConfiguration();
+			rejectCredentialConfiguration(scheme);
 		return selection;
 	}
 	if (tokenPayload.credential_configuration_id !== cfg.id)
-		rejectCredentialConfiguration();
+		rejectCredentialConfiguration(scheme);
 	const identifier = await hashIssuerToken(
 		ctx,
 		approved.credentialIdentifier!,
@@ -117,6 +120,6 @@ export async function authorizeCredentialGrant(
 	if (!record || value?.type !== VERIFICATION_TYPES.CREDENTIAL_IDENTIFIER)
 		reject();
 	if (value.issuerState !== tokenPayload.issuer_state)
-		rejectCredentialConfiguration();
+		rejectCredentialConfiguration(scheme);
 	return { ...selection, approval: { record, reject } };
 }

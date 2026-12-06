@@ -3,7 +3,7 @@ import { getDpopJktFromPayload } from "@better-auth/core/oauth2";
 import { createResourceServerChallenge } from "@better-auth/oauth-provider";
 import { APIError } from "better-auth/api";
 import { decodeProtectedHeader } from "jose";
-import { throwBearerTokenError } from "../error";
+import { throwAccessTokenError } from "../error";
 import type { Oidc4vciOptions } from "../types";
 import { resolveCredentialAudience } from "./resolvers";
 import { getProviderApi } from "./token";
@@ -95,7 +95,8 @@ export async function requireCredentialAccessToken(
 	const userId = tokenPayload.sub;
 	// A token issued without a user names its client in `sub`.
 	if (typeof userId !== "string" || !userId || userId === clientId) {
-		throwBearerTokenError({
+		throwAccessTokenError({
+			scheme: dpopBound ? "DPoP" : "Bearer",
 			status: "UNAUTHORIZED",
 			error: "invalid_token",
 			errorDescription: "access token does not name a user",

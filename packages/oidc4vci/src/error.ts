@@ -32,7 +32,8 @@ export async function withCredentialStorage<T>(operation: () => Promise<T>) {
 	}
 }
 
-export function throwBearerTokenError(input: {
+export function throwAccessTokenError(input: {
+	scheme: "Bearer" | "DPoP";
 	status: "UNAUTHORIZED" | "FORBIDDEN";
 	error: "invalid_token" | "insufficient_scope";
 	errorDescription?: string;
@@ -40,7 +41,7 @@ export function throwBearerTokenError(input: {
 }): never {
 	const safeDescription = input.errorDescription?.replaceAll('"', "'");
 	const wwwAuthenticateParts = [
-		`Bearer error="${input.error}"`,
+		`${input.scheme} error="${input.error}"`,
 		safeDescription ? `error_description="${safeDescription}"` : undefined,
 	].filter(Boolean);
 

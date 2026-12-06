@@ -7,8 +7,10 @@ import {
 } from "./authorization-details";
 import {
 	credentialAuthorizationGrantExtension,
+	deleteClientCredentialGrants,
 	deleteCredentialGrants,
 	finishCredentialAuthorization,
+	registerGrantRevocation,
 } from "./authorization-grant";
 import { MAX_STATUS_LIST_SIZE, PROTECTED_CREDENTIAL_CLAIMS } from "./constants";
 import { createCredentialEndpoint } from "./endpoints/credential";
@@ -115,6 +117,7 @@ export function oidc4vci(options: Oidc4vciOptions) {
 			const provider = ctx.getPlugin("oauth-provider");
 			if (!provider) return cleanup;
 			assertCredentialTransactionAdapter(ctx.adapter);
+			registerGrantRevocation(provider.options);
 			const disabledPaths = ctx.options.disabledPaths ?? [];
 			if (
 				!disabledPaths.includes(credential.path) ||
@@ -134,7 +137,8 @@ export function oidc4vci(options: Oidc4vciOptions) {
 		hooks: {
 			before: [
 				{
-					matcher: ({ path }) => path === "/oauth2/par",
+					matcher: ({ path }) =>
+						path === "/oauth2/par" || path === "/oauth2/authorize",
 					handler: adaptCredentialAuthorizationRequest(options),
 				},
 				{
@@ -156,9 +160,7 @@ export function oidc4vci(options: Oidc4vciOptions) {
 							isAPIError(ctx.context.returned)
 						)
 							return;
-						await deleteCredentialGrants(ctx.context.adapter, [
-							{ field: "clientId", value: clientId },
-						]);
+						await deleteClientCredentialGrants(ctx, clientId);
 					}),
 				},
 			],

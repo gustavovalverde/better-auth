@@ -70,11 +70,29 @@ The issuer keeps `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, `vct`, and `vct#in
 
 The issuer supports authorization-code and pre-authorized code grants. For authorization-code issuance, set `scope` on each credential configuration and allow that scope in the OAuth provider and wallet client. The wallet requests the scope in its authorization request and names the configuration at the credential endpoint. The HAIP plugin requires a scope on every advertised configuration.
 
-At the pushed authorization request (PAR) endpoint, a wallet can supply `authorization_details` with `type: "openid_credential"`, a `credential_configuration_id`, and an optional `claims` selection. The issuer requests fresh consent for each detail-based authorization. On the consent page, read `oidc4vci_authorization_details` from the signed OAuth query and show the configurations and requested claims. The signed `oidc4vci_requested_scopes` parameter identifies scopes the wallet requested separately. Submit the original signed query when recording the decision. Include the issuer identifier in each detail's `locations` when issuer metadata advertises authorization servers.
+A wallet can select a configuration by requesting its OAuth scope for the credential resource, or by sending `authorization_details` with `type: "openid_credential"` and a `credential_configuration_id`. If the wallet supplies `claims`, it must list at least one top-level claim. Include the issuer identifier in each detail's `locations` when issuer metadata advertises authorization servers.
 
-At code redemption, the wallet can narrow the approved selection with `authorization_details`. The token response returns credential identifiers for detail-selected configurations, including after refresh. The wallet requests those credentials by identifier. Independently authorized scopes use the configuration ID and default disclosures.
+Both selection methods require fresh consent. On your consent page, show the configurations and claims in `oidc4vci_authorization_details` from the signed OAuth query. For scope selections, the query contains the default disclosures the wallet will receive. When a scope and a detail select the same configuration, show the detail's selection. Submit the original signed query when recording the decision.
 
-The issuer stores a single authorization record for either grant type in `oidc4vciAuthorizationGrant` after token issuance. The `oidc4vciToken` table binds verified access tokens to the authorization record. The issuer reserves `oidc4vci_grant` and refuses credential tokens that carry it. Grant records expire with their access and refresh tokens. Deleting the OAuth client removes its grant records and bindings. A grant can publish one credential per configuration. The publication transaction writes the valid status and a unique spend row in `oidc4vciCredentialSpend`. An authorization-code grant keeps the same reference across access token refreshes. Request a token for the credential endpoint's resource when authorizing and when redeeming the code. The spend persists after credential expiry and status changes.
+At redemption, a wallet can narrow either type of code grant by sending `authorization_details`. The selection must fit the authorization or offer. The token response includes credential identifiers for detail-selected and pre-authorized configurations. Those details include the issuer location if issuer metadata advertises authorization servers. Refresh returns the same credential identifiers for the scopes the new token carries. A scope-only grant uses the configuration ID.
+
+The issuer stores a single authorization record for either grant type in `oidc4vciAuthorizationGrant` after token issuance. The `oidc4vciToken` table binds verified access tokens to the authorization record. The issuer reserves `oidc4vci_grant` and refuses credential tokens that carry it. A grant can publish one credential per configuration. The publication transaction writes the valid status and a unique spend row in `oidc4vciCredentialSpend`. An authorization-code grant keeps the same reference across access token refreshes. Include the credential endpoint in the requested resources. The spend persists after credential expiry and status changes.
+
+The issuer uses the provider's access token expiry and configured `refreshTokenExpiresIn` to retain grant records. The actual refresh token may expire sooner under a resource policy. The provider verifies token activity before issuance and reports grant revocations from explicit revocation and detected reuse. Revocations outside those notifications follow the provider's token-verification policy, including its `revocableJwtAccessTokens` setting.
+
+On SQL databases, deleting an OAuth client cascades to its grants and token bindings through foreign keys. MySQL ignores the inline `REFERENCES` clauses from the built-in SQL migration. On MySQL, use the generated Drizzle or Prisma migration, or add both table-level foreign keys after the built-in migration:
+
+```sql
+ALTER TABLE oidc4vciAuthorizationGrant
+  ADD CONSTRAINT oidc4vci_grant_client_fk
+  FOREIGN KEY (clientId) REFERENCES oauthClient (clientId) ON DELETE CASCADE;
+
+ALTER TABLE oidc4vciToken
+  ADD CONSTRAINT oidc4vci_token_grant_fk
+  FOREIGN KEY (grantId) REFERENCES oidc4vciAuthorizationGrant (id) ON DELETE CASCADE;
+```
+
+MongoDB applies this cleanup when you use the provider's client-deletion endpoint. If you delete a client directly in MongoDB, delete the matching `oidc4vciAuthorizationGrant` and `oidc4vciToken` documents by `clientId` in the same transaction.
 
 The issuer consumes the pre-authorized code in the transaction that creates the token exchange and its credential approval. A storage failure before commit lets the wallet redeem the same code again. The issuer saves the configuration and approved claim selection from the grant's authorization details. The wallet can request the approved credential using its configuration ID or credential identifier. Either form spends the same approval when the credential is published.
 
