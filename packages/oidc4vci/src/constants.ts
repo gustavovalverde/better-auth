@@ -22,6 +22,7 @@ export const PROTECTED_CREDENTIAL_CLAIMS = new Set([
 	"cnf",
 	"status",
 	"vct",
+	"vct#integrity",
 ]);
 
 export const SD_HASH_ALG = "sha-256";

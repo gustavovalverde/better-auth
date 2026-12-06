@@ -154,9 +154,10 @@ describe("oidc4vci - pre-authorized code grant", async () => {
 
 		const missing = await issuer.redeem({ code, clientId });
 		expect(missing.status).toBe(400);
-		expect((await missing.json()).error).toBe("invalid_grant");
+		expect((await missing.json()).error).toBe("invalid_request");
 		const wrong = await issuer.redeem({ code, clientId, txCode: "000000" });
 		expect(wrong.status).toBe(400);
+		expect((await wrong.json()).error).toBe("invalid_grant");
 
 		const ok = await issuer.redeem({ code, clientId, txCode: "493536" });
 		expect(ok.status).toBe(200);

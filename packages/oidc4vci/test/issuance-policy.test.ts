@@ -7,17 +7,24 @@ import {
 	CREDENTIAL_URL,
 	createIssuer,
 	createJwtProof,
+	DEFERRED_URL,
 	readCredential,
 } from "./issuer";
 
+import { createQuotaDatabases, quotaDatabases } from "./quota-databases";
+
 type Issuer = Awaited<ReturnType<typeof createIssuer>>;
 
-async function issue(issuer: Issuer, accessToken: string) {
+async function issue(
+	issuer: Issuer,
+	accessToken: string,
+	configurationId = CONFIG_ID,
+) {
 	const { proofJwt } = await createJwtProof({ nonce: await issuer.nonce() });
 	return issuer.requestCredential({
 		accessToken,
 		body: {
-			credential_configuration_id: CONFIG_ID,
+			credential_configuration_id: configurationId,
 			proofs: { jwt: [proofJwt] },
 		},
 	});
@@ -109,6 +116,7 @@ async function authorizeWallet(
 	issuer: Issuer,
 	headers: Headers,
 	clientId: string,
+	scope = "openid profile",
 ) {
 	const verifier = randomBytes(48).toString("base64url");
 	const redirectUri = "https://wallet.example/cb";
@@ -116,7 +124,7 @@ async function authorizeWallet(
 		client_id: clientId,
 		redirect_uri: redirectUri,
 		response_type: "code",
-		scope: "openid profile",
+		scope,
 		resource: CREDENTIAL_URL,
 		state: "wallet",
 		code_challenge: createHash("sha256").update(verifier).digest("base64url"),
@@ -149,11 +157,11 @@ async function authorizeWallet(
 	expect(response.status, await response.clone().text()).toBe(200);
 	const tokens = await response.json();
 	expect(tokens.scope.split(" ")).toContain("profile");
-	return tokens.access_token as string;
+	return tokens as { access_token: string; refresh_token?: string };
 }
 
 it.each([false, true])(
-	"requires a token minted by a pre-authorized grant (copied details=%s)",
+	"refuses a grant without the configuration scope (copied details=%s)",
 	async (copyDetails) => {
 		let claims: Record<string, unknown> = {};
 		const issuer = await createIssuer({
@@ -171,13 +179,17 @@ it.each([false, true])(
 				credential_configuration_id: CONFIG_ID,
 				authorization_details: original.authorization_details,
 			};
-		const token = await authorizeWallet(issuer, headers, clientId);
+		const { access_token: token } = await authorizeWallet(
+			issuer,
+			headers,
+			clientId,
+		);
 		const credential = await issue(issuer, token);
 		expect(credential.status).toBe(403);
 		expect(await credential.json()).toMatchObject({
 			error: "insufficient_scope",
 			error_description:
-				"credential issuance requires a pre-authorized code grant",
+				"access token not authorized for requested credential configuration",
 		});
 		claims = {};
 		expect((await issue(issuer, original.access_token)).status).toBe(200);
@@ -189,13 +201,14 @@ it("clears the encrypted offer copy when redeeming the code", async () => {
 	const { headers } = await issuer.signInWithTestUser();
 	const clientId = await issuer.createWalletClient(headers);
 	const { offer, code } = await issuer.createOffer(headers, {
+		tx_code: "1234",
 		client_id: clientId,
 		credential_configuration_id: CONFIG_ID,
 	});
 	expect(
 		(await issuer.customFetchImpl(offer.credential_offer_uri)).status,
 	).toBe(200);
-	await issuer.redeemTokens({ code, clientId });
+	await issuer.redeemTokens({ code, clientId, txCode: "1234" });
 	const response = await issuer.customFetchImpl(offer.credential_offer_uri);
 	expect(response.status).toBe(410);
 	expect(await response.json()).toMatchObject({
@@ -208,5 +221,319 @@ it("clears the encrypted offer copy when redeeming the code", async () => {
 			model: "oidc4vciOffer",
 			where: [{ field: "id", value: offer.offer_id }],
 		}),
-	).toMatchObject({ preAuthorizedCodeEncrypted: "" });
+	).toMatchObject({ preAuthorizedCodeEncrypted: "", txCodeHash: null });
 });
+
+it.each([false, true])(
+	"spends each authorization-code grant and configuration once (opaque=%s)",
+	async (disableOAuthJwt) => {
+		const configurations = [
+			{
+				id: CONFIG_ID,
+				vct: "urn:example:profile",
+				scope: "profile",
+				sdJwt: { disclosures: ["email"] },
+			},
+			{ id: "secondary", vct: "urn:example:email", scope: "email" },
+		];
+		const issuer = await createIssuer({
+			disableOAuthJwt,
+			customAccessTokenClaims: () => ({
+				authorization_details: [
+					{
+						type: "openid_credential",
+						credential_configuration_id: CONFIG_ID,
+						claims: [{ path: ["internalNote"], mandatory: true }],
+					},
+				],
+			}),
+			oidc4vci: {
+				credentialConfigurations: configurations,
+				resolveClaims: () => ({
+					email: "holder@example.com",
+					internalNote: "private",
+				}),
+			},
+		});
+		const { headers } = await issuer.signInWithTestUser();
+		const client = await issuer.auth.api.adminCreateOAuthClient({
+			headers,
+			body: {
+				redirect_uris: ["https://wallet.example/cb"],
+				token_endpoint_auth_method: "none",
+				grant_types: ["authorization_code", "refresh_token"],
+				skip_consent: true,
+			},
+		});
+		const token = await authorizeWallet(
+			issuer,
+			headers,
+			client.client_id,
+			"openid profile email offline_access",
+		);
+		expect(token.refresh_token).toBeTypeOf("string");
+		const issued = await issue(issuer, token.access_token);
+		expect(issued.status, await issued.clone().text()).toBe(200);
+		const [jwt, disclosure] = readCredential(await issued.json()).split("~");
+		expect(decodeJwt(jwt!)).not.toHaveProperty("internalNote");
+		expect(
+			JSON.parse(Buffer.from(disclosure!, "base64url").toString()).slice(1),
+		).toEqual(["email", "holder@example.com"]);
+		const refresh = await issuer.customFetchImpl(
+			`${AUTH_BASE_URL}/oauth2/token`,
+			{
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "refresh_token",
+					refresh_token: token.refresh_token!,
+					client_id: client.client_id,
+					resource: CREDENTIAL_URL,
+				}).toString(),
+			},
+		);
+		expect(refresh.status, await refresh.clone().text()).toBe(200);
+		const refreshed = (await refresh.json()).access_token;
+		const denied = await issue(issuer, refreshed);
+		expect(denied.status).toBe(400);
+		expect(await denied.json()).toMatchObject({
+			error: "credential_request_denied",
+		});
+		expect((await issue(issuer, refreshed, "secondary")).status).toBe(200);
+		const nextGrant = await authorizeWallet(issuer, headers, client.client_id);
+		expect((await issue(issuer, nextGrant.access_token)).status).toBe(200);
+		const { adapter } = await issuer.auth.$context;
+		expect(await adapter.count({ model: "oidc4vciCredentialSpend" })).toBe(3);
+	},
+);
+
+for (const { name, enabled } of quotaDatabases) {
+	it.runIf(enabled)(
+		`publishes one credential when immediate and deferred requests race on ${name}`,
+		async () => {
+			const {
+				databases: [database],
+				migrate,
+			} = await createQuotaDatabases(name);
+			let defer = true;
+			const issuer = await createIssuer({
+				database,
+				migrateDatabase: migrate,
+				oidc4vci: {
+					credentialConfigurations: [
+						{ id: CONFIG_ID, vct: "urn:example:profile", scope: "profile" },
+					],
+					deferredIssuance: { shouldDefer: () => defer },
+				},
+			});
+			const { headers } = await issuer.signInWithTestUser();
+			const clientId = await issuer.createWalletClient(headers);
+			const grant = await authorizeWallet(issuer, headers, clientId);
+			const other = await authorizeWallet(issuer, headers, clientId);
+			const deferred = await issue(issuer, grant.access_token);
+			expect(deferred.status, await deferred.clone().text()).toBe(202);
+			const { transaction_id } = await deferred.json();
+			const poll = (accessToken: string) =>
+				issuer.customFetchImpl(DEFERRED_URL, {
+					method: "POST",
+					headers: {
+						authorization: `Bearer ${accessToken}`,
+						"content-type": "application/json",
+					},
+					body: JSON.stringify({ transaction_id }),
+				});
+			const refused = await poll(other.access_token);
+			expect(refused.status).toBe(400);
+			expect(await refused.json()).toMatchObject({
+				error: "invalid_transaction_id",
+			});
+
+			defer = false;
+			const responses = await Promise.all([
+				issue(issuer, grant.access_token),
+				poll(grant.access_token),
+			]);
+			expect(responses.map(({ status }) => status).sort()).toEqual([200, 400]);
+			const duplicate = responses.find(({ status }) => status === 400)!;
+			expect(await duplicate.json()).toMatchObject({
+				error: "credential_request_denied",
+				error_description:
+					"grant already used for this credential configuration",
+			});
+			const { adapter } = await issuer.auth.$context;
+			expect(await adapter.count({ model: "oidc4vciCredentialSpend" })).toBe(1);
+			expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(
+				1,
+			);
+		},
+	);
+}
+
+it("refuses a configuration that would selectively disclose a protected claim", async () => {
+	await expect(
+		createIssuer({
+			oidc4vci: {
+				credentialConfigurations: [
+					{
+						id: CONFIG_ID,
+						vct: "urn:example:kyc",
+						sdJwt: { disclosures: ["vct#integrity"] },
+					},
+				],
+			},
+		}),
+	).rejects.toThrow("vct#integrity");
+});
+
+it("rejects optional protected claims and signs mandatory vct#integrity", async () => {
+	const integrity = "sha256-example";
+	const issuer = await createIssuer({
+		oidc4vci: { resolveClaims: () => ({ "vct#integrity": integrity }) },
+	});
+	const { headers } = await issuer.signInWithTestUser();
+	const clientId = await issuer.createWalletClient(headers);
+	await expect(
+		issuer.createOffer(headers, {
+			client_id: clientId,
+			credential_configuration_id: CONFIG_ID,
+			claims: [{ path: ["vct#integrity"] }],
+		}),
+	).rejects.toMatchObject({
+		body: {
+			error: "invalid_request",
+			error_description: expect.stringContaining("vct#integrity"),
+		},
+	});
+	const { tokens } = await issuer.issueAccessToken({
+		offer: { claims: [{ path: ["vct#integrity"], mandatory: true }] },
+	});
+	const response = await issue(issuer, tokens.access_token);
+	expect(response.status).toBe(200);
+	expect(
+		decodeJwt(readCredential(await response.json()).split("~")[0]!),
+	).toHaveProperty("vct#integrity", integrity);
+});
+
+it("keeps the approved selection frozen while resolving claims", async () => {
+	let selectionWasFrozen = false;
+	const issuer = await createIssuer({
+		oidc4vci: {
+			resolveClaims: ({ requestedClaims }) => {
+				selectionWasFrozen =
+					Object.isFrozen(requestedClaims) &&
+					Object.isFrozen(requestedClaims[0]);
+				Reflect.set(requestedClaims[0]!, "mandatory", false);
+				return {};
+			},
+		},
+	});
+	const { tokens } = await issuer.issueAccessToken({
+		offer: { claims: [{ path: ["name"], mandatory: true }] },
+	});
+	const response = await issue(issuer, tokens.access_token);
+	expect(selectionWasFrozen).toBe(true);
+	expect(response.status).toBe(400);
+	expect(await response.json()).toMatchObject({
+		error_description: "missing required claims: name",
+	});
+});
+
+it.each([Symbol("missing"), () => "not a claim"])(
+	"refuses non-JSON mandatory values",
+	async (name) => {
+		const issuer = await createIssuer({
+			oidc4vci: {
+				resolveClaims: () =>
+					({ name }) as unknown as import("../src").ResolveClaimsResult,
+			},
+		});
+		const { tokens } = await issuer.issueAccessToken({
+			offer: { claims: [{ path: ["name"], mandatory: true }] },
+		});
+		const response = await issue(issuer, tokens.access_token);
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			error_description: "missing required claims: name",
+		});
+	},
+);
+
+it.each([false, true])(
+	"rejects a tx_code presence mismatch without spending the code (required=%s)",
+	async (required) => {
+		const issuer = await createIssuer();
+		const { headers } = await issuer.signInWithTestUser();
+		const clientId = await issuer.createWalletClient(headers);
+		const { code } = await issuer.createOffer(headers, {
+			client_id: clientId,
+			credential_configuration_id: CONFIG_ID,
+			...(required && { tx_code: "1234" }),
+		});
+		const mismatched = await issuer.redeem({
+			code,
+			clientId,
+			txCode: required ? undefined : "1234",
+		});
+		expect(mismatched.status).toBe(400);
+		expect(await mismatched.json()).toMatchObject({ error: "invalid_request" });
+		expect(
+			(
+				await issuer.redeem({
+					code,
+					clientId,
+					txCode: required ? "1234" : undefined,
+				})
+			).status,
+		).toBe(200);
+	},
+);
+
+it.each([false, true])(
+	"keeps offer codes and credential responses out of caches (deferred=%s)",
+	async (deferred) => {
+		const issuer = await createIssuer({
+			oidc4vci: {
+				deferredIssuance: deferred ? { shouldDefer: () => true } : undefined,
+			},
+		});
+		const { headers } = await issuer.signInWithTestUser();
+		const clientId = await issuer.createWalletClient(headers);
+		const offerResponse = await issuer.customFetchImpl(
+			`${AUTH_BASE_URL}/oidc4vci/credential-offer`,
+			{
+				method: "POST",
+				headers: new Headers([
+					...headers,
+					["content-type", "application/json"],
+				]),
+				body: JSON.stringify({
+					client_id: clientId,
+					credential_configuration_id: CONFIG_ID,
+				}),
+			},
+		);
+		expect(offerResponse.status).toBe(200);
+		expect(offerResponse.headers.get("cache-control")).toBe("no-store");
+		const offer = await offerResponse.json();
+		const resolved = await issuer.customFetchImpl(offer.credential_offer_uri);
+		expect(resolved.status).toBe(200);
+		expect(resolved.headers.get("cache-control")).toBe("no-store");
+		const code =
+			offer.credential_offer.grants[
+				"urn:ietf:params:oauth:grant-type:pre-authorized_code"
+			]["pre-authorized_code"];
+		const tokens = await issuer.redeemTokens({ code, clientId });
+		let credential = await issue(issuer, tokens.access_token);
+		if (deferred) {
+			expect(credential.status).toBe(202);
+			const { transaction_id } = await credential.json();
+			credential = await issuer.requestCredential({
+				accessToken: tokens.access_token,
+				url: `${CREDENTIAL_URL}/deferred`,
+				body: { transaction_id },
+			});
+		}
+		expect(credential.status).toBe(200);
+		expect(credential.headers.get("cache-control")).toBe("no-store");
+	},
+);

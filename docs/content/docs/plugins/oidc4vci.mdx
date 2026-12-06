@@ -64,15 +64,19 @@ Each clock reading has a five-second timeout. If the callback throws, rejects, t
 
 ## Selective disclosures
 
-The issuer keeps `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, and `vct` in the signed JWT payload whenever they are present. An offer can select top-level claims using one-segment paths. If the selection is empty or omitted, the issuer uses the configuration’s `sdJwt.disclosures`, which defaults to `name`, `email`, and `email_verified`. The issuer excludes other user claims and checks for mandatory claims after adding the protected claims.
+The issuer keeps `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, `vct`, and `vct#integrity` in the signed JWT payload whenever they are present. An offer can select top-level claims using one-segment paths. If the selection is empty or omitted, the issuer uses the configuration’s `sdJwt.disclosures`, which defaults to `name`, `email`, and `email_verified`. The issuer excludes other user claims and checks for mandatory claims after adding the protected claims.
 
-## Pre-authorized grants
+## Credential grants
 
-Credentials require an access token minted by the pre-authorized code grant. Tokens obtained through the OAuth authorization-code flow receive HTTP 403 with `insufficient_scope` at the credential endpoint. Remove `scope` from credential configurations.
+The issuer supports authorization-code and pre-authorized code grants. For authorization-code issuance, set `scope` on each credential configuration and allow that scope in the OAuth provider and wallet client. The wallet requests the scope in its authorization request and names the configuration at the credential endpoint. HAIP 1.0 requires a scope on every advertised configuration. If the provider issues protected credential authorization details, the issuer uses the configuration and claim selection they approve. A scope grant uses the configuration's default disclosures.
+
+A grant can publish one credential per configuration. The publication transaction writes the valid status and a unique spend row in `oidc4vciCredentialSpend`. An authorization-code grant keeps the same reference across access token refreshes. The spend persists after credential expiry and status changes.
 
 The issuer consumes the pre-authorized code in the transaction that creates the token exchange and its credential approval. A storage failure before commit lets the wallet redeem the same code again. The issuer saves the configuration and approved claim selection from the grant's authorization details. The wallet can request the approved credential using its configuration ID or credential identifier. Either form spends the same approval when the credential is published.
 
-Codes, grant approvals, and deferred transactions use the database table `oidc4vciApproval`. Secondary storage can still hold other Better Auth state. `oidc4vciOffer` holds an encrypted copy of the code for offer-URI retrieval. Redemption clears that copy in the token exchange transaction. A later request to the offer URI returns HTTP 410 with `credential offer already redeemed`.
+Codes, grant approvals, and deferred transactions use the database table `oidc4vciApproval`. Secondary storage can still hold other Better Auth state. `oidc4vciOffer` holds an encrypted copy of the code for offer-URI retrieval. Redemption clears that copy and the transaction-code verifier in the token exchange transaction. A later request to the offer URI returns HTTP 410 with `credential offer already redeemed`. Responses carrying offer codes or credentials use `Cache-Control: no-store`.
+
+Before upgrading, move policies that depended on verification delete-before hooks. Those hooks no longer see OIDC4VCI approvals because the issuer consumes approvals in its own transaction. You can enforce policies during offer authorization with `authorizeCredentialOffer` or during claims resolution with `resolveClaims`. If a policy requires a veto inside publication, revise the policy before upgrading.
 
 Complete or discard pending deferred transactions before upgrading. Apply the updated schema, then reissue outstanding offers and redeem new grants.
 
@@ -92,6 +96,6 @@ A failed issuance tries to remove its provisional status entry. If removal fails
 
 The issuer leases the deferred approval for up to 60 seconds. Other instances return HTTP 202 with the same transaction ID while the lease is active. Another poll can take over when the lease expires. A missing or expired approval returns HTTP 400 with `invalid_transaction_id`.
 
-The wallet polls using the access token from the originating grant. One database transaction publishes the credential and consumes the deferred transaction and its grant approval. A worker exit before commit leaves both approvals available until their deadlines.
+The wallet polls with an access token from the originating grant. The deferred transaction retains the approved configuration, claim selection, and holder key. One database transaction publishes the credential, records the grant spend, and consumes the deferred transaction and any pre-authorized grant approval. A worker exit before commit leaves the approvals available until their deadlines.
 
 A lease left by a failed request becomes available for takeover when its delivery window closes. Short approvals use shorter leases to leave time for another poll. A lost response after final publication can leave the wallet without the credential.

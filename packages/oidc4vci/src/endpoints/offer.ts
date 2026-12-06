@@ -11,7 +11,11 @@ import {
 import * as z from "zod";
 import { APPROVAL_MODEL, createIssuanceApproval } from "../approval";
 import { readCredentialClock } from "../clock";
-import { DEFAULT_SD_DISCLOSURES, VERIFICATION_TYPES } from "../constants";
+import {
+	DEFAULT_SD_DISCLOSURES,
+	PROTECTED_CREDENTIAL_CLAIMS,
+	VERIFICATION_TYPES,
+} from "../constants";
 import {
 	requireCredentialTransactions,
 	withCredentialTransaction,
@@ -63,6 +67,16 @@ export function createCredentialOfferEndpoint(options: Oidc4vciOptions) {
 				throw new APIError("BAD_REQUEST", {
 					error: "invalid_request",
 					error_description: "credential offer claims must use top-level paths",
+				});
+			}
+			const protectedClaim = ctx.body.claims?.find(
+				({ path, mandatory }) =>
+					!mandatory && PROTECTED_CREDENTIAL_CLAIMS.has(path[0]!),
+			);
+			if (protectedClaim) {
+				throw new APIError("BAD_REQUEST", {
+					error: "invalid_request",
+					error_description: `protected claim ${protectedClaim.path[0]} cannot be selectively disclosed`,
 				});
 			}
 			const session = ctx.context.session;
@@ -226,6 +240,7 @@ export function createGetCredentialOfferEndpoint(options: Oidc4vciOptions) {
 		{
 			method: "GET",
 			query: offerQuerySchema,
+			metadata: { noStore: true },
 		},
 		async (ctx) => {
 			const offer = await withCredentialTransaction(ctx, async (adapter) => {

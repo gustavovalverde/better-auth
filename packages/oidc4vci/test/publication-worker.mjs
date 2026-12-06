@@ -160,6 +160,13 @@ if (mode === "setup") {
 			return row;
 		};
 		function intercept(target, onWrite) {
+			const create = target.create.bind(target);
+			target.create = async (query) => {
+				const row = await create(query);
+				if (checkpoint === "spend" && query.model === "oidc4vciCredentialSpend")
+					process.exit(71);
+				return row;
+			};
 			const consume = target.consumeOne.bind(target);
 			target.consumeOne = async (query) => {
 				const approved = await consume(query);

@@ -78,6 +78,7 @@ function buildCredentialConfigurations(
 		const isSdJwt = SD_JWT_FORMATS.has(format);
 		configurations[cfg.id] = {
 			format,
+			...(cfg.scope ? { scope: cfg.scope } : {}),
 			...(isSdJwt ? { vct: cfg.vct } : {}),
 			...(isSdJwt && (cfg.signingAlgorithm || jwtPlugin)
 				? {

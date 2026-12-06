@@ -1,5 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
+import { isUniqueViolation } from "@better-auth/core/db/internal";
+import { createHash } from "@better-auth/utils/hash";
 import { APIError, isAPIError } from "better-auth/api";
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import type { User } from "better-auth/types";
@@ -60,6 +62,8 @@ export type HolderBinding = {
 	extraCnf?: Record<string, unknown>;
 };
 
+const CREDENTIAL_SPEND_MODEL = "oidc4vciCredentialSpend";
+
 const issuancePending = Symbol("credential issuance pending");
 export const quotaPending = Symbol("credential quota reserved");
 
@@ -80,6 +84,7 @@ export async function issueCredential(
 		user: User;
 		binding: HolderBinding;
 		requestedClaims: RequestedClaim[];
+		grantReference: string;
 		credentialIdentifier?: string;
 		prepareCompletion?: (
 			adapter: DBTransactionAdapter,
@@ -98,7 +103,9 @@ export async function issueCredential(
 		user,
 		credentialConfigurationId: cfg.id,
 		credentialIdentifier: input.credentialIdentifier,
-		requestedClaims,
+		requestedClaims: Object.freeze(
+			requestedClaims.map((claim) => Object.freeze({ ...claim })),
+		),
 	});
 	const issuanceContext = resolvedClaims[credentialIssuanceContext];
 	const nbf = resolvedClaims.nbf;
@@ -113,6 +120,7 @@ export async function issueCredential(
 	}
 	const signedNotBefore = nbf === undefined ? null : new Date(nbf * 1000);
 	const claims = filterClaimsForRequest(resolvedClaims, requestedClaims);
+	const integrity = resolvedClaims["vct#integrity"];
 
 	const scope = { userId: user.id, credentialConfigurationId: cfg.id };
 	const key = await ensureCredentialQuota(ctx, scope);
@@ -193,6 +201,7 @@ export async function issueCredential(
 			iat,
 			exp,
 			nbf,
+			integrity: typeof integrity === "string" ? integrity : undefined,
 			status: {
 				idx: entry.statusListIndex,
 				uri: getStatusListUri(ctx, options, entry.statusListId),
@@ -231,7 +240,12 @@ export async function issueCredential(
 			if (updated !== 1 || !signingFreshness.isFresh()) throw issuancePending;
 		});
 
-		const isFresh = await withCredentialQuotaTransaction(
+		const hash = createHash("SHA-256", "hex");
+		const [grantReference, credentialConfigurationId] = await Promise.all([
+			hash.digest(input.grantReference),
+			hash.digest(cfg.id),
+		]);
+		const { isFresh, spend } = await withCredentialQuotaTransaction(
 			ctx,
 			key,
 			async (adapter) => {
@@ -273,7 +287,12 @@ export async function issueCredential(
 				if (published !== 1 || !isFresh()) throw issuancePending;
 				await commitIssuanceApprovals(adapter, approvals, now);
 				if (!isFresh()) throw issuancePending;
-				return isFresh;
+				const spend = await recordCredentialSpend(adapter, {
+					grantReference,
+					credentialConfigurationId,
+				});
+				if (!isFresh()) throw issuancePending;
+				return { isFresh, spend };
 			},
 		);
 		try {
@@ -291,6 +310,10 @@ export async function issueCredential(
 					where: [{ field: "id", value: entry.id }],
 				});
 				await restorePublicationApprovals(adapter, approvals);
+				await adapter.deleteMany({
+					model: CREDENTIAL_SPEND_MODEL,
+					where: [{ field: "id", value: spend.id }],
+				});
 			});
 			throw error;
 		}
@@ -320,6 +343,26 @@ export async function issueCredential(
 		if (error === quotaPending) return quotaPending;
 		if (isAPIError(error)) throw error;
 		throw new APIError("INTERNAL_SERVER_ERROR", { error: "server_error" });
+	}
+}
+
+async function recordCredentialSpend(
+	adapter: DBTransactionAdapter,
+	data: { grantReference: string; credentialConfigurationId: string },
+) {
+	try {
+		const spend = await adapter.create<typeof data, { id: string }>({
+			model: CREDENTIAL_SPEND_MODEL,
+			data,
+		});
+		if (!spend) throw new Error("could not record the credential grant spend");
+		return spend;
+	} catch (error) {
+		if (!isUniqueViolation(error)) throw error;
+		throwOidc4vciCredentialError(
+			"credential_request_denied",
+			"grant already used for this credential configuration",
+		);
 	}
 }
 
@@ -363,6 +406,7 @@ async function signCredential(
 		iat: number;
 		exp: number;
 		nbf?: number;
+		integrity?: string;
 		status: { idx: number; uri: string };
 	},
 ) {
@@ -375,6 +419,7 @@ async function signCredential(
 		...claims,
 		iss: resolveCredentialIssuer(ctx, options),
 		vct: cfg.vct,
+		...(input.integrity !== undefined && { "vct#integrity": input.integrity }),
 		iat: input.iat,
 		exp: input.exp,
 		...(input.nbf !== undefined && { nbf: input.nbf }),

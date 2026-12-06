@@ -64,6 +64,15 @@ export const schema = {
 		},
 		indexes: [{ fields: ["identifier"], unique: true }],
 	},
+	oidc4vciCredentialSpend: {
+		fields: {
+			grantReference: { type: "string", required: true },
+			credentialConfigurationId: { type: "string", required: true },
+		},
+		indexes: [
+			{ fields: ["grantReference", "credentialConfigurationId"], unique: true },
+		],
+	},
 	oidc4vciCredentialQuota: {
 		modelName: "oidc4vciCredentialQuota",
 		fields: {

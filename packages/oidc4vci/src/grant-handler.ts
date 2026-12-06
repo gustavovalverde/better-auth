@@ -109,10 +109,15 @@ export function createPreAuthorizedCodeHandler(
 			invalidGrant("pre-authorized code was issued to another client");
 		}
 
-		if (value.txCodeHash) {
-			if (!body.tx_code) {
-				invalidGrant("tx_code required");
-			}
+		if (Boolean(value.txCodeHash) !== (body.tx_code !== undefined)) {
+			throw new APIError("BAD_REQUEST", {
+				error: "invalid_request",
+				error_description: value.txCodeHash
+					? "tx_code required"
+					: "tx_code was not requested for this offer",
+			});
+		}
+		if (value.txCodeHash && body.tx_code !== undefined) {
 			const txCodeHash = await provider.hashToken(body.tx_code, "tx_code");
 			if (!constantTimeEqual(txCodeHash, value.txCodeHash)) {
 				invalidGrant("invalid tx_code");
@@ -235,7 +240,7 @@ export function createPreAuthorizedCodeHandler(
 			const cleared = await adapter.updateMany({
 				model: "oidc4vciOffer",
 				where: [{ field: "id", value: value.offerId }],
-				update: { preAuthorizedCodeEncrypted: "" },
+				update: { preAuthorizedCodeEncrypted: "", txCodeHash: null },
 			});
 			if (cleared !== 1)
 				invalidGrant("pre-authorized code has no active offer");

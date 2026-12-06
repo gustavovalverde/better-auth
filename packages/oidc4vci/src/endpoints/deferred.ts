@@ -18,8 +18,8 @@ import {
 	withCredentialQuotaTransaction,
 	withCredentialTransaction,
 } from "../quota";
-import type { Oidc4vciOptions } from "../types";
-import { requireCredentialApproval } from "../utils/credential-request";
+import type { Oidc4vciOptions, RequestedClaim } from "../types";
+import { authorizeCredentialGrant } from "../utils/credential-request";
 import { requireCredentialAccessToken } from "../utils/proof";
 import { resolveDeferredEndpoint } from "../utils/resolvers";
 import { hashIssuerToken } from "../utils/token";
@@ -28,7 +28,9 @@ import { buildIssuerMetadataResult, getOpenid4vciIssuer } from "./metadata";
 const LEASE_MS = 60_000;
 type DeferredValue = {
 	type: string;
-	approvalId: string;
+	grantReference: string;
+	credentialConfigurationId: string;
+	requestedClaims: RequestedClaim[];
 	credentialIdentifier?: string;
 	jwk: JWK;
 	extraCnf?: Record<string, unknown>;
@@ -106,22 +108,23 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 			if (
 				!record ||
 				value?.type !== VERIFICATION_TYPES.DEFERRED_CREDENTIAL ||
-				!value.jwk
+				!value.jwk ||
+				!value.grantReference ||
+				!Array.isArray(value.requestedClaims)
 			) {
 				invalidTransaction();
 			}
-			const approval = await requireCredentialApproval(
+			const grant = await authorizeCredentialGrant(
 				ctx,
+				options,
 				tokenPayload as Record<string, unknown>,
 				userId,
 				clientId,
+				{ configurationId: value.credentialConfigurationId },
 				invalidTransaction,
 			);
-			if (approval.record.id !== value.approvalId) invalidTransaction();
-			const cfg = options.credentialConfigurations.find(
-				(c) => c.id === approval.value.credentialConfigurationId,
-			);
-			if (!cfg) invalidTransaction();
+			if (grant.reference !== value.grantReference) invalidTransaction();
+			const { cfg, approval } = grant;
 
 			const key = await ensureCredentialQuota(ctx, {
 				userId,
@@ -159,15 +162,16 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 							currentRecord.value !== record.value
 						)
 							invalidTransaction("invalid or expired transaction_id");
-						const origin = await current.findOne<ApprovalRecord>({
-							model: APPROVAL_MODEL,
-							where: [{ field: "id", value: approval.record.id }],
-						});
-						if (
-							!isLiveApproval(origin, now) ||
-							origin.value !== approval.record.value
-						) {
-							invalidTransaction("invalid or expired credential identifier");
+						if (approval) {
+							const origin = await current.findOne<ApprovalRecord>({
+								model: APPROVAL_MODEL,
+								where: [{ field: "id", value: approval.record.id }],
+							});
+							if (
+								!isLiveApproval(origin, now) ||
+								origin.value !== approval.record.value
+							)
+								invalidTransaction("invalid or expired credential identifier");
 						}
 						return decision(current, now, currentRecord);
 					}),
@@ -217,7 +221,8 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 					cfg,
 					user,
 					binding: { jwk: value.jwk, extraCnf: value.extraCnf },
-					requestedClaims: approval.value.requestedClaims,
+					requestedClaims: value.requestedClaims,
+					grantReference: grant.reference,
 					credentialIdentifier: value.credentialIdentifier,
 					prepareCompletion: async (current, now, publishBy) => {
 						if (!isLiveApproval(record, now))
@@ -249,7 +254,10 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 					},
 					canPublish: async (current) =>
 						!!(await current.findOne({ model: APPROVAL_MODEL, where: owned })),
-					approvals: [{ record, reject: invalidTransaction }, approval],
+					approvals: [
+						{ record, reject: invalidTransaction },
+						...(approval ? [approval] : []),
+					],
 				});
 				if (credential !== null && credential !== quotaPending) {
 					completed = true;

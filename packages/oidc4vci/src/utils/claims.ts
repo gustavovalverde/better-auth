@@ -1,6 +1,7 @@
 import type { User } from "better-auth/types";
 import { PROTECTED_CREDENTIAL_CLAIMS } from "../constants";
 import type {
+	CredentialClaimValue,
 	Oidc4vciOptions,
 	RequestedClaim,
 	ResolveClaimsInput,
@@ -18,6 +19,27 @@ export function resolveRequestedClaims(
 	return Array.from(claims, ([name, mandatory]) => ({ name, mandatory }));
 }
 
+function jsonClaim(value: unknown): CredentialClaimValue | undefined {
+	if (typeof value === "function" || typeof value === "symbol")
+		return undefined;
+	try {
+		const encoded = JSON.stringify(value, (_key, member: unknown) => {
+			if (
+				typeof member === "function" ||
+				typeof member === "symbol" ||
+				(typeof member === "number" && !Number.isFinite(member))
+			)
+				throw new TypeError("invalid credential claim");
+			return member;
+		});
+		return encoded === undefined
+			? undefined
+			: (JSON.parse(encoded) as CredentialClaimValue);
+	} catch {
+		return undefined;
+	}
+}
+
 export function filterClaimsForRequest(
 	claims: Record<string, unknown>,
 	requestedClaims: RequestedClaim[],
@@ -28,7 +50,7 @@ export function filterClaimsForRequest(
 				({ name }) =>
 					!PROTECTED_CREDENTIAL_CLAIMS.has(name) && Object.hasOwn(claims, name),
 			)
-			.map(({ name }) => [name, claims[name]]),
+			.map(({ name }) => [name, jsonClaim(claims[name])]),
 	);
 }
 

@@ -1,11 +1,14 @@
 ---
 "@better-auth/oidc4vci": minor
 "@better-auth/oidc4vp": patch
+"@better-auth/oauth-provider": patch
 ---
 
-Issue each credential from a single pre-authorized grant. Both request forms use the approved configuration, claim selection, and access token. The issuer stores approvals in the transactional database and consumes them atomically with publication. Deferred polls use the same grant and can retry before completion. Token exchange failures leave the code redeemable. Successful redemption clears its encrypted offer copy, and later offer-URI requests return HTTP 410. Confidential wallets authenticate when redeeming an offer. Public wallets can still redeem anonymously.
+Publish one credential per grant and configuration for authorization-code and pre-authorized code issuance. The issuer records the spend in the same transaction as the valid status. Refreshing an access token preserves the authorization-code grant reference. Both pre-authorized request forms use the approved configuration and claim selection. Deferred polls use the originating grant and can retry before completion. A failed pre-authorized token exchange leaves the code redeemable. Successful redemption clears its encrypted offer copy and transaction-code verifier, and later offer-URI requests return HTTP 410. Confidential wallets authenticate when redeeming an offer. Public wallets can still redeem anonymously.
 
-**Upgrade:** Complete or discard pending deferred transactions, apply the schema update, then reissue outstanding offers and redeem new grants. Credential issuance requires a pre-authorized code grant. Remove `scope` from credential configurations. Offers accept top-level claim paths. An empty selection uses `sdJwt.disclosures` and limits the credential to those user claims. The issuer checks mandatory claims after adding protected claims.
+Before upgrading, migrate policies implemented through verification delete-before hooks. The hooks no longer see OIDC4VCI approvals. Complete or discard pending deferred transactions, apply the schema update, then reissue outstanding offers and redeem new grants. For authorization-code issuance, configure and authorize each credential's `scope`. HAIP 1.0 requires a scope on every advertised configuration.
+
+Offers accept top-level claim paths. An empty selection uses `sdJwt.disclosures` and limits the credential to those user claims. The issuer checks mandatory claims after adding protected claims and refuses attempts to selectively disclose protected claims.
 
 Use a transactional adapter that rolls back asynchronous callbacks and serializes concurrent writes. For Drizzle, set `transaction: true` and choose an asynchronous driver. Drizzle's synchronous `drizzle-orm/bun-sqlite` driver is unsupported. When issuers share a database, read time through the adapter passed to `credentialClock`.
 

@@ -1,6 +1,7 @@
 import { extendOAuthProvider } from "@better-auth/oauth-provider";
+import { enableAuthorizationCodeGrantClaims } from "@better-auth/oauth-provider/internal";
 import type { BetterAuthPlugin } from "better-auth";
-import { MAX_STATUS_LIST_SIZE } from "./constants";
+import { MAX_STATUS_LIST_SIZE, PROTECTED_CREDENTIAL_CLAIMS } from "./constants";
 import { createCredentialEndpoint } from "./endpoints/credential";
 import { createDeferredCredentialEndpoint } from "./endpoints/deferred";
 import { createMetadataEndpoints } from "./endpoints/metadata";
@@ -40,6 +41,16 @@ export { schema } from "./schema";
 export type * from "./types";
 
 export function oidc4vci(options: Oidc4vciOptions) {
+	for (const configuration of options.credentialConfigurations) {
+		const claim = configuration.sdJwt?.disclosures?.find((name) =>
+			PROTECTED_CREDENTIAL_CLAIMS.has(name),
+		);
+		if (claim !== undefined) {
+			throw new Error(
+				`@better-auth/oidc4vci: protected claim ${claim} cannot be selectively disclosed in configuration ${configuration.id}`,
+			);
+		}
+	}
 	const statusListSize = options.statusList?.size;
 	if (
 		statusListSize !== undefined &&
@@ -88,7 +99,8 @@ export function oidc4vci(options: Oidc4vciOptions) {
 					},
 				},
 			};
-			if (!ctx.getPlugin("oauth-provider")) return cleanup;
+			const provider = ctx.getPlugin("oauth-provider");
+			if (!provider) return cleanup;
 			assertCredentialTransactionAdapter(ctx.adapter);
 			const disabledPaths = ctx.options.disabledPaths ?? [];
 			if (
@@ -98,6 +110,7 @@ export function oidc4vci(options: Oidc4vciOptions) {
 			) {
 				validateSigningKeyOptions(jwtPlugin?.options, options);
 			}
+			enableAuthorizationCodeGrantClaims(provider.options);
 			extendOAuthProvider(ctx, {
 				grants: {
 					[PRE_AUTH_GRANT_TYPE]: createPreAuthorizedCodeHandler(options),

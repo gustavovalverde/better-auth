@@ -273,8 +273,12 @@ it.each([false, true])(
 			);
 			const record = await findIssuanceApproval(context.adapter, identifier);
 			expect(record).not.toBeNull();
-			const { approvalId, ...value } = JSON.parse(record!.value);
-			expect(approvalId).toBeTypeOf("string");
+			const {
+				grantReference,
+				requestedClaims: _selection,
+				...value
+			} = JSON.parse(record!.value);
+			expect(grantReference).toMatch(/^pre_authorized_code:/);
 			await context.adapter.update({
 				model: APPROVAL_MODEL,
 				where: [{ field: "id", value: record!.id }],
@@ -392,6 +396,7 @@ it.each(["immediate", "deferred"] as const)(
 			"before publish",
 			"during publish",
 			"authorization",
+			"spend",
 		];
 		try {
 			for (const [index, checkpoint] of checkpoints.entries()) {
@@ -425,6 +430,10 @@ it.each(["immediate", "deferred"] as const)(
 						),
 						checkpoint,
 					).toBe(true);
+					const spends = db
+						.prepare("SELECT COUNT(*) AS count FROM oidc4vciCredentialSpend")
+						.get();
+					expect(spends?.count, checkpoint).toBe(0);
 					const statuses = db
 						.prepare(
 							"SELECT status, quotaReservationExpiresAt FROM oidc4vciIssuedCredential",

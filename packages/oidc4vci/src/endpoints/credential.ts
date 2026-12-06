@@ -20,10 +20,7 @@ import {
 	withCredentialQuotaTransaction,
 } from "../quota";
 import type { Oidc4vciOptions } from "../types";
-import {
-	rejectCredentialConfiguration,
-	requireCredentialApproval,
-} from "../utils/credential-request";
+import { authorizeCredentialGrant } from "../utils/credential-request";
 import { requireCredentialAccessToken } from "../utils/proof";
 import {
 	resolveCredentialEndpoint,
@@ -268,36 +265,19 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 					"credential_configuration_id or credential_identifier is required",
 				);
 			}
-			const approval = await requireCredentialApproval(
+			const grant = await authorizeCredentialGrant(
 				ctx,
+				options,
 				tokenPayload as Record<string, unknown>,
 				userId,
 				clientId,
+				{
+					configurationId: requestedConfiguration,
+					identifier: requestedIdentifier,
+				},
 				rejectIdentifier,
 			);
-			if (requestedIdentifier && requestedIdentifier !== approval.handle)
-				rejectIdentifier();
-			const configurationId = approval.value.credentialConfigurationId;
-			if (
-				requestedConfiguration &&
-				requestedConfiguration !== configurationId &&
-				options.credentialConfigurations.some(
-					({ id }) => id === requestedConfiguration,
-				)
-			)
-				rejectCredentialConfiguration();
-			const cfg = options.credentialConfigurations.find(
-				(candidate) => candidate.id === configurationId,
-			);
-			if (
-				!cfg ||
-				(requestedConfiguration && requestedConfiguration !== configurationId)
-			) {
-				throwOidc4vciCredentialError(
-					"unknown_credential_configuration",
-					"unsupported credential configuration",
-				);
-			}
+			const { cfg, approval } = grant;
 
 			try {
 				await getOpenid4vciIssuer().parseCredentialRequest({
@@ -357,28 +337,32 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 						const now = new Date(
 							(await readCredentialClock(options, adapter)).now,
 						);
-						const current = await adapter.findOne<ApprovalRecord>({
-							model: APPROVAL_MODEL,
-							where: [{ field: "id", value: approval.record.id }],
-						});
-						if (
-							!isLiveApproval(current, now) ||
-							current.value !== approval.record.value
-						)
-							rejectIdentifier();
+						if (approval) {
+							const current = await adapter.findOne<ApprovalRecord>({
+								model: APPROVAL_MODEL,
+								where: [{ field: "id", value: approval.record.id }],
+							});
+							if (
+								!isLiveApproval(current, now) ||
+								current.value !== approval.record.value
+							)
+								rejectIdentifier();
+						}
 						await createIssuanceApproval(
 							adapter,
 							identifier,
 							{
 								type: VERIFICATION_TYPES.DEFERRED_CREDENTIAL,
-								approvalId: approval.record.id,
+								grantReference: grant.reference,
+								credentialConfigurationId: cfg.id,
+								requestedClaims: grant.requestedClaims,
 								credentialIdentifier: requestedIdentifier,
 								jwk: binding.jwk,
 								extraCnf: binding.extraCnf,
 							},
 							new Date(
 								Math.min(
-									approval.record.expiresAt.getTime(),
+									approval?.record.expiresAt.getTime() ?? Infinity,
 									now.getTime() +
 										(options.deferredIssuance?.transactionExpiresInSeconds ??
 											3600) *
@@ -411,9 +395,10 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				cfg,
 				user,
 				binding,
-				requestedClaims: approval.value.requestedClaims,
+				requestedClaims: grant.requestedClaims,
+				grantReference: grant.reference,
 				credentialIdentifier: requestedIdentifier,
-				approvals: [approval],
+				approvals: approval ? [approval] : [],
 			});
 			if (credential === null || credential === quotaPending) {
 				if (credential === null && typeof shouldDefer === "function")

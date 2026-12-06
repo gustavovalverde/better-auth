@@ -28,7 +28,7 @@ setGlobalConfig({ allowInsecureUrls: true });
 export const BASE_URL = "http://localhost:3000";
 export const AUTH_BASE_URL = `${BASE_URL}/api/auth`;
 export const TOKEN_URL = `${AUTH_BASE_URL}/oauth2/token`;
-const CREDENTIAL_URL = `${AUTH_BASE_URL}/oidc4vci/credential`;
+export const CREDENTIAL_URL = `${AUTH_BASE_URL}/oidc4vci/credential`;
 export const PRE_AUTH = "urn:ietf:params:oauth:grant-type:pre-authorized_code";
 export const CONFIG_ID = "kyc_sdjwt_v1";
 export const VCT = "urn:example:kyc:v1";
@@ -109,6 +109,7 @@ export async function createHaipServer(input?: {
 	oidc4vp?: Partial<Oidc4vpOptions>;
 }) {
 	let fetcher: typeof fetch | undefined;
+	const configuration = { id: CONFIG_ID, vct: VCT, scope: "profile" };
 	const authOptions = {
 		baseURL: BASE_URL,
 		plugins: [
@@ -123,7 +124,7 @@ export async function createHaipServer(input?: {
 				dpop: input?.dpop ?? { signingAlgorithms: ["ES256"] },
 			}),
 			oidc4vci({
-				credentialConfigurations: [{ id: CONFIG_ID, vct: VCT }],
+				credentialConfigurations: [configuration],
 				...input?.oidc4vci,
 			}),
 			oidc4vp({

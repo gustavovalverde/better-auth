@@ -2281,6 +2281,7 @@ async function createUserTokens(
 				metadata,
 				perRequestClaims,
 				resourcePolicyClaims: grantIssuance.resourceCustomClaims,
+				authorizationCodeId: params.authorizationCodeId,
 				grantId,
 			})
 		: undefined;

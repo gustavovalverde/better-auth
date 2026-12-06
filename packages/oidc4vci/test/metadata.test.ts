@@ -43,7 +43,7 @@ describe("oidc4vci - issuer metadata and offers", async () => {
 		expect(metadata.nonce_endpoint).toBe(`${AUTH_BASE_URL}/oidc4vci/nonce`);
 		const cfg = metadata.credential_configurations_supported[CONFIG_ID];
 		expect(cfg.format).toBe("dc+sd-jwt");
-		expect(cfg).not.toHaveProperty("scope");
+		expect(cfg.scope).toBe("kyc");
 		expect(cfg.cryptographic_binding_methods_supported).toEqual(["jwk"]);
 		expect(Object.keys(cfg.proof_types_supported)).toEqual([
 			"jwt",

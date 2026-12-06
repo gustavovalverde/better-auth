@@ -54,10 +54,23 @@ export type ResolveClaimsInput = {
 	user: User;
 	credentialConfigurationId: string;
 	credentialIdentifier?: string;
-	requestedClaims: RequestedClaim[];
+	requestedClaims: readonly Readonly<RequestedClaim>[];
 };
 
-export type ResolveClaimsResult = Record<string | symbol, unknown>;
+/** A JSON value the issuer can include in a signed credential. */
+export type CredentialClaimValue =
+	| string
+	| number
+	| boolean
+	| null
+	| readonly CredentialClaimValue[]
+	| { readonly [name: string]: CredentialClaimValue | undefined };
+
+/** Claim values and symbol-keyed issuer metadata such as `credentialIssuanceContext`. */
+export type ResolveClaimsResult = {
+	[name: string]: CredentialClaimValue | undefined;
+	[key: symbol]: unknown;
+};
 
 export type StatusListOptions = {
 	listId: string;
@@ -155,10 +168,13 @@ export type Oidc4vciOptions = {
 		 * JWT plugin's primary key algorithm (EdDSA when unset).
 		 */
 		signingAlgorithm?: Oidc4vciSigningAlgorithm;
+		/** OAuth scope that authorizes this configuration. Set for HAIP issuance. */
+		scope?: string;
 		sdJwt?: {
 			/**
-			 * Top-level claims to make selectively disclosable. `iat`, `exp`,
-			 * and `nbf` are kept in the signed JWT payload when present.
+			 * Top-level user claims to make selectively disclosable.
+			 * Keep protected claims such as `iat`, `nbf`, and `vct#integrity`
+			 * out of this list.
 			 * Defaults to ["name", "email", "email_verified"] when omitted.
 			 * Set to [] to omit user claims when the offer leaves its selection empty.
 			 */
@@ -172,7 +188,7 @@ export type Oidc4vciOptions = {
 		};
 	}[];
 	/**
-	 * Resolve claim values for the grant’s approved selection.
+	 * Resolve JSON claim values for a read-only copy of the grant’s approved selection.
 	 *
 	 * When omitted, defaults to the user profile (name, email, email_verified).
 	 */

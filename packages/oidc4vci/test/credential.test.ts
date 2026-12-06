@@ -353,7 +353,7 @@ describe("oidc4vci - credential endpoint", async () => {
 	])(
 		"keeps time claims in the issuer JWT when the $source requests $timeClaims",
 		async ({ source, timeClaims }) => {
-			const disclosures = [...timeClaims, "name"];
+			const disclosures = ["name"];
 			const nbf = Math.floor(Date.now() / 1000) - 60;
 			const issuer = await createIssuer({
 				oidc4vci: {
@@ -372,7 +372,11 @@ describe("oidc4vci - credential endpoint", async () => {
 					source === "offer"
 						? {
 								claims: [
-									...disclosures.map((name) => ({ path: [name] })),
+									...timeClaims.map((name) => ({
+										path: [name],
+										mandatory: true,
+									})),
+									{ path: ["name"] },
 									...(timeClaims.includes("nbf")
 										? []
 										: [{ path: ["nbf"], mandatory: true }]),

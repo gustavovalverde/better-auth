@@ -247,8 +247,13 @@ export async function retrySQLiteBusy<T>(operation: () => Promise<T>) {
 				attempt >= 5 ||
 				!(error && typeof error === "object") ||
 				!(
-					("code" in error && error.code === "SQLITE_BUSY") ||
-					("errcode" in error && error.errcode === 5)
+					("code" in error &&
+						typeof error.code === "string" &&
+						(error.code === "SQLITE_BUSY" ||
+							error.code.startsWith("SQLITE_BUSY_"))) ||
+					("errcode" in error &&
+						typeof error.errcode === "number" &&
+						(error.errcode & 0xff) === 5)
 				)
 			)
 				throw error;

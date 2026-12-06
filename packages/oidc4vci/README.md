@@ -65,17 +65,21 @@ The issuer calls `resolveCredentialExpiry` after allocating the status entry and
 
 When you run multiple issuer instances, set `credentialClock` to read database time through the adapter it receives. It supplies approval expiry checks, quota checks, and credential timing. If a clock reading or a storage delay leaves freshness uncertain, a deferred poll can retry the same transaction. An immediate request returns a transaction to poll when `deferredIssuance.shouldDefer` is configured. Otherwise, it returns HTTP 503 with `Retry-After`. A wallet can retry with the same credential identifier and a fresh nonce and proof while the identifier and access token remain valid.
 
-The issuer keeps protected claims such as `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, and `vct` in the signed JWT payload whenever they are present. An offer selects top-level claims, and the issuer checks mandatory claims in the final payload. An empty selection uses the configuration’s `sdJwt.disclosures`.
+The issuer keeps protected claims such as `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, `vct`, and `vct#integrity` in the signed JWT payload whenever they are present. An offer selects top-level claims, and the issuer checks mandatory claims in the final payload. An empty selection uses the configuration’s `sdJwt.disclosures`.
 
-## Pre-authorized grants
+## Credential grants
 
-Credentials require an access token minted by the pre-authorized code grant. Remove `scope` from credential configurations.
+Set `scope` on a configuration to issue it through the OAuth authorization-code flow. Allow the scope in the OAuth provider and the wallet client. HAIP 1.0 requires a scope on every advertised configuration. The issuer uses the provider's protected credential authorization details when present. A scope grant uses the configuration's default disclosures.
+
+A grant can publish one credential per configuration. The issuer writes the status and a unique grant spend in `oidc4vciCredentialSpend` in the same transaction. Refreshing an access token leaves the grant reference unchanged. Spend rows persist after credentials expire.
 
 Redeeming a pre-authorized code stores the token exchange and its credential approval together. If storage fails before the transaction commits, the wallet can redeem the same code again. The issuer saves the configuration and approved claim selection from the grant's authorization details. A request by configuration ID or credential identifier spends that same approval upon publication.
 
-A deferred poll uses the access token from the originating grant. Publication consumes the deferred transaction and grant approval alongside the status write. A failure before commit lets the wallet retry while those approvals and the access token remain valid.
+A deferred poll uses an access token from the originating grant. Publication consumes the deferred transaction and any pre-authorized approval alongside the status and spend writes. A failure before commit lets the wallet retry while the approvals and access token remain valid.
 
-The issuer stores codes, grant approvals, and deferred transactions in `oidc4vciApproval` even when you configure secondary storage. The offer URI uses an encrypted copy of the code in `oidc4vciOffer`. Redemption clears that copy atomically. Retrieving the URI after redemption returns HTTP 410. Complete or discard pending deferred transactions before applying the schema update. Reissue outstanding offers and redeem new grants after the upgrade.
+The issuer stores codes, grant approvals, and deferred transactions in `oidc4vciApproval` even when you configure secondary storage. The offer URI uses an encrypted copy of the code in `oidc4vciOffer`. Redemption clears that copy and the transaction-code verifier atomically. Retrieving the URI after redemption returns HTTP 410. Migrate any policy that relied on verification delete-before hooks before upgrading, because the hooks no longer see OIDC4VCI approvals. `authorizeCredentialOffer` and `resolveClaims` can enforce policies in their respective stages.
+
+Complete or discard pending deferred transactions before applying the schema update. Reissue outstanding offers and redeem new grants after the upgrade.
 
 ## Credential quota
 

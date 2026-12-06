@@ -32,6 +32,7 @@ type KeyPair = Awaited<ReturnType<typeof generateKeyPair>>;
  */
 export type TestAuth = {
 	api: Record<
+		| "adminCreateOAuthClient"
 		| "createCredentialOffer"
 		| "getCredentialIssuerMetadata"
 		| "getJwks"
