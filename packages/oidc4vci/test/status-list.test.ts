@@ -169,6 +169,12 @@ describe("oidc4vci - status list entries", () => {
 				generateKeyPair("EdDSA"),
 				generateKeyPair("EdDSA"),
 			]);
+			const publicJwk = await exportJWK(selectedKey.publicKey);
+			const row = {
+				id: "external-key",
+				publicKey: JSON.stringify(publicJwk),
+				createdAt: new Date(),
+			};
 			const credentialSigner = vi.fn(async (data: string) => {
 				if (kind === "malformed") return "garbage";
 				const signature = await crypto.subtle.sign(
@@ -183,19 +189,20 @@ describe("oidc4vci - status list entries", () => {
 				jwt: {
 					disableSettingJwtHeader: true,
 					jwt: { issuer: BASE_URL },
+					jwks: {
+						remoteUrl: `${BASE_URL}/keys`,
+						keyPairConfig: { alg: "EdDSA" },
+					},
 				},
-				oidc4vci: { credentialSigner },
+				oidc4vci: {
+					credentialSigner,
+					getCredentialSigningKeys: () => [row],
+					resolvePublishedJwks: () => ({
+						keys: [{ ...publicJwk, kid: row.id }],
+					}),
+				},
 			});
 			const { adapter } = await issuer.auth.$context;
-			await adapter.create({
-				model: "jwks",
-				data: {
-					alg: "EdDSA",
-					publicKey: JSON.stringify(await exportJWK(selectedKey.publicKey)),
-					privateKey: "signer-slot-1",
-					createdAt: new Date(),
-				},
-			});
 			const request = await prepareRequest(issuer);
 			const res = await request.send();
 			expect(res.status).toBe(500);

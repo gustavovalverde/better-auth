@@ -1,13 +1,18 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { getCurrentAdapter } from "@better-auth/core/context";
+import { normalizePathname } from "@better-auth/core/utils/url";
 import { APIError } from "better-auth/api";
 import { symmetricDecrypt } from "better-auth/crypto";
-import type { JwtOptions } from "better-auth/plugins/jwt";
+import type { JWKOptions, JwtOptions } from "better-auth/plugins/jwt";
 import { createJwk } from "better-auth/plugins/jwt";
 import type { JSONWebKeySet, JWK } from "jose";
-import { calculateJwkThumbprint, importJWK } from "jose";
+import {
+	calculateJwkThumbprint,
+	createLocalJWKSet,
+	exportJWK,
+	importJWK,
+} from "jose";
 import type {
-	CredentialSigningKey,
 	JwkRecord,
 	Oidc4vciOptions,
 	Oidc4vciSigningAlgorithm,
@@ -18,14 +23,25 @@ export function validateSigningKeyOptions(
 	jwtOptions: JwtOptions | undefined,
 	options: Oidc4vciOptions,
 ) {
+	if (
+		options.credentialSigner &&
+		(!options.getCredentialSigningKeys ||
+			!jwtOptions?.jwks?.remoteUrl ||
+			!options.resolvePublishedJwks)
+	) {
+		throw new Error(
+			"OID4VCI credentialSigner requires getCredentialSigningKeys, jwks.remoteUrl, and resolvePublishedJwks",
+		);
+	}
+	if (jwtOptions?.jwt?.sign) return;
+
 	const primaryAlg = resolveSigningAlgorithm(undefined, jwtOptions);
 	const algorithms = options.credentialSigner
 		? []
 		: options.credentialConfigurations.map(
 				({ signingAlgorithm }) => signingAlgorithm,
 			);
-	if (!jwtOptions?.jwt?.sign)
-		algorithms.push(options.statusList?.signingAlgorithm);
+	algorithms.push(options.statusList?.signingAlgorithm);
 	for (const alg of algorithms) {
 		if (!alg || alg === primaryAlg) continue;
 		if (
@@ -35,20 +51,11 @@ export function validateSigningKeyOptions(
 				`OID4VCI local signing with ${alg} requires jwt.jwks.keyPairConfigs`,
 			);
 		}
-		if (jwtOptions.adapter?.getJwks && !jwtOptions.jwt?.sign) {
+		if (jwtOptions.adapter?.getJwks) {
 			throw new Error(
 				"OID4VCI non-primary local signing with a custom JWT keyring requires jwt.sign",
 			);
 		}
-	}
-	if (
-		options.credentialSigner &&
-		jwtOptions?.adapter?.getJwks &&
-		!jwtOptions.jwks?.remoteUrl
-	) {
-		throw new Error(
-			"OID4VCI credentialSigner with a custom JWT keyring requires jwks.remoteUrl",
-		);
 	}
 }
 
@@ -77,22 +84,9 @@ function publicSigningKey(
 	return { alg, kid: row.id, publicJwk: JSON.parse(row.publicKey) as JWK };
 }
 
-function jwksRowLimit(ctx: GenericEndpointContext) {
-	return ctx.context.options.advanced?.database?.defaultFindManyLimit ?? 100;
-}
-
 function unpublishedSigningKey() {
 	return new APIError("INTERNAL_SERVER_ERROR", {
 		message: "credential signing key is not available in the published JWKS",
-	});
-}
-
-async function getPublicRows(ctx: GenericEndpointContext, limit?: number) {
-	const adapter = await getCurrentAdapter(ctx.context.adapter);
-	return adapter.findMany<CredentialSigningKey>({
-		model: "jwks",
-		limit,
-		select: ["id", "publicKey", "alg", "crv", "createdAt", "expiresAt"],
 	});
 }
 
@@ -102,9 +96,7 @@ export async function resolveExternalSigningKey(
 	options: Oidc4vciOptions,
 	alg: Oidc4vciSigningAlgorithm,
 ) {
-	const rows = options.getCredentialSigningKeys
-		? await options.getCredentialSigningKeys(ctx)
-		: await getPublicRows(ctx);
+	const rows = await options.getCredentialSigningKeys?.(ctx);
 	const row = newestSigningKey(rows, jwtOptions, alg);
 	if (!row) {
 		throw new APIError("INTERNAL_SERVER_ERROR", {
@@ -114,39 +106,70 @@ export async function resolveExternalSigningKey(
 	return publicSigningKey(row, alg);
 }
 
+async function getLocalRows(
+	ctx: GenericEndpointContext,
+	options: JwtOptions | undefined,
+	alg: Oidc4vciSigningAlgorithm,
+) {
+	if (options?.adapter?.getJwks) return options.adapter.getJwks(ctx);
+	const adapter = await getCurrentAdapter(ctx.context.adapter);
+	if (!options?.jwks?.remoteUrl)
+		return adapter.findMany<JwkRecord>({ model: "jwks" });
+
+	const limit = 100;
+	const rows: JwkRecord[] = [];
+	// The custom publisher can expose keys beyond the built-in JWKS query's first page.
+	const where =
+		alg === resolveSigningAlgorithm(undefined, options)
+			? undefined
+			: [{ field: "alg", value: alg }];
+	for (let offset = 0; ; offset += limit) {
+		const page = await adapter.findMany<JwkRecord>({
+			model: "jwks",
+			where,
+			sortBy: { field: "id", direction: "asc" },
+			limit,
+			offset,
+		});
+		rows.push(...page);
+		if (page.length < limit) return rows;
+	}
+}
+
 export async function resolveLocalSigningKey(
 	ctx: GenericEndpointContext,
 	options: JwtOptions | undefined,
 	alg: Oidc4vciSigningAlgorithm,
 ) {
-	const rows = options?.adapter?.getJwks
-		? await options.adapter.getJwks(ctx)
-		: await (await getCurrentAdapter(ctx.context.adapter)).findMany<JwkRecord>({
-				model: "jwks",
-			});
+	const rows = await getLocalRows(ctx, options, alg);
 	let row = newestSigningKey(rows, options, alg);
 	if (!row) {
+		const jwksRowLimit =
+			ctx.context.options.advanced?.database?.defaultFindManyLimit ?? 100;
 		if (
 			!options?.adapter?.getJwks &&
 			!options?.jwks?.remoteUrl &&
 			rows &&
-			rows.length >= jwksRowLimit(ctx)
+			rows.length >= jwksRowLimit
 		) {
 			throw unpublishedSigningKey();
 		}
+		const isPrimary = alg === resolveSigningAlgorithm(undefined, options);
 		const keyPairConfig =
 			options?.jwks?.keyPairConfigs?.find((config) => config.alg === alg) ??
-			(alg === resolveSigningAlgorithm(undefined, options)
-				? (options?.jwks?.keyPairConfig ?? { alg: "EdDSA" as const })
-				: undefined);
-		if (!keyPairConfig) {
+			(isPrimary ? options?.jwks?.keyPairConfig : undefined);
+		if (!keyPairConfig && !isPrimary && !options?.jwt?.sign) {
 			throw new APIError("INTERNAL_SERVER_ERROR", {
 				message: `no active ${alg} signing key. Configure it in jwt.jwks.keyPairConfigs`,
 			});
 		}
 		row = await createJwk(ctx, {
 			...options,
-			jwks: { ...options?.jwks, keyPairConfig },
+			jwks: {
+				...options?.jwks,
+				// Beta.12 delegates key generation to jose, which supports ML-DSA-65.
+				keyPairConfig: keyPairConfig ?? ({ alg } as JWKOptions),
+			},
 		});
 	}
 	const privateJwk = options?.jwks?.disablePrivateKeyEncryption
@@ -163,39 +186,16 @@ export async function resolveLocalSigningKey(
 
 async function readPublishedJwks(
 	ctx: GenericEndpointContext,
-	external: boolean,
+	options: Oidc4vciOptions,
 ): Promise<JSONWebKeySet | undefined> {
 	const jwt = ctx.context.getPlugin("jwt")!;
-	const { jwks, adapter: customAdapter } = jwt.options ?? {};
-	if (jwks?.remoteUrl) {
-		const response = await fetch(jwks.remoteUrl, {
-			redirect: "error",
-			cache: "no-store",
-		});
-		return response.ok ? ((await response.json()) as JSONWebKeySet) : undefined;
-	}
-	if (external) {
-		if (customAdapter?.getJwks) return undefined;
-		const limit = jwksRowLimit(ctx);
-		// With pagination, a projection can return a different slice from the JWKS endpoint.
-		const rows = await getPublicRows(ctx, limit + 1);
-		if (rows.length > limit) return undefined;
-		const now = Date.now();
-		const graceMs = (jwks?.gracePeriod ?? 30 * 24 * 60 * 60) * 1000;
-		return {
-			keys: rows
-				.filter(
-					(row) => !row.expiresAt || row.expiresAt.getTime() + graceMs > now,
-				)
-				.map((row) => ({
-					alg: row.alg ?? resolveSigningAlgorithm(undefined, jwt.options),
-					...(JSON.parse(row.publicKey) as JWK),
-					kid: row.id,
-				})),
-		};
-	}
+	if (jwt.options?.jwks?.remoteUrl) return options.resolvePublishedJwks?.(ctx);
+
 	const endpoint = jwt.endpoints.getJwks;
-	const request = new Request(`${ctx.context.baseURL}${endpoint.path}`);
+	const baseURL = ctx.context.baseURL.replace(/\/+$/, "");
+	const request = new Request(`${baseURL}${endpoint.path}`);
+	const path = normalizePathname(request.url, new URL(baseURL).pathname);
+	if (ctx.context.options.disabledPaths?.includes(path)) return undefined;
 	return endpoint({
 		context: ctx.context,
 		path: endpoint.path,
@@ -206,19 +206,22 @@ async function readPublishedJwks(
 
 export async function assertPublishedSigningKey(
 	ctx: GenericEndpointContext,
+	options: Oidc4vciOptions,
 	key: ReturnType<typeof publicSigningKey>,
-	external = false,
 ) {
 	try {
-		const jwks = await readPublishedJwks(ctx, external);
-		const published = jwks?.keys.find(({ kid }) => kid === key.kid);
-		if (
-			published &&
-			(!published.alg || published.alg === key.alg) &&
-			(await calculateJwkThumbprint(published)) ===
+		const jwks = await readPublishedJwks(ctx, options);
+		if (jwks) {
+			const verificationKey = await createLocalJWKSet(jwks)({
+				alg: key.alg,
+				kid: key.kid,
+			});
+			if (
+				(await calculateJwkThumbprint(await exportJWK(verificationKey))) ===
 				(await calculateJwkThumbprint(key.publicJwk))
-		) {
-			return;
+			) {
+				return;
+			}
 		}
 	} catch (error) {
 		ctx.context.logger.error(

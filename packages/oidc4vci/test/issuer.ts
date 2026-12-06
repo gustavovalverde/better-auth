@@ -34,6 +34,7 @@ export type TestAuth = {
 		| "createCredentialOffer"
 		| "getCredentialIssuerMetadata"
 		| "getJwks"
+		| "getOpenIdConfig"
 		| "signUpEmail"
 		| "signJWT"
 		| "updateCredentialStatus",
@@ -123,11 +124,13 @@ export async function createIssuer(overrides?: {
 	oidc4vci?: Partial<Oidc4vciOptions>;
 	plugins?: BetterAuthOptions["plugins"];
 	defaultFindManyLimit?: number;
+	disabledPaths?: string[];
 	/** Pairwise access-token subjects, for wallets created with `pairwise`. */
 	pairwise?: boolean;
 }) {
 	const authOptions = {
 		baseURL: BASE_URL,
+		disabledPaths: overrides?.disabledPaths,
 		advanced: {
 			database: { defaultFindManyLimit: overrides?.defaultFindManyLimit },
 		},

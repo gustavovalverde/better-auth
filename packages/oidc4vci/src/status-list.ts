@@ -253,7 +253,7 @@ export async function buildStatusListJwt(
 		format: typ,
 		credentialConfigurationId: "__status_list__",
 	});
-	await assertPublishedSigningKey(ctx, signingKey);
+	await assertPublishedSigningKey(ctx, options, signingKey);
 	return new SignJWT(payload)
 		.setProtectedHeader({ ...additionalHeaders, alg, kid, typ })
 		.sign(privateKey);

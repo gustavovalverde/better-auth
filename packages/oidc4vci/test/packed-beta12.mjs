@@ -50,7 +50,11 @@ const baseURL = "http://localhost:3000";
 const authURL = `${baseURL}/api/auth`;
 const credentialURL = `${authURL}/oidc4vci/credential`;
 
-async function createIssuer(configurations, jwtOptions = {}, credentialSigner) {
+async function createIssuer(
+	configurations,
+	jwtOptions = {},
+	credentialOptions = {},
+) {
 	const options = {
 		baseURL,
 		database: new DatabaseSync(":memory:"),
@@ -73,7 +77,7 @@ async function createIssuer(configurations, jwtOptions = {}, credentialSigner) {
 			oidc4vci({
 				credentialConfigurations: configurations,
 				statusList: { signingAlgorithm: "EdDSA" },
-				credentialSigner,
+				...credentialOptions,
 			}),
 		],
 	};
@@ -196,31 +200,61 @@ await jwtVerify(await status.text(), localJwks, {
 });
 
 const externalKey = await generateKeyPair("EdDSA", { extractable: false });
+const externalPublicJwk = await exportJWK(externalKey.publicKey);
 const externalRow = {
 	id: "external-key",
-	publicKey: JSON.stringify(await exportJWK(externalKey.publicKey)),
-	privateKey: "opaque-handle",
+	publicKey: JSON.stringify(externalPublicJwk),
 	createdAt: new Date(),
 };
-const external = await createIssuer([classical], {}, async (data) => {
-	const signature = await crypto.subtle.sign(
-		"Ed25519",
-		externalKey.privateKey,
-		new TextEncoder().encode(data),
-	);
-	return base64url.encode(new Uint8Array(signature));
-});
-await (await external.auth.$context).adapter.create({
-	model: "jwks",
-	data: externalRow,
-	forceAllowId: true,
-});
+async function resolvePublishedJwks({ adapter }) {
+	const rows = await adapter.findMany({
+		model: "jwks",
+		select: ["id", "publicKey", "alg"],
+	});
+	return {
+		keys: [
+			{ ...externalPublicJwk, kid: externalRow.id },
+			...rows.map(({ publicKey, id, alg }) => ({
+				...JSON.parse(publicKey),
+				kid: id,
+				alg,
+			})),
+		],
+	};
+}
+const external = await createIssuer(
+	[classical],
+	{ jwks: { remoteUrl: `${baseURL}/keys`, keyPairConfig: { alg: "EdDSA" } } },
+	{
+		getCredentialSigningKeys: () => [externalRow],
+		resolvePublishedJwks: ({ context }) => resolvePublishedJwks(context),
+		async credentialSigner(data) {
+			const signature = await crypto.subtle.sign(
+				"Ed25519",
+				externalKey.privateKey,
+				new TextEncoder().encode(data),
+			);
+			return base64url.encode(new Uint8Array(signature));
+		},
+	},
+);
 const { protectedHeader } = await jwtVerify(
 	await issue(external, classical.id),
 	externalKey.publicKey,
 	{ algorithms: ["EdDSA"], issuer: baseURL },
 );
 assert.equal(protectedHeader.kid, externalRow.id);
+const externalContext = await external.auth.$context;
+assert.equal(await externalContext.adapter.count({ model: "jwks" }), 0);
+const { token: ordinaryToken } = await external.auth.api.signJWT({
+	body: { payload: { sub: "user" } },
+});
+const ordinaryJwt = await jwtVerify(
+	ordinaryToken,
+	createLocalJWKSet(await resolvePublishedJwks(externalContext)),
+	{ algorithms: ["EdDSA"], issuer: baseURL },
+);
+assert.notEqual(ordinaryJwt.protectedHeader.kid, externalRow.id);
 console.log(
-	"Loaded 4 packed plugins and verified 3 credentials, 1 status list, and 1 default JWT.",
+	"Loaded 4 packed plugins and verified 3 credentials, 1 status list, and 2 default JWTs, including one after external issuance.",
 );

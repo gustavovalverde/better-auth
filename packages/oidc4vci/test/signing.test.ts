@@ -1,4 +1,5 @@
-import type { JWKOptions, Jwk } from "better-auth/plugins/jwt";
+import type { GenericEndpointContext } from "@better-auth/core";
+import type { JWKOptions, Jwk, JwtOptions } from "better-auth/plugins/jwt";
 import { generateExportedKeyPair } from "better-auth/plugins/jwt";
 import type { JWK } from "jose";
 import {
@@ -6,6 +7,7 @@ import {
 	createLocalJWKSet,
 	exportJWK,
 	generateKeyPair,
+	importJWK,
 	jwtVerify,
 	SignJWT,
 } from "jose";
@@ -98,13 +100,13 @@ function verifier(rows: Jwk[]) {
 
 it("issues a verifiable credential when the raw signer owns the private key", async () => {
 	const key = await generateKeyPair("EdDSA", { extractable: false });
-	const row: Jwk = {
+	const publicJwk = await exportJWK(key.publicKey);
+	const row = {
 		id: "external-1",
 		alg: "EdDSA",
-		publicKey: JSON.stringify(await exportJWK(key.publicKey)),
-		privateKey: "signer-slot-1",
+		publicKey: JSON.stringify(publicJwk),
 		createdAt: new Date(),
-	};
+	} satisfies CredentialSigningKey;
 	const credentialSigner = vi.fn(async (data: string) => {
 		const signature = await crypto.subtle.sign(
 			"Ed25519",
@@ -119,15 +121,18 @@ it("issues a verifiable credential when the raw signer owns the private key", as
 			disableSettingJwtHeader: true,
 			jwt: { issuer: BASE_URL },
 			jwks: {
-				disablePrivateKeyEncryption: true,
+				remoteUrl: `${BASE_URL}/keys`,
 				keyPairConfig: { alg: "EdDSA" },
 			},
 		},
-		oidc4vci: { credentialSigner },
+		oidc4vci: {
+			credentialSigner,
+			getCredentialSigningKeys: async () => [row],
+			resolvePublishedJwks: () => ({ keys: [{ ...publicJwk, kid: row.id }] }),
+		},
 	});
 
 	const { adapter } = await issuer.auth.$context;
-	await adapter.create({ model: "jwks", data: row, forceAllowId: true });
 	const findMany = vi.spyOn(adapter, "findMany");
 	const credential = await issue(issuer, CONFIG_ID);
 	const { protectedHeader } = await jwtVerify(credential, key.publicKey, {
@@ -138,19 +143,20 @@ it("issues a verifiable credential when the raw signer owns the private key", as
 	const jwksReads = findMany.mock.calls
 		.map(([query]) => query)
 		.filter(({ model }) => model === "jwks");
-	expect(jwksReads).toHaveLength(2);
-	for (const { select } of jwksReads) {
-		expect(select).toEqual([
-			"id",
-			"publicKey",
-			"alg",
-			"crv",
-			"createdAt",
-			"expiresAt",
-		]);
-	}
+	expect(jwksReads).toHaveLength(0);
+	expect(await adapter.count({ model: "jwks" })).toBe(0);
 	expect(credentialSigner).toHaveBeenCalledExactlyOnceWith(
 		credential.split(".").slice(0, 2).join("."),
+	);
+});
+
+it("refuses to use the ordinary JWT key table for an unconfigured external signer", async () => {
+	await expect(
+		createIssuer({
+			oidc4vci: { credentialSigner: async () => "unused" },
+		}),
+	).rejects.toThrow(
+		"OID4VCI credentialSigner requires getCredentialSigningKeys, jwks.remoteUrl, and resolvePublishedJwks",
 	);
 });
 
@@ -193,6 +199,7 @@ it.each([
 					},
 				],
 				credentialSigner,
+				resolvePublishedJwks: () => ({ keys: [] }),
 				getCredentialSigningKeys: async () => [
 					{
 						id: "external-1",
@@ -369,6 +376,54 @@ it("refuses to provision a signing key beyond the JWKS row limit", async () => {
 	expect(keys).toEqual([expect.objectContaining(publicWebKey)]);
 });
 
+it("refuses credentials when the built-in JWKS route is disabled", async () => {
+	const issuer = await createIssuer({
+		disabledPaths: ["/jwks"],
+		disableOAuthJwt: true,
+	});
+	const jwks = await issuer.customFetchImpl(`${AUTH_BASE_URL}/jwks`);
+	expect(jwks.status).toBe(404);
+	const res = await requestCredential(issuer, CONFIG_ID);
+	expect(res.status).toBe(500);
+	expect(await res.json()).toMatchObject({
+		message: "credential signing key is not available in the published JWKS",
+	});
+});
+
+it.each([
+	{ use: "enc" },
+	{ key_ops: ["encrypt"] },
+	{ alg: "ES256" },
+] satisfies Partial<JWK>[])(
+	"refuses a published key that cannot verify the credential (%j)",
+	async (override) => {
+		const { publicWebKey, privateWebKey } = await generateExportedKeyPair();
+		const issuer = await createIssuer({
+			disableOAuthJwt: true,
+			jwt: {
+				disableSettingJwtHeader: true,
+				jwt: { issuer: BASE_URL },
+				jwks: { disablePrivateKeyEncryption: true },
+			},
+		});
+		const { adapter } = await issuer.auth.$context;
+		await adapter.create({
+			model: "jwks",
+			data: {
+				alg: "EdDSA",
+				publicKey: JSON.stringify({ ...publicWebKey, ...override }),
+				privateKey: JSON.stringify(privateWebKey),
+				createdAt: new Date(),
+			},
+		});
+		const res = await requestCredential(issuer, CONFIG_ID);
+		expect(res.status).toBe(500);
+		expect(await res.json()).toMatchObject({
+			message: "credential signing key is not available in the published JWKS",
+		});
+	},
+);
+
 const supportsMlDsa = await generateKeyPair("ML-DSA-65").then(
 	() => true,
 	(error: unknown) => {
@@ -401,6 +456,10 @@ it.skipIf(!supportsMlDsa)(
 			);
 			return base64url.encode(new Uint8Array(signature));
 		});
+		const resolvePublishedJwks = vi
+			.fn()
+			.mockReturnValueOnce({ keys: [] })
+			.mockReturnValueOnce({ keys: [{ ...publicJwk, kid: row.id }] });
 		const remoteUrl = `${BASE_URL}/keys`;
 		const issuer = await createIssuer({
 			disableOAuthJwt: true,
@@ -416,14 +475,12 @@ it.skipIf(!supportsMlDsa)(
 				],
 				credentialSigner,
 				getCredentialSigningKeys: async () => [row],
+				resolvePublishedJwks,
 			},
 		});
-		const fetch = vi
-			.fn()
-			.mockResolvedValueOnce(Response.json({ keys: [] }))
-			.mockResolvedValueOnce(
-				Response.json({ keys: [{ ...publicJwk, kid: row.id }] }),
-			);
+		const fetch = vi.fn(() => {
+			throw new Error("publisher has no HTTP listener");
+		});
 		vi.stubGlobal("fetch", fetch);
 		try {
 			const unpublished = await requestCredential(issuer, CONFIG_ID);
@@ -440,13 +497,96 @@ it.skipIf(!supportsMlDsa)(
 			expect(protectedHeader.kid).toBe(row.id);
 			expect(credentialSigner).toHaveBeenCalledTimes(1);
 			expect(getJwks).not.toHaveBeenCalled();
-			expect(fetch.mock.calls.map(([url]) => url)).toEqual([
-				remoteUrl,
-				remoteUrl,
-			]);
+			expect(resolvePublishedJwks).toHaveBeenCalledTimes(2);
+			expect(fetch).not.toHaveBeenCalled();
 		} finally {
 			vi.unstubAllGlobals();
 		}
+	},
+);
+
+it.skipIf(!supportsMlDsa)(
+	"reuses a credential-only key with a capped JWT table and keeps it out of ID token discovery",
+	async () => {
+		const ordinaryKey = await generateExportedKeyPair();
+		const ordinaryPrivateKey = await importJWK(
+			ordinaryKey.privateWebKey,
+			"EdDSA",
+		);
+		const jwtOptions: JwtOptions = {
+			disableSettingJwtHeader: true,
+			jwks: {
+				remoteUrl: `${BASE_URL}/keys`,
+				keyPairConfig: { alg: "EdDSA" },
+				disablePrivateKeyEncryption: true,
+			},
+			jwt: {
+				issuer: BASE_URL,
+				sign: async (payload, header) =>
+					new SignJWT(payload)
+						.setProtectedHeader({ ...header, alg: "EdDSA", kid: "ordinary" })
+						.sign(ordinaryPrivateKey),
+			},
+		};
+		const oidc4vci = {
+			credentialConfigurations: [
+				{
+					id: CONFIG_ID,
+					vct: "urn:test:pq",
+					signingAlgorithm: "ML-DSA-65" as const,
+				},
+			],
+			resolvePublishedJwks: vi.fn(
+				async ({ context }: GenericEndpointContext) => {
+					const rows = await context.adapter.findMany<Jwk>({
+						model: "jwks",
+						select: ["id", "publicKey", "alg"],
+						limit: 100,
+					});
+					return {
+						keys: rows.map(({ id, publicKey, alg }) => ({
+							...(JSON.parse(publicKey) as JWK),
+							kid: id,
+							alg,
+						})),
+					};
+				},
+			),
+		};
+		const discoveryIssuer = await createIssuer({ jwt: jwtOptions, oidc4vci });
+		const metadata = await discoveryIssuer.auth.api.getOpenIdConfig();
+		expect(metadata.id_token_signing_alg_values_supported).toEqual(["EdDSA"]);
+
+		const issuer = await createIssuer({
+			disableOAuthJwt: true,
+			defaultFindManyLimit: 1,
+			jwt: jwtOptions,
+			oidc4vci,
+		});
+		const { adapter } = await issuer.auth.$context;
+		await adapter.create({
+			model: "jwks",
+			forceAllowId: true,
+			data: {
+				id: "ordinary",
+				alg: "EdDSA",
+				publicKey: JSON.stringify(ordinaryKey.publicWebKey),
+				privateKey: JSON.stringify(ordinaryKey.privateWebKey),
+				createdAt: new Date(),
+			},
+		});
+		const first = await issue(issuer, CONFIG_ID);
+		const next = await issue(issuer, CONFIG_ID);
+		expect(await adapter.count({ model: "jwks" })).toBe(2);
+		expect(oidc4vci.resolvePublishedJwks).toHaveBeenCalledTimes(2);
+		const keys = verifier(
+			await adapter.findMany<Jwk>({ model: "jwks", limit: 100 }),
+		);
+		const firstJwt = await jwtVerify(first, keys, {
+			algorithms: ["ML-DSA-65"],
+		});
+		const nextJwt = await jwtVerify(next, keys, { algorithms: ["ML-DSA-65"] });
+		expect(nextJwt.protectedHeader.kid).toBe(firstJwt.protectedHeader.kid);
 	},
 );
 

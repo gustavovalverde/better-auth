@@ -1,7 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import type { JWSAlgorithms } from "better-auth/plugins/jwt";
 import type { Session, User } from "better-auth/types";
-import type { JWK } from "jose";
+import type { JSONWebKeySet, JWK } from "jose";
 import type { credentialIssuanceContext } from "./constants";
 
 export type Awaitable<T> = T | Promise<T>;
@@ -350,13 +350,20 @@ export type Oidc4vciOptions = {
 	 */
 	credentialSigner?: (data: string) => Awaitable<string>;
 	/**
-	 * Read public key metadata for `credentialSigner`. Defaults to a
-	 * public-column projection of the `jwks` table. Keys must also be
-	 * present in the issuer's published JWKS.
+	 * Supply active public key metadata from the external signer's keyring.
+	 * Required with `credentialSigner`. Publish these keys through the
+	 * issuer's custom JWKS.
 	 */
 	getCredentialSigningKeys?: (
 		ctx: GenericEndpointContext,
 	) => Awaitable<readonly CredentialSigningKey[]>;
+	/**
+	 * Return the same public JWKS as the route configured in the JWT
+	 * plugin's `jwks.remoteUrl`. Use the route's JWKS builder directly.
+	 */
+	resolvePublishedJwks?: (
+		ctx: GenericEndpointContext,
+	) => Awaitable<JSONWebKeySet>;
 	/**
 	 * Resolve additional protected headers for SD-JWT VCs and locally signed
 	 * status list JWTs. The callback receives the public JWK of the selected key.

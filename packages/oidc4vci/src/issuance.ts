@@ -242,7 +242,7 @@ async function signCredential(
 		format,
 		credentialConfigurationId: cfg.id,
 	});
-	await assertPublishedSigningKey(ctx, signingKey, Boolean(credentialSigner));
+	await assertPublishedSigningKey(ctx, options, signingKey);
 	assertFutureCredentialExpiry(input.exp);
 	return issueSdJwtCredential({
 		payload,
