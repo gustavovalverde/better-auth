@@ -2,7 +2,7 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { StatusList } from "@owf/token-status-list";
 import { APIError } from "better-auth/api";
 import type { JWSAlgorithms } from "better-auth/plugins/jwt";
-import { base64url, decodeProtectedHeader, SignJWT } from "jose";
+import { base64url, compactVerify, decodeProtectedHeader, SignJWT } from "jose";
 import type { Oidc4vciOptions } from "./types";
 import {
 	getStatusListUri,
@@ -253,8 +253,14 @@ export async function buildStatusListJwt(
 		format: typ,
 		credentialConfigurationId: "__status_list__",
 	});
-	await resolvePublishedVerificationKey(ctx, options, signingKey);
-	return new SignJWT(payload)
+	const verificationKey = await resolvePublishedVerificationKey(
+		ctx,
+		options,
+		signingKey,
+	);
+	const token = await new SignJWT(payload)
 		.setProtectedHeader({ ...additionalHeaders, alg, kid, typ })
 		.sign(privateKey);
+	await compactVerify(token, verificationKey, { algorithms: [alg] });
+	return token;
 }

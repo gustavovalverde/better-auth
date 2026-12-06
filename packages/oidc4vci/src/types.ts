@@ -360,10 +360,12 @@ export type Oidc4vciOptions = {
 	/**
 	 * Return the same public JWKS as the route configured in the JWT
 	 * plugin's `jwks.remoteUrl`. Use the route's JWKS builder directly.
-	 * Issuance waits up to five seconds for the published JWKS.
+	 * Credential issuance and local status-list signing wait up to five
+	 * seconds for the lookup. Pass the supplied signal to cancellable work.
 	 */
 	resolvePublishedJwks?: (
 		ctx: GenericEndpointContext,
+		signal?: AbortSignal,
 	) => Awaitable<JSONWebKeySet>;
 	/**
 	 * Resolve additional protected headers for SD-JWT VCs and locally signed

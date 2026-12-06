@@ -61,6 +61,10 @@ async function createIssuer(
 		database: new DatabaseSync(":memory:"),
 		secret: "packed-plugin-test-secret-that-is-long-enough",
 		emailAndPassword: { enabled: true },
+		rateLimit: {
+			enabled: true,
+			customRules: { "/jwks": { window: 10, max: 2 } },
+		},
 		plugins: [
 			jwt({
 				disableSettingJwtHeader: true,
@@ -177,6 +181,7 @@ const pq = {
 	signingAlgorithm: "ML-DSA-65",
 };
 let hidePublishedKeys = false;
+let hiddenJwksReads = 0;
 const local = await createIssuer(
 	[classical, pq],
 	{ jwks: { keyPairConfigs: [{ alg: "ML-DSA-65" }] } },
@@ -186,6 +191,7 @@ const local = await createIssuer(
 			id: "filter-published-keys",
 			async onRequest(request) {
 				if (hidePublishedKeys && request.url === `${authURL}/jwks`) {
+					hiddenJwksReads++;
 					return { response: Response.json({ keys: [] }) };
 				}
 			},
@@ -227,11 +233,17 @@ hidePublishedKeys = true;
 assert.deepEqual(await (await local.fetch(`${authURL}/jwks`)).json(), {
 	keys: [],
 });
+assert.equal((await local.fetch(`${authURL}/jwks`)).status, 429);
 const unavailable = await requestCredential(local, classical.id);
 assert.equal(unavailable.status, 500);
 assert.equal(
 	(await unavailable.json()).message,
 	"credential signing key is not available in the published JWKS",
+);
+assert.equal(
+	hiddenJwksReads,
+	2,
+	"internal lookups still run publication hooks",
 );
 assert.equal(await localContext.adapter.count(issuedModel), 2);
 
@@ -278,7 +290,11 @@ const external = await createIssuer(
 	{ jwks: { remoteUrl: `${baseURL}/keys`, keyPairConfig: { alg: "EdDSA" } } },
 	{
 		getCredentialSigningKeys: () => [externalRow],
-		resolvePublishedJwks: ({ context }) => resolvePublishedJwks(context),
+		resolvePublishedJwks: ({ context }, signal) => {
+			assert.ok(signal instanceof AbortSignal);
+			assert.equal(signal.aborted, false);
+			return resolvePublishedJwks(context);
+		},
 		async credentialSigner(data) {
 			const signature = await crypto.subtle.sign(
 				"Ed25519",
@@ -307,5 +323,5 @@ const ordinaryJwt = await jwtVerify(
 );
 assert.notEqual(ordinaryJwt.protectedHeader.kid, externalRow.id);
 console.log(
-	"Loaded 4 packed plugins and verified 3 credentials, 1 status list, and 2 default JWTs, including one after external issuance. Checked publisher hooks and metadata-only algorithm discovery.",
+	"Loaded 4 packed plugins and verified 3 credentials, 1 status list, and 2 default JWTs, including one after external issuance. Checked publisher hooks, public JWKS quota, the resolver signal, and metadata-only algorithm discovery.",
 );

@@ -417,8 +417,32 @@ it("refuses a credential key hidden by the public JWKS route", async () => {
 	expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
 });
 
+it("keeps the public JWKS quota separate from signing lookups", async () => {
+	const issuer = await createIssuer({
+		disableOAuthJwt: true,
+		rateLimit: {
+			enabled: true,
+			customRules: { "/jwks": { window: 10, max: 1 } },
+		},
+	});
+	const credential = await issue(issuer, CONFIG_ID);
+	const jwks = await issuer.customFetchImpl(`${AUTH_BASE_URL}/jwks`);
+	expect(jwks.status).toBe(200);
+	const verify = createLocalJWKSet(await jwks.json());
+	await jwtVerify(credential, verify);
+	expect((await issuer.customFetchImpl(`${AUTH_BASE_URL}/jwks`)).status).toBe(
+		429,
+	);
+
+	const { payload } = await jwtVerify(await issue(issuer, CONFIG_ID), verify);
+	const { status_list } = payload.status as { status_list: { uri: string } };
+	const status = await issuer.customFetchImpl(status_list.uri);
+	expect(status.status).toBe(200);
+	await jwtVerify(await status.text(), verify, { typ: "statuslist+jwt" });
+});
+
 /** @see https://www.rfc-editor.org/rfc/rfc7515.html#section-5.2 */
-it("rejects a signature from a private key that does not match the published key", async () => {
+it("rejects credentials and status lists signed with a mismatched private key", async () => {
 	const { publicWebKey } = await generateExportedKeyPair();
 	const { privateWebKey } = await generateExportedKeyPair();
 	const row: Jwk = {
@@ -446,6 +470,47 @@ it("rejects a signature from a private key that does not match the published key
 	expect(res.status).toBe(500);
 	const { adapter } = await issuer.auth.$context;
 	expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
+
+	const statusList = await issuer.customFetchImpl(
+		`${AUTH_BASE_URL}/oidc4vci/status-list`,
+	);
+	expect(statusList.status).toBe(500);
+	expect(statusList.headers.get("cache-control")).toBeNull();
+});
+
+it("aborts the built-in JWKS request when its publication hook stalls", async () => {
+	const blocked = Promise.withResolvers<void>();
+	const onJwks = vi.fn((signal: AbortSignal) => {
+		signal.addEventListener("abort", () => blocked.resolve(), { once: true });
+		return blocked.promise;
+	});
+	const issuer = await createIssuer({
+		disableOAuthJwt: true,
+		plugins: [
+			{
+				id: "stalled-jwks",
+				async onRequest(request) {
+					if (request.url === `${AUTH_BASE_URL}/jwks`) {
+						await onJwks(request.signal);
+						return { response: Response.json({ keys: [] }) };
+					}
+				},
+			},
+		],
+	});
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		const response = requestCredential(issuer, CONFIG_ID);
+		await vi.waitFor(() => expect(onJwks).toHaveBeenCalledOnce());
+		const signal = onJwks.mock.calls[0]![0];
+		expect(signal.aborted).toBe(false);
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect((await response).status).toBe(500);
+		expect(signal.aborted).toBe(true);
+	} finally {
+		blocked.resolve();
+		vi.useRealTimers();
+	}
 });
 
 it("times out a stalled JWKS lookup and removes the status entry", async () => {
@@ -454,7 +519,10 @@ it("times out a stalled JWKS lookup and removes the status entry", async () => {
 		throw new Error("signer must not be called");
 	});
 	const publishedJwks = Promise.withResolvers<{ keys: JWK[] }>();
-	const resolvePublishedJwks = vi.fn(() => publishedJwks.promise);
+	const resolvePublishedJwks = vi.fn(
+		(_ctx: GenericEndpointContext, _signal?: AbortSignal) =>
+			publishedJwks.promise,
+	);
 	const issuer = await createIssuer({
 		disableOAuthJwt: true,
 		jwt: {
@@ -479,11 +547,13 @@ it("times out a stalled JWKS lookup and removes the status entry", async () => {
 	try {
 		const response = requestCredential(issuer, CONFIG_ID);
 		await vi.waitFor(() => expect(resolvePublishedJwks).toHaveBeenCalledOnce());
+		const signal = resolvePublishedJwks.mock.calls[0]?.[1];
 		const { adapter } = await issuer.auth.$context;
 		expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(1);
 
 		await vi.advanceTimersByTimeAsync(5_000);
 		const res = await response;
+		expect(signal?.aborted).toBe(true);
 		expect(res.status).toBe(500);
 		expect(await res.json()).toMatchObject({
 			message: "credential signing key is not available in the published JWKS",

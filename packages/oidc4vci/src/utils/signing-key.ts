@@ -190,21 +190,32 @@ export async function resolveLocalSigningKey(
 async function readPublishedJwks(
 	ctx: GenericEndpointContext,
 	options: Oidc4vciOptions,
+	signal: AbortSignal,
 ): Promise<JSONWebKeySet | undefined> {
 	const jwt = ctx.context.getPlugin("jwt")!;
-	if (jwt.options?.jwks?.remoteUrl) return options.resolvePublishedJwks?.(ctx);
+	if (jwt.options?.jwks?.remoteUrl) {
+		return options.resolvePublishedJwks?.(ctx, signal);
+	}
 
 	const baseURL = ctx.context.baseURL.replace(/\/+$/, "");
-	const request = new Request(`${baseURL}${jwt.endpoints.getJwks.path}`);
+	const request = new Request(`${baseURL}${jwt.endpoints.getJwks.path}`, {
+		signal,
+	});
 	// Use a fresh anonymous request so the issuer's public JWKS hooks run
-	// without the credential request's session or request-scoped state.
+	// without the credential request's state or spending public JWKS quota.
 	const { handler } = router(
-		{ ...ctx.context, session: null, newSession: null },
+		{
+			...ctx.context,
+			session: null,
+			newSession: null,
+			rateLimit: { ...ctx.context.rateLimit, enabled: false },
+		},
 		ctx.context.options,
 	);
 	const response = await runWithAdapter(ctx.context.adapter, () =>
 		runWithRequestState(new WeakMap(), () => handler(request)),
 	);
+	signal.throwIfAborted();
 	if (response.status === 200) return response.json();
 }
 
@@ -213,17 +224,20 @@ export async function resolvePublishedVerificationKey(
 	options: Oidc4vciOptions,
 	key: ReturnType<typeof publicSigningKey>,
 ) {
+	const controller = new AbortController();
 	let timeout: ReturnType<typeof setTimeout> | undefined;
 	try {
+		const deadline = new Promise<never>((_, reject) => {
+			timeout = setTimeout(() => {
+				const error = new Error("published JWKS lookup timed out");
+				reject(error);
+				controller.abort(error);
+			}, 5_000);
+		});
 		const jwks = await Promise.race([
-			readPublishedJwks(ctx, options),
-			new Promise<never>((_, reject) => {
-				timeout = setTimeout(
-					() => reject(new Error("published JWKS lookup timed out")),
-					5_000,
-				);
-			}),
-		]);
+			readPublishedJwks(ctx, options, controller.signal),
+			deadline,
+		]).finally(() => clearTimeout(timeout));
 		if (jwks) {
 			const verificationKey = await createLocalJWKSet(jwks)({
 				alg: key.alg,
@@ -241,8 +255,6 @@ export async function resolvePublishedVerificationKey(
 			"OID4VCI could not read the published JWKS",
 			error,
 		);
-	} finally {
-		clearTimeout(timeout);
 	}
 	throw unpublishedSigningKey();
 }

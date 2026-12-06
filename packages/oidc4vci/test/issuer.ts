@@ -123,6 +123,7 @@ export async function createIssuer(overrides?: {
 	jwt?: JwtOptions;
 	oidc4vci?: Partial<Oidc4vciOptions>;
 	plugins?: BetterAuthOptions["plugins"];
+	rateLimit?: BetterAuthOptions["rateLimit"];
 	defaultFindManyLimit?: number;
 	disabledPaths?: string[];
 	/** Pairwise access-token subjects, for wallets created with `pairwise`. */
@@ -130,6 +131,7 @@ export async function createIssuer(overrides?: {
 }) {
 	const authOptions = {
 		baseURL: BASE_URL,
+		rateLimit: overrides?.rateLimit,
 		disabledPaths: overrides?.disabledPaths,
 		advanced: {
 			database: { defaultFindManyLimit: overrides?.defaultFindManyLimit },
