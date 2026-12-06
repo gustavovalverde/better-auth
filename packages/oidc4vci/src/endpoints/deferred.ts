@@ -1,8 +1,15 @@
+import type { GenericEndpointContext } from "@better-auth/core";
+import { runWithTransaction } from "@better-auth/core/context";
 import { APIError, createAuthEndpoint } from "better-auth/api";
+import type { Verification } from "better-auth/types";
 import type { JWK } from "jose";
 import * as z from "zod";
 import { VERIFICATION_TYPES } from "../constants";
-import { throwBearerTokenError, throwOidc4vciCredentialError } from "../error";
+import {
+	throwBearerTokenError,
+	throwOidc4vciCredentialError,
+	withCredentialStorage,
+} from "../error";
 import { issueCredential } from "../issuance";
 import type { Oidc4vciOptions } from "../types";
 import { verifyCredentialAuthorization } from "../utils/credential-request";
@@ -25,12 +32,79 @@ function invalidTransaction(description = "invalid transaction_id"): never {
 	throwOidc4vciCredentialError("invalid_transaction_id", description);
 }
 
+const rollbackConsume = Symbol("deferred consume exceeded credential expiry");
+
+async function consumeDeferredTransaction(
+	ctx: GenericEndpointContext,
+	identifier: string,
+	isFresh: () => boolean,
+): Promise<boolean> {
+	const { adapter, internalAdapter, options, secondaryStorage } = ctx.context;
+	const cacheOnly = options.verification?.storeInDatabase
+		? undefined
+		: secondaryStorage;
+	const canRollBack =
+		!cacheOnly &&
+		typeof adapter.options?.adapterConfig.transaction === "function";
+	return withCredentialStorage(async () => {
+		const consume = async () => {
+			if (!isFresh()) return undefined;
+			const consumed =
+				await internalAdapter.consumeVerificationValue(identifier);
+			if (consumed && canRollBack && !isFresh()) throw rollbackConsume;
+			return consumed;
+		};
+		let consumed: Verification | null | undefined;
+		try {
+			consumed = canRollBack
+				? await runWithTransaction(adapter, consume)
+				: await consume();
+		} catch (error) {
+			if (error === rollbackConsume) return false;
+			throw error;
+		}
+		if (consumed === undefined) return false;
+		if (consumed === null) {
+			const remaining = await internalAdapter.findVerificationValue(identifier);
+			if (remaining && remaining.expiresAt > new Date()) {
+				throw new Error("could not consume the deferred transaction");
+			}
+			return false;
+		}
+		if (isFresh()) return true;
+
+		// A slow commit can cross the deadline even after the in-transaction
+		// check. Put back the exact approved record without rerunning create
+		// hooks or hashing its stored identifier again.
+		const remaining = consumed.expiresAt.getTime() - Date.now();
+		if (remaining > 0) {
+			if (cacheOnly) {
+				await cacheOnly.set(
+					`verification:${consumed.identifier}`,
+					JSON.stringify(consumed),
+					Math.ceil(remaining / 1000),
+				);
+			} else {
+				const restored = await adapter.create({
+					model: "verification",
+					data: consumed,
+					forceAllowId: true,
+				});
+				if (!restored)
+					throw new Error("could not restore the deferred transaction");
+			}
+		}
+		return false;
+	});
+}
+
 /**
  * Deferred Credential Endpoint (OID4VCI 1.0 §9). A transaction that is not
  * ready yet answers 202 with `interval`; a ready one issues the credential
  * and invalidates the `transaction_id`.
  */
 export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
+	const inFlight = new Map<string, Verification>();
 	return createAuthEndpoint(
 		"/oidc4vci/credential/deferred",
 		{
@@ -81,7 +155,11 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				"transaction_id",
 			);
 			const verification =
-				await ctx.context.internalAdapter.findVerificationValue(identifier);
+				inFlight.get(identifier) ??
+				(await withCredentialStorage(() =>
+					ctx.context.internalAdapter.findVerificationValue(identifier),
+				)) ??
+				inFlight.get(identifier);
 			if (!verification?.expiresAt || verification.expiresAt <= new Date()) {
 				invalidTransaction("invalid or expired transaction_id");
 			}
@@ -127,56 +205,53 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				});
 			}
 
-			if (typeof options.deferredIssuance?.isReady === "function") {
-				const ready = await options.deferredIssuance.isReady({
+			const pending = (retry: boolean) => {
+				ctx.setStatus(202);
+				return ctx.json({
+					transaction_id: transactionId,
+					interval:
+						options.deferredIssuance?.intervalSeconds ?? (retry ? 1 : 3600),
+					...(retry ? { error: "issuance_pending" } : {}),
+				});
+			};
+
+			if (inFlight.has(identifier)) return pending(true);
+			if (
+				typeof options.deferredIssuance?.isReady === "function" &&
+				!(await options.deferredIssuance.isReady({
 					credentialConfigurationId: cfg.id,
 					userId,
 					clientId,
-				});
-				if (!ready) {
-					ctx.setStatus(202);
-					return ctx.json({
-						transaction_id: transactionId,
-						interval: options.deferredIssuance.intervalSeconds ?? 3600,
-					});
+				}))
+			) {
+				return pending(false);
+			}
+
+			if (inFlight.has(identifier)) return pending(true);
+			inFlight.set(identifier, verification);
+			try {
+				const user = await withCredentialStorage(() =>
+					ctx.context.internalAdapter.findUserById(userId),
+				);
+				if (!user) {
+					throw new APIError("BAD_REQUEST", { message: "user not found" });
 				}
-			}
 
-			const user = await ctx.context.internalAdapter.findUserById(userId);
-			if (!user) {
-				throw new APIError("BAD_REQUEST", { message: "user not found" });
+				const credential = await issueCredential(ctx, options, {
+					cfg,
+					user,
+					binding: { jwk: value.jwk, extraCnf: value.extraCnf },
+					authorizationDetails,
+					credentialIdentifier: value.credentialIdentifier,
+					completeIssuance: (isFresh) =>
+						consumeDeferredTransaction(ctx, identifier, isFresh),
+				});
+				return credential === null
+					? pending(true)
+					: ctx.json({ credentials: [{ credential }] });
+			} finally {
+				inFlight.delete(identifier);
 			}
-
-			const credential = await issueCredential(ctx, options, {
-				cfg,
-				user,
-				binding: { jwk: value.jwk, extraCnf: value.extraCnf },
-				authorizationDetails,
-				credentialIdentifier: value.credentialIdentifier,
-				async completeIssuance() {
-					// Only the winning poll may return its signed credential.
-					const { internalAdapter } = ctx.context;
-					const consumed =
-						await internalAdapter.consumeVerificationValue(identifier);
-					if (!consumed) {
-						invalidTransaction();
-					}
-					return async () => {
-						const restored = await internalAdapter.createVerificationValue({
-							identifier,
-							value: consumed.value,
-							expiresAt: consumed.expiresAt,
-						});
-						if (!restored) {
-							throw new APIError("INTERNAL_SERVER_ERROR", {
-								error: "server_error",
-								error_description: "could not restore the deferred transaction",
-							});
-						}
-					};
-				},
-			});
-			return ctx.json({ credentials: [{ credential }] });
 		},
 	);
 }

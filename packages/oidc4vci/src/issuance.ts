@@ -1,5 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { APIError } from "better-auth/api";
+import { APIError, isAPIError } from "better-auth/api";
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import type { User } from "better-auth/types";
 import type { JWK } from "jose";
@@ -7,7 +7,7 @@ import {
 	credentialIssuanceContext,
 	DEFAULT_MAX_VALID_CREDENTIALS_PER_USER,
 } from "./constants";
-import { throwOidc4vciCredentialError } from "./error";
+import { throwOidc4vciCredentialError, withCredentialStorage } from "./error";
 import { createStatusListEntry } from "./status-list";
 import type {
 	CredentialConfiguration,
@@ -38,6 +38,7 @@ export type HolderBinding = {
 };
 
 const CREDENTIAL_CLOCK_TIMEOUT_MS = 5_000;
+const issuancePending = Symbol("credential issuance pending");
 
 /**
  * Issues one SD-JWT VC bound to the holder key (`cnf.jwk`, as SD-JWT VC and
@@ -57,7 +58,7 @@ export async function issueCredential(
 		binding: HolderBinding;
 		authorizationDetails: Record<string, unknown>[];
 		credentialIdentifier?: string;
-		completeIssuance?: () => Promise<() => Promise<void>>;
+		completeIssuance?: (isFresh: () => boolean) => Promise<boolean>;
 	},
 ) {
 	const { cfg, user, binding } = input;
@@ -92,11 +93,13 @@ export async function issueCredential(
 
 	await assertCredentialQuota(ctx, options, { userId: user.id, cfg });
 	const format = cfg.format ?? "dc+sd-jwt";
-	const entry = await createStatusListEntry(ctx, options, {
-		userId: user.id,
-		credentialConfigurationId: cfg.id,
-		format,
-	});
+	const entry = await withCredentialStorage(() =>
+		createStatusListEntry(ctx, options, {
+			userId: user.id,
+			credentialConfigurationId: cfg.id,
+			format,
+		}),
+	);
 	try {
 		const { now } = await readCredentialClock(options);
 		const iat = Math.floor(now / 1000);
@@ -135,18 +138,21 @@ export async function issueCredential(
 				uri: getStatusListUri(ctx, options, entry.statusListId),
 			},
 		});
-		await assertFutureCredentialExpiry(options, exp);
-		if (input.completeIssuance) {
-			const restoreTransaction = await input.completeIssuance();
-			await assertFutureCredentialExpiry(options, exp, restoreTransaction);
+		const isFresh = await assertFutureCredentialExpiry(options, exp);
+		if (input.completeIssuance && !(await input.completeIssuance(isFresh))) {
+			throw issuancePending;
 		}
 		return credential;
 	} catch (error) {
-		await ctx.context.adapter.delete({
-			model: "oidc4vciIssuedCredential",
-			where: [{ field: "id", value: entry.id }],
-		});
-		throw error;
+		await withCredentialStorage(() =>
+			ctx.context.adapter.delete({
+				model: "oidc4vciIssuedCredential",
+				where: [{ field: "id", value: entry.id }],
+			}),
+		);
+		if (error === issuancePending) return null;
+		if (isAPIError(error)) throw error;
+		throw new APIError("INTERNAL_SERVER_ERROR", { error: "server_error" });
 	}
 }
 
@@ -166,15 +172,17 @@ async function assertCredentialQuota(
 	const issuedSince = new Date(
 		Date.now() - credentialLifetimeSeconds(options) * 1000,
 	);
-	const valid = await ctx.context.adapter.count({
-		model: "oidc4vciIssuedCredential",
-		where: [
-			{ field: "userId", value: input.userId },
-			{ field: "credentialConfigurationId", value: input.cfg.id },
-			{ field: "status", value: 0 },
-			{ field: "createdAt", operator: "gt", value: issuedSince },
-		],
-	});
+	const valid = await withCredentialStorage(() =>
+		ctx.context.adapter.count({
+			model: "oidc4vciIssuedCredential",
+			where: [
+				{ field: "userId", value: input.userId },
+				{ field: "credentialConfigurationId", value: input.cfg.id },
+				{ field: "status", value: 0 },
+				{ field: "createdAt", operator: "gt", value: issuedSince },
+			],
+		}),
+	);
 	if (valid >= max) {
 		throwOidc4vciCredentialError(
 			"credential_request_denied",
@@ -188,11 +196,11 @@ function credentialLifetimeSeconds(options: Oidc4vciOptions) {
 }
 
 async function readCredentialClock(options: Oidc4vciOptions) {
+	const startedAt = performance.now();
 	if (!options.credentialClock) {
-		return { now: Date.now(), elapsed: 0 };
+		return { now: Date.now(), startedAt };
 	}
 
-	const start = performance.now();
 	let timeout: ReturnType<typeof setTimeout> | undefined;
 	try {
 		const deadline = new Promise<never>((_, reject) => {
@@ -202,11 +210,13 @@ async function readCredentialClock(options: Oidc4vciOptions) {
 			);
 		});
 		const now = await Promise.race([options.credentialClock(), deadline]);
-		const elapsed = performance.now() - start;
-		if (!Number.isFinite(now) || elapsed >= CREDENTIAL_CLOCK_TIMEOUT_MS) {
+		if (
+			!Number.isFinite(now) ||
+			performance.now() - startedAt >= CREDENTIAL_CLOCK_TIMEOUT_MS
+		) {
 			throw new Error("invalid credential clock reading");
 		}
-		return { now, elapsed };
+		return { now, startedAt };
 	} catch {
 		throw new APIError("INTERNAL_SERVER_ERROR", {
 			error: "server_error",
@@ -227,23 +237,18 @@ function denyExpiredCredential(): never {
 async function assertFutureCredentialExpiry(
 	options: Oidc4vciOptions,
 	exp: number,
-	restoreTransaction?: () => Promise<void>,
 ) {
-	const { now, elapsed } = await readCredentialClock(options).catch(
-		async (error: unknown) => {
-			await restoreTransaction?.();
-			throw error;
-		},
-	);
+	const { now, startedAt } = await readCredentialClock(options);
 	const deadline = exp * 1000;
-	if (now + elapsed >= deadline) {
-		// Elapsed time bounds how stale the sample could be. Only the issuer's
-		// sample itself can establish that the deadline has passed.
-		if (now < deadline) {
-			await restoreTransaction?.();
-		}
+	if (now >= deadline) {
 		denyExpiredCredential();
 	}
+	// The sample could have been taken at any point in the clock read.
+	const isFresh = () => now + (performance.now() - startedAt) < deadline;
+	if (!isFresh()) {
+		throw issuancePending;
+	}
+	return isFresh;
 }
 
 async function signCredential(

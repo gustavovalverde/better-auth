@@ -4,7 +4,11 @@ import type { JWK } from "jose";
 import { decodeProtectedHeader, importJWK, jwtVerify } from "jose";
 import * as z from "zod";
 import { SUPPORTED_PROOF_ALGS, VERIFICATION_TYPES } from "../constants";
-import { throwBearerTokenError, throwOidc4vciCredentialError } from "../error";
+import {
+	throwBearerTokenError,
+	throwOidc4vciCredentialError,
+	withCredentialStorage,
+} from "../error";
 import type { HolderBinding } from "../issuance";
 import { issueCredential } from "../issuance";
 import type { CredentialConfiguration, Oidc4vciOptions } from "../types";
@@ -185,8 +189,9 @@ async function resolveHolderBinding(
  */
 async function checkNonce(ctx: GenericEndpointContext, cNonce: string) {
 	const identifier = await hashIssuerToken(ctx, cNonce, "c_nonce");
-	const verification =
-		await ctx.context.internalAdapter.findVerificationValue(identifier);
+	const verification = await withCredentialStorage(() =>
+		ctx.context.internalAdapter.findVerificationValue(identifier),
+	);
 	const value = verification
 		? parseJson<{ type?: string }>(verification.value)
 		: null;
@@ -256,8 +261,9 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 					credentialIdentifier,
 					"credential_identifier",
 				);
-				const verification =
-					await ctx.context.internalAdapter.findVerificationValue(identifier);
+				const verification = await withCredentialStorage(() =>
+					ctx.context.internalAdapter.findVerificationValue(identifier),
+				);
 				const value = verification
 					? parseJson<CredentialIdentifierValue>(verification.value)
 					: null;
@@ -336,7 +342,9 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 			});
 			const nonceIdentifier = await checkNonce(ctx, binding.cNonce);
 
-			const user = await ctx.context.internalAdapter.findUserById(userId);
+			const user = await withCredentialStorage(() =>
+				ctx.context.internalAdapter.findUserById(userId),
+			);
 			if (!user) {
 				throw new APIError("BAD_REQUEST", { message: "user not found" });
 			}
@@ -345,8 +353,8 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 			// rejected request leaves the nonce for a corrected retry, and two
 			// concurrent requests with one nonce yield one credential.
 			if (
-				!(await ctx.context.internalAdapter.consumeVerificationValue(
-					nonceIdentifier,
+				!(await withCredentialStorage(() =>
+					ctx.context.internalAdapter.consumeVerificationValue(nonceIdentifier),
 				))
 			) {
 				throwOidc4vciCredentialError(
@@ -356,8 +364,10 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 			}
 			if (
 				credentialIdentifierRecord &&
-				!(await ctx.context.internalAdapter.consumeVerificationValue(
-					credentialIdentifierRecord,
+				!(await withCredentialStorage(() =>
+					ctx.context.internalAdapter.consumeVerificationValue(
+						credentialIdentifierRecord,
+					),
 				))
 			) {
 				throwOidc4vciCredentialError(
@@ -377,31 +387,38 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 			) {
 				const now = new Date();
 				const transactionId = crypto.randomUUID().replaceAll("-", "");
-				await ctx.context.internalAdapter.createVerificationValue({
-					identifier: await hashIssuerToken(
-						ctx,
-						transactionId,
-						"transaction_id",
-					),
-					value: JSON.stringify({
-						type: VERIFICATION_TYPES.DEFERRED_CREDENTIAL,
-						userId,
-						clientId,
-						credentialConfigurationId: cfg.id,
-						credentialIdentifier:
-							typeof credentialIdentifier === "string"
-								? credentialIdentifier
-								: undefined,
-						jwk: binding.jwk,
-						extraCnf: binding.extraCnf,
-					}),
-					createdAt: now,
-					updatedAt: now,
-					expiresAt: new Date(
-						now.getTime() +
-							(options.deferredIssuance?.transactionExpiresInSeconds ?? 3600) *
-								1000,
-					),
+				const identifier = await hashIssuerToken(
+					ctx,
+					transactionId,
+					"transaction_id",
+				);
+				await withCredentialStorage(async () => {
+					const transaction =
+						await ctx.context.internalAdapter.createVerificationValue({
+							identifier,
+							value: JSON.stringify({
+								type: VERIFICATION_TYPES.DEFERRED_CREDENTIAL,
+								userId,
+								clientId,
+								credentialConfigurationId: cfg.id,
+								credentialIdentifier:
+									typeof credentialIdentifier === "string"
+										? credentialIdentifier
+										: undefined,
+								jwk: binding.jwk,
+								extraCnf: binding.extraCnf,
+							}),
+							createdAt: now,
+							updatedAt: now,
+							expiresAt: new Date(
+								now.getTime() +
+									(options.deferredIssuance?.transactionExpiresInSeconds ??
+										3600) *
+										1000,
+							),
+						});
+					if (!transaction)
+						throw new Error("could not create the deferred transaction");
 				});
 				ctx.setStatus(202);
 				return ctx.json({
@@ -420,6 +437,16 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 						? credentialIdentifier
 						: undefined,
 			});
+			if (credential === null) {
+				throw new APIError(
+					"SERVICE_UNAVAILABLE",
+					{
+						error: "server_error",
+						error_description: "could not confirm credential freshness",
+					},
+					{ "Retry-After": "1", "Cache-Control": "no-store" },
+				);
+			}
 			return ctx.json({ credentials: [{ credential }] });
 		},
 	);

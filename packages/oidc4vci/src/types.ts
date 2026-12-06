@@ -214,7 +214,8 @@ export type Oidc4vciOptions = {
 	/**
 	 * Read the issuer's current time in Unix milliseconds. One reading sets
 	 * the credential's `iat` and default `exp`. The plugin reads the clock
-	 * again before and after signing and after completing deferred issuance.
+	 * again before and after signing. For deferred issuance the last reading
+	 * also bounds the time spent consuming the transaction.
 	 * Each reading has a five-second timeout. A thrown error, rejection,
 	 * timeout, or non-finite result aborts issuance with `server_error`.
 	 *

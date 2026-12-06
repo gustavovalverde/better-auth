@@ -20,6 +20,17 @@ export function throwOidc4vciCredentialError(
 	);
 }
 
+export async function withCredentialStorage<T>(operation: () => Promise<T>) {
+	try {
+		return await operation();
+	} catch {
+		throw new APIError("INTERNAL_SERVER_ERROR", {
+			error: "server_error",
+			error_description: "could not access credential issuance storage",
+		});
+	}
+}
+
 export function throwBearerTokenError(input: {
 	status: "UNAUTHORIZED" | "FORBIDDEN";
 	error: "invalid_token" | "insufficient_scope";

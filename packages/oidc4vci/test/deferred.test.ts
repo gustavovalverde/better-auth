@@ -85,11 +85,10 @@ it("allows retry after a signer failure and releases only one credential to conc
 	const key = await generateKeyPair("EdDSA");
 	const publicJwk = await exportJWK(key.publicKey);
 	const kid = "deferred-key";
-	const bothSigning = Promise.withResolvers<void>();
+	const signing = Promise.withResolvers<void>();
 	const finishSigning = Promise.withResolvers<void>();
-	let signingRetries = 0;
 	const signer = vi.fn(async (data: string) => {
-		if (++signingRetries === 2) bothSigning.resolve();
+		signing.resolve();
 		await finishSigning.promise;
 		const signature = await crypto.subtle.sign(
 			"Ed25519",
@@ -108,7 +107,7 @@ it("allows retry after a signer failure and releases only one credential to conc
 			jwks: { remoteUrl: `${BASE_URL}/keys`, keyPairConfig: { alg: "EdDSA" } },
 		},
 		oidc4vci: {
-			deferredIssuance: { shouldDefer: () => true },
+			deferredIssuance: { shouldDefer: () => true, intervalSeconds: 5 },
 			credentialSigner: signer,
 			getCredentialSigningKeys: () => [
 				{
@@ -145,22 +144,26 @@ it("allows retry after a signer failure and releases only one credential to conc
 	expect(signer).toHaveBeenCalledTimes(1);
 	expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
 
-	const retries = [poll(), poll()];
-	await Promise.race([bothSigning.promise, ...retries]);
-	finishSigning.resolve();
-	const [first, second] = (await Promise.all(retries)).sort(
-		(a, b) => a.status - b.status,
-	);
-	expect(first!.status).toBe(200);
-	expect(signer).toHaveBeenCalledTimes(3);
-	const credential = readCredential(await first!.json()).split("~")[0]!;
+	const winner = poll();
+	try {
+		await Promise.race([signing.promise, winner]);
+		const concurrent = await poll();
+		expect(concurrent.status).toBe(202);
+		expect(await concurrent.json()).toEqual({
+			transaction_id,
+			interval: 5,
+			error: "issuance_pending",
+		});
+	} finally {
+		finishSigning.resolve();
+	}
+	const issued = await winner;
+	expect(issued.status).toBe(200);
+	expect(signer).toHaveBeenCalledTimes(2);
+	const credential = readCredential(await issued.json()).split("~")[0]!;
 	const { payload } = await jwtVerify<{
 		status: { status_list: { idx: number } };
 	}>(credential, key.publicKey, { algorithms: ["EdDSA"] });
-	expect(second!.status).toBe(400);
-	expect(await second!.json()).toMatchObject({
-		error: "invalid_transaction_id",
-	});
 	const entries = await adapter.findMany({ model: "oidc4vciIssuedCredential" });
 	expect(entries).toMatchObject([
 		{ statusListIndex: payload.status.status_list.idx },

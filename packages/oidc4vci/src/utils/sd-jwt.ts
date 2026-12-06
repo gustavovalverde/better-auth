@@ -142,8 +142,8 @@ export async function issueSdJwtCredential(input: {
 		{
 			header: {
 				...input.additionalHeaders,
-				alg,
 				kid,
+				alg,
 				typ: input.format,
 			},
 		},

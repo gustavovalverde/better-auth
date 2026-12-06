@@ -15,6 +15,13 @@ The plugin defaults to `Date.now()`. If your database determines when evidence e
 
 One reading sets the credential's `iat` in whole seconds and determines the default `exp` using `credentialExpiresInSeconds`. If you set `resolveCredentialExpiry`, the credential uses the earlier of the default expiry and the returned deadline, rounded down to whole seconds.
 
-The issuer reads the clock again before and after signing. For deferred issuance it also checks after consuming the transaction. If the effective expiry has been reached, issuance returns `credential_request_denied` and removes the provisional status entry.
+The issuer checks the deadline before and after signing. The final reading also bounds the time spent consuming a deferred transaction. A clock sample at or after the deadline returns HTTP 400 with `credential_request_denied`. The wallet should stop polling that transaction, as described in [OpenID4VCI 1.0 §9.3](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-9.3).
+
+If the sample is still before the deadline but elapsed time makes the issuer unable to confirm freshness, the wallet can retry:
+
+* A deferred poll returns HTTP 202 with the same `transaction_id`, an `interval`, and the plugin's `error: "issuance_pending"` field. Poll again after the configured `deferredIssuance.intervalSeconds`, or after one second if no interval is configured. See [OpenID4VCI 1.0 §9.2](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-9.2).
+* An immediate request returns HTTP 503 with `server_error` and `Retry-After`. When retrying, create a new proof with a fresh `c_nonce`. If the request used a single-use `credential_identifier`, obtain a new one through authorization. The request may still succeed, so the issuer uses a temporary HTTP failure and reserves `credential_request_denied` for terminal failures. See [OpenID4VCI 1.0 §8.3.1.2](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-8.3.1.2).
 
 Each clock reading has a five-second timeout. If the callback throws, rejects, times out, or returns a non-finite value, issuance returns HTTP 500 with a JSON `server_error` and removes the provisional status entry. The wallet can retry a deferred transaction after a clock failure until the transaction's original deadline.
+
+A process exit after a deferred transaction's deletion commits can leave the wallet without a usable transaction ID if the issuer has yet to respond or restore the transaction. A storage outage that prevents restoration has the same effect. Another issuer instance may report an invalid transaction ID during this window.

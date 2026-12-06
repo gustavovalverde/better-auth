@@ -107,6 +107,24 @@ function verifier(rows: Jwk[]) {
 	});
 }
 
+it("preserves the default protected header order", async () => {
+	const issuer = await createIssuer();
+	const credential = await issue(issuer, CONFIG_ID);
+	const jwks = await issuer.auth.api.getJwks();
+	const { protectedHeader } = await jwtVerify(
+		credential,
+		createLocalJWKSet(jwks),
+	);
+	const encodedHeader = credential.split(".")[0]!;
+	expect(new TextDecoder().decode(base64url.decode(encodedHeader))).toBe(
+		JSON.stringify({
+			typ: "dc+sd-jwt",
+			kid: protectedHeader.kid,
+			alg: protectedHeader.alg,
+		}),
+	);
+});
+
 it("issues a verifiable credential when the raw signer owns the private key", async () => {
 	const key = await generateKeyPair("EdDSA", { extractable: false });
 	const publicJwk = await exportJWK(key.publicKey);
