@@ -61,7 +61,6 @@ export async function createVerifier(overrides?: Partial<Oidc4vpOptions>) {
 				enforcePerClientResources: false,
 				resources: [AUTH_BASE_URL, `${AUTH_BASE_URL}/oidc4vci/credential`],
 				grantTypes: ["authorization_code", PRE_AUTH],
-				silenceWarnings: { oauthAuthServerConfig: true, openidConfig: true },
 			}),
 			oidc4vci({
 				credentialConfigurations: [{ id: CONFIG_ID, vct: VCT }],

@@ -146,7 +146,6 @@ export async function createFpaServer(input?: {
 			oauthProvider({
 				loginPage: "/login",
 				consentPage: "/consent",
-				silenceWarnings: { oauthAuthServerConfig: true, openidConfig: true },
 				...input?.oauth,
 			}),
 			firstPartyApps({
