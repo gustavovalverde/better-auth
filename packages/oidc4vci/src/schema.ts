@@ -53,6 +53,29 @@ export const schema = {
 			},
 		},
 	},
+	oidc4vciDeferredLease: {
+		modelName: "oidc4vciDeferredLease",
+		fields: {
+			verificationId: {
+				type: "string",
+				required: true,
+				unique: true,
+			},
+			owner: {
+				type: "string",
+				required: true,
+			},
+			takeoverAt: {
+				type: "date",
+				required: true,
+			},
+			expiresAt: {
+				type: "date",
+				required: true,
+				index: true,
+			},
+		},
+	},
 	oidc4vciIssuedCredential: {
 		modelName: "oidc4vciIssuedCredential",
 		fields: {

@@ -5,6 +5,7 @@ import { base64url, exportJWK, generateKeyPair, jwtVerify } from "jose";
 import { describe, expect, it, vi } from "vitest";
 import type { Oidc4vciOptions } from "../src";
 import { oidc4vci } from "../src";
+import { VERIFICATION_TYPES } from "../src/constants";
 import {
 	BASE_URL,
 	CONFIG_ID,
@@ -227,7 +228,7 @@ async function startDeferred(
 			oidc4vci(oidc4vciOptions),
 		],
 	});
-	await second.$context;
+	const { adapter: secondAdapter } = await second.$context;
 	const poll = () =>
 		issuer.requestCredential({
 			accessToken: tokens.access_token,
@@ -245,27 +246,77 @@ async function startDeferred(
 				body: JSON.stringify({ transaction_id }),
 			}),
 		);
-	return { ...context, poll, pollSecond, transaction_id };
+	return { ...context, secondAdapter, poll, pollSecond, transaction_id };
 }
 
 it.each(["returns null", "throws"] as const)(
 	"keeps the approved transaction retrievable when the claim %s",
 	async (failure) => {
 		const { adapter, poll, pollSecond } = await startDeferred();
+		const create = adapter.create.bind(adapter);
 		const claim = vi
-			.spyOn(adapter, "incrementOne")
-			.mockImplementationOnce(async () => {
+			.spyOn(adapter, "create")
+			.mockImplementation(async (query) => {
+				if (query.model !== "oidc4vciDeferredLease") return create(query);
 				if (failure === "returns null") return null;
 				throw new Error("test storage unavailable");
 			});
 		const refused = await poll();
 		expect(refused.status).toBe(500);
 		expect(await refused.json()).toMatchObject({ error: "server_error" });
-		expect(claim).toHaveBeenCalledOnce();
+		expect(claim).toHaveBeenCalledWith(
+			expect.objectContaining({ model: "oidc4vciDeferredLease" }),
+		);
 		expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
+		claim.mockRestore();
 		expect((await pollSecond()).status).toBe(200);
 	},
 );
+
+it("grants one initial lease when both issuers try to create it", async () => {
+	const createTogether = Promise.withResolvers<void>();
+	const finishSigning = Promise.withResolvers<void>();
+	let leaseCreates = 0;
+	const resolveCredentialHeaders = vi.fn(async () => {
+		await finishSigning.promise;
+		return {};
+	});
+	const { adapter, secondAdapter, poll, pollSecond, transaction_id } =
+		await startDeferred({ resolveCredentialHeaders });
+	for (const storageAdapter of [adapter, secondAdapter]) {
+		const create = storageAdapter.create.bind(storageAdapter);
+		vi.spyOn(storageAdapter, "create").mockImplementation(async (query) => {
+			if (query.model === "oidc4vciDeferredLease") {
+				if (++leaseCreates === 2) createTogether.resolve();
+				await createTogether.promise;
+			}
+			return create(query);
+		});
+	}
+
+	const polls = [poll(), pollSecond()];
+	try {
+		const pending = await Promise.race(polls);
+		expect(leaseCreates).toBe(2);
+		expect(pending.status).toBe(202);
+		expect(await pending.clone().json()).toMatchObject({
+			transaction_id,
+			error: "issuance_pending",
+		});
+		expect(await adapter.count({ model: "oidc4vciDeferredLease" })).toBe(1);
+
+		finishSigning.resolve();
+		const issued = (await Promise.all(polls)).find((res) => res !== pending)!;
+		expect(issued.status).toBe(200);
+		expect(readCredential(await issued.json())).toBeTypeOf("string");
+		expect(resolveCredentialHeaders).toHaveBeenCalledOnce();
+		expect(await adapter.count({ model: "oidc4vciDeferredLease" })).toBe(0);
+	} finally {
+		createTogether.resolve();
+		finishSigning.resolve();
+		await Promise.allSettled(polls);
+	}
+});
 
 it.each(["database", "database and cache"] as const)(
 	"recovers an expired lease at quota one using %s and fences the old owner",
@@ -383,7 +434,7 @@ it.each([
 	async (storage, transactional) => {
 		const before = vi.fn(async (_value: unknown) => false);
 		const after = vi.fn(async (_value: unknown) => {});
-		const update = vi.fn(async () => {});
+		const vetoUpdate = vi.fn(async () => false);
 		const { adapter, poll, pollSecond } = await startDeferred(
 			undefined,
 			storage,
@@ -399,17 +450,29 @@ it.each([
 								await after(value);
 						},
 					},
-					update: { before: update, after: update },
+					update: { before: vetoUpdate },
 				},
 			},
 		);
 		if (!transactional) {
 			vi.spyOn(adapter, "transaction").mockImplementation((fn) => fn(adapter));
 		}
+		const verifications = await adapter.findMany<{ id: string; value: string }>(
+			{
+				model: "verification",
+			},
+		);
+		const approval = verifications.find(({ value }) =>
+			value.includes(VERIFICATION_TYPES.DEFERRED_CREDENTIAL),
+		);
+		expect(approval).toBeDefined();
 		const refused = await poll();
 		expect(refused.status).toBe(500);
 		expect(await refused.json()).toMatchObject({ error: "server_error" });
 		expect(before).toHaveBeenCalledOnce();
+		expect(before).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ id: approval!.id, value: approval!.value }),
+		);
 		expect(after).not.toHaveBeenCalled();
 		expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
 
@@ -419,8 +482,44 @@ it.each([
 		expect(readCredential(await issued.json())).toBeTypeOf("string");
 		expect(before).toHaveBeenCalledOnce();
 		expect(after).toHaveBeenCalledExactlyOnceWith(before.mock.calls[0]![0]);
-		expect(update).not.toHaveBeenCalled();
+		expect(before).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ id: approval!.id, value: approval!.value }),
+		);
 		expect((await poll()).status).toBe(400);
+	},
+);
+
+it.each(["database", "database and cache"] as const)(
+	"delivers committed credentials when a verification delete after-hook throws using %s",
+	async (storage) => {
+		const after = vi.fn(async () => {
+			throw new Error("test verification delete after-hook failed");
+		});
+		const { adapter, poll, pollSecond } = await startDeferred(
+			undefined,
+			storage,
+			{
+				verification: {
+					delete: {
+						after: async (_value, ctx) => {
+							if (ctx?.path === "/oidc4vci/credential/deferred") await after();
+						},
+					},
+				},
+			},
+		);
+		const issued = await poll();
+		expect(after).toHaveBeenCalledOnce();
+		expect(issued.status).toBe(200);
+		expect(readCredential(await issued.json())).toBeTypeOf("string");
+		expect(
+			await adapter.findMany({ model: "oidc4vciIssuedCredential" }),
+		).toMatchObject([{ status: 0 }]);
+		const replay = await pollSecond();
+		expect(replay.status).toBe(400);
+		expect(await replay.json()).toMatchObject({
+			error: "invalid_transaction_id",
+		});
 	},
 );
 
@@ -486,17 +585,32 @@ it("retains the approved record when the lease release fails after a clock delay
 		},
 		resolveCredentialExpiry: () => new Date(deadline),
 	});
-	const increment = adapter.incrementOne.bind(adapter);
-	const claim = vi
-		.spyOn(adapter, "incrementOne")
-		.mockImplementationOnce(increment)
-		.mockRejectedValueOnce(new Error("test storage unavailable"));
+	const deleteMany = adapter.deleteMany.bind(adapter);
+	const release = vi
+		.spyOn(adapter, "deleteMany")
+		.mockImplementation(async (query) => {
+			if (
+				query.model === "oidc4vciDeferredLease" &&
+				query.where.some(({ field }) => field === "owner")
+			) {
+				throw new Error("test storage unavailable");
+			}
+			return deleteMany(query);
+		});
 	vi.useFakeTimers({ toFake: ["Date", "performance"] });
 	try {
 		const refused = await poll();
 		expect(refused.status).toBe(500);
 		expect(await refused.json()).toMatchObject({ error: "server_error" });
-		expect(claim).toHaveBeenCalledTimes(2);
+		expect(release).toHaveBeenCalledWith(
+			expect.objectContaining({
+				model: "oidc4vciDeferredLease",
+				where: expect.arrayContaining([
+					expect.objectContaining({ field: "owner" }),
+				]),
+			}),
+		);
+		release.mockRestore();
 		expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
 		const pending = await pollSecond();
 		expect(pending.status).toBe(202);
@@ -509,57 +623,87 @@ it("retains the approved record when the lease release fails after a clock delay
 });
 
 /** @see https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-8.3 */
-it("defers a delayed immediate request with the original holder proof and authorization", async () => {
-	const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
-	let reads = 0;
-	const shouldDefer = vi.fn(() => false);
-	const issuer = await createIssuer({
-		oidc4vci: {
-			deferredIssuance: { shouldDefer, intervalSeconds: 2 },
-			credentialClock: () => {
-				if (++reads === 4) {
+it.each(["clock read", "status write"] as const)(
+	"defers an immediate request delayed by a %s with the original holder proof and authorization",
+	async (delay) => {
+		const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
+		let reads = 0;
+		const shouldDefer = vi.fn(() => false);
+		const issuer = await createIssuer({
+			oidc4vci: {
+				deferredIssuance: { shouldDefer, intervalSeconds: 2 },
+				credentialClock: () => {
+					if (++reads === 4) {
+						if (delay === "clock read") vi.advanceTimersByTime(10);
+						return deadline - 2;
+					}
+					return deadline - 10_000;
+				},
+				resolveCredentialExpiry: () => new Date(deadline),
+			},
+		});
+		const { tokens } = await issuer.issueAccessToken();
+		const { adapter } = await issuer.auth.$context;
+		const updateMany = adapter.updateMany.bind(adapter);
+		const statusWrite = vi
+			.spyOn(adapter, "updateMany")
+			.mockImplementation(async (query) => {
+				const updated = await updateMany(query);
+				if (
+					delay === "status write" &&
+					query.model === "oidc4vciIssuedCredential" &&
+					query.update.status === 0
+				) {
 					vi.advanceTimersByTime(10);
-					return deadline - 2;
 				}
-				return deadline - 10_000;
-			},
-			resolveCredentialExpiry: () => new Date(deadline),
-		},
-	});
-	const { tokens } = await issuer.issueAccessToken();
-	const credentialIdentifier =
-		tokens.authorization_details?.[0]?.credential_identifiers?.[0];
-	expect(credentialIdentifier).toBeTypeOf("string");
-	const { proofJwt, jwk } = await createJwtProof({
-		nonce: await issuer.nonce(),
-	});
-	vi.useFakeTimers({ toFake: ["performance"] });
-	try {
-		const response = await issuer.requestCredential({
-			accessToken: tokens.access_token,
-			body: {
-				credential_identifier: credentialIdentifier,
-				proofs: { jwt: [proofJwt] },
-			},
+				return updated;
+			});
+		const credentialIdentifier =
+			tokens.authorization_details?.[0]?.credential_identifiers?.[0];
+		expect(credentialIdentifier).toBeTypeOf("string");
+		const { proofJwt, jwk } = await createJwtProof({
+			nonce: await issuer.nonce(),
 		});
-		expect(shouldDefer).toHaveBeenCalledOnce();
-		expect(response.status).toBe(202);
-		const body = await response.json();
-		expect(body).toEqual({ transaction_id: expect.any(String), interval: 2 });
+		vi.useFakeTimers({ toFake: ["performance"] });
+		try {
+			const response = await issuer.requestCredential({
+				accessToken: tokens.access_token,
+				body: {
+					credential_identifier: credentialIdentifier,
+					proofs: { jwt: [proofJwt] },
+				},
+			});
+			expect(shouldDefer).toHaveBeenCalledOnce();
+			if (delay === "status write") {
+				expect(statusWrite).toHaveBeenCalledWith(
+					expect.objectContaining({
+						model: "oidc4vciIssuedCredential",
+						update: { status: 0 },
+					}),
+				);
+			}
+			expect(response.status).toBe(202);
+			expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(
+				0,
+			);
+			statusWrite.mockRestore();
+			const body = await response.json();
+			expect(body).toEqual({ transaction_id: expect.any(String), interval: 2 });
 
-		const poll = await issuer.requestCredential({
-			accessToken: tokens.access_token,
-			url: DEFERRED_URL,
-			body: { transaction_id: body.transaction_id },
-		});
-		expect(poll.status).toBe(200);
-		const credential = readCredential(await poll.json()).split("~")[0]!;
-		expect(
-			JSON.parse(
-				Buffer.from(credential.split(".")[1]!, "base64url").toString(),
-			),
-		).toMatchObject({ cnf: { jwk } });
-	} finally {
-		vi.useRealTimers();
-	}
-});
+			const poll = await issuer.requestCredential({
+				accessToken: tokens.access_token,
+				url: DEFERRED_URL,
+				body: { transaction_id: body.transaction_id },
+			});
+			expect(poll.status).toBe(200);
+			const credential = readCredential(await poll.json()).split("~")[0]!;
+			expect(
+				JSON.parse(
+					Buffer.from(credential.split(".")[1]!, "base64url").toString(),
+				),
+			).toMatchObject({ cnf: { jwk } });
+		} finally {
+			vi.useRealTimers();
+		}
+	},
+);

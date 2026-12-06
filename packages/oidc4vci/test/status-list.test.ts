@@ -165,7 +165,7 @@ describe("oidc4vci - valid credentials per user", async () => {
 describe("oidc4vci - status list entries", () => {
 	it("keeps an abandoned reservation out of the quota and published status changes", async () => {
 		const issuer = await createIssuer({
-			oidc4vci: { maxValidCredentialsPerUser: 1 },
+			oidc4vci: { maxValidCredentialsPerUser: 1, statusList: { size: 1 } },
 		});
 		const { tokens, user, headers } = await issuer.issueAccessToken();
 		const { adapter } = await issuer.auth.$context;
@@ -202,12 +202,27 @@ describe("oidc4vci - status list entries", () => {
 				proofs: { jwt: [proofJwt] },
 			},
 		});
-		expect(await statusIndex(issued)).toBeGreaterThan(0);
-		const records = await adapter.findMany<{ status: number }>({ model });
-		expect(records.map(({ status }) => status).sort()).toEqual([
-			PROVISIONAL_STATUS,
-			0,
-		]);
+		expect(await statusIndex(issued)).toBe(0);
+		const records = await adapter.findMany<{
+			status: number;
+			statusListId: string;
+			statusListIndex: number;
+		}>({ model });
+		expect(records).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					id: reserved.id,
+					statusListId: "default",
+					statusListIndex: 0,
+					status: PROVISIONAL_STATUS,
+				}),
+				expect.objectContaining({
+					statusListId: "default-2",
+					statusListIndex: 0,
+					status: 0,
+				}),
+			]),
+		);
 	});
 
 	it.each(["wrong-key", "malformed"] as const)(

@@ -143,20 +143,22 @@ export async function issueCredential(
 			},
 		});
 		const isFresh = await assertFutureCredentialExpiry(options, exp);
-		const finalize = async () => {
-			await assertCredentialQuota(ctx, options, { userId: user.id, cfg });
+		const setStatus = async (previous: number, status: number) => {
 			const adapter = await getCurrentAdapter(ctx.context.adapter);
-			const updated = await withCredentialStorage(() =>
+			return withCredentialStorage(() =>
 				adapter.updateMany({
 					model: "oidc4vciIssuedCredential",
 					where: [
 						{ field: "id", value: entry.id },
-						{ field: "status", value: PROVISIONAL_STATUS },
+						{ field: "status", value: previous },
 					],
-					update: { status: 0 },
+					update: { status },
 				}),
 			);
-			if (updated !== 1) {
+		};
+		const finalize = async () => {
+			await assertCredentialQuota(ctx, options, { userId: user.id, cfg });
+			if ((await setStatus(PROVISIONAL_STATUS, 0)) !== 1) {
 				throw new APIError("INTERNAL_SERVER_ERROR", {
 					error: "server_error",
 					error_description: "could not finalize the credential status entry",
@@ -168,13 +170,21 @@ export async function issueCredential(
 				throw issuancePending;
 		} else {
 			await finalize();
+			if (!isFresh()) {
+				// This attempt just promoted the row and has yet to release the credential.
+				await setStatus(0, PROVISIONAL_STATUS);
+				throw issuancePending;
+			}
 		}
 		return credential;
 	} catch (error) {
 		await withCredentialStorage(() =>
-			ctx.context.adapter.delete({
+			ctx.context.adapter.deleteMany({
 				model: "oidc4vciIssuedCredential",
-				where: [{ field: "id", value: entry.id }],
+				where: [
+					{ field: "id", value: entry.id },
+					{ field: "status", value: PROVISIONAL_STATUS },
+				],
 			}),
 		);
 		if (error === issuancePending) return null;

@@ -360,35 +360,66 @@ describe.each(["immediate", "deferred"] as const)(
 				},
 			);
 
-			it("rolls back the database consume if writing the finalized status fails", async () => {
-				const request = await prepareIssuance({});
-				const { adapter, internalAdapter } = await request.issuer.auth.$context;
-				const consume =
-					internalAdapter.consumeVerificationValue.bind(internalAdapter);
-				vi.spyOn(
-					internalAdapter,
-					"consumeVerificationValue",
-				).mockImplementationOnce(async (identifier) => {
-					const consumed = await consume(identifier);
-					expect(consumed).not.toBeNull();
-					const txAdapter = await getCurrentAdapter(adapter);
-					const updateMany = txAdapter.updateMany.bind(txAdapter);
-					vi.spyOn(txAdapter, "updateMany").mockImplementation(
-						async (query) => {
-							if (query.model === issuedCredentialModel)
-								throw new Error("test status write failed");
-							return updateMany(query);
-						},
+			it.each([
+				"transactional database",
+				"non-transactional database",
+				"cache-only verification",
+			] as const)(
+				"handles status write failure after consume with %s",
+				async (storage) => {
+					const request = await prepareIssuance(
+						{},
+						storage === "cache-only verification"
+							? createSecondaryStorage()
+							: undefined,
 					);
-					return consumed;
-				});
+					const { adapter, internalAdapter } =
+						await request.issuer.auth.$context;
+					if (storage === "non-transactional database") {
+						vi.spyOn(adapter, "transaction").mockImplementation((fn) =>
+							fn(adapter),
+						);
+					}
+					const consume =
+						internalAdapter.consumeVerificationValue.bind(internalAdapter);
+					let failedWrite = false;
+					vi.spyOn(
+						internalAdapter,
+						"consumeVerificationValue",
+					).mockImplementationOnce(async (identifier) => {
+						const consumed = await consume(identifier);
+						expect(consumed).not.toBeNull();
+						const txAdapter = await getCurrentAdapter(adapter);
+						const updateMany = txAdapter.updateMany.bind(txAdapter);
+						vi.spyOn(txAdapter, "updateMany").mockImplementation(
+							async (query) => {
+								if (!failedWrite && query.model === issuedCredentialModel) {
+									failedWrite = true;
+									throw new Error("test status write failed");
+								}
+								return updateMany(query);
+							},
+						);
+						return consumed;
+					});
 
-				const refused = await request.issue();
-				expect(refused.status).toBe(500);
-				expect(await refused.json()).toMatchObject({ error: "server_error" });
-				expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
-				expect((await request.issue()).status).toBe(200);
-			});
+					const refused = await request.issue();
+					expect(refused.status).toBe(500);
+					expect(await refused.json()).toMatchObject({ error: "server_error" });
+					expect(failedWrite).toBe(true);
+					expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+					const retry = await request.issue();
+					if (storage === "transactional database") {
+						expect(retry.status).toBe(200);
+						expect(readCredential(await retry.json())).toBeTypeOf("string");
+					} else {
+						expect(retry.status).toBe(400);
+						expect(await retry.json()).toMatchObject({
+							error: "invalid_transaction_id",
+						});
+					}
+				},
+			);
 
 			it("restores the original cache-only transaction after a slow consume", async () => {
 				const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
@@ -556,3 +587,55 @@ describe.each(["immediate", "deferred"] as const)(
 		});
 	},
 );
+
+/** @see https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1.4 */
+it("returns a retryable 503 when the immediate status write outlasts the deadline", async () => {
+	const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
+	let reads = 0;
+	const issuer = await createIssuer({
+		oidc4vci: {
+			credentialClock: () => (++reads === 4 ? deadline - 2 : deadline - 10_000),
+			resolveCredentialExpiry: () => new Date(deadline),
+		},
+	});
+	const { tokens } = await issuer.issueAccessToken();
+	const { adapter } = await issuer.auth.$context;
+	const updateMany = adapter.updateMany.bind(adapter);
+	const statusWrite = vi
+		.spyOn(adapter, "updateMany")
+		.mockImplementation(async (query) => {
+			const updated = await updateMany(query);
+			if (query.model === issuedCredentialModel && query.update.status === 0) {
+				vi.advanceTimersByTime(10);
+			}
+			return updated;
+		});
+	const issue = async () => {
+		const { proofJwt } = await createJwtProof({ nonce: await issuer.nonce() });
+		return issuer.requestCredential({
+			accessToken: tokens.access_token,
+			body: {
+				credential_configuration_id: CONFIG_ID,
+				proofs: { jwt: [proofJwt] },
+			},
+		});
+	};
+	vi.useFakeTimers({ toFake: ["performance"] });
+	try {
+		const refused = await issue();
+		expect(statusWrite).toHaveBeenCalledWith(
+			expect.objectContaining({
+				model: issuedCredentialModel,
+				update: { status: 0 },
+			}),
+		);
+		expect(refused.status).toBe(503);
+		expect(refused.headers.get("retry-after")).toBe("1");
+		expect(await refused.json()).toMatchObject({ error: "server_error" });
+		expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+		statusWrite.mockRestore();
+		expect((await issue()).status).toBe(200);
+	} finally {
+		vi.useRealTimers();
+	}
+});
