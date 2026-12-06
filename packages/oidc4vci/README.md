@@ -4,6 +4,8 @@ Set `signingAlgorithm` on a credential configuration to choose the algorithm for
 
 Add algorithms to the JWT plugin's `jwks.keyPairConfigs` so it can mint a key on first use. When a key expires, issuance selects or mints another key for the same algorithm. Keep retired public keys available for as long as credentials they signed can still be presented.
 
+If an external service holds your private key, configure `credentialSigner` and provide the matching public JWK through the JWT plugin's `adapter.getJwks`. The adapter's `privateKey` field can hold an opaque handle. Use the protected header's `kid` to choose the external key when signing the supplied `header.payload` string. Return the base64url-encoded signature. Issuance verifies it against the selected public JWK.
+
 The following plugin options use RS256 with a 3072-bit key for the default credential configuration and ML-DSA-65 for an opt-in configuration. Use them with the OAuth provider plugin and your issuer's credential settings. ML-DSA-65 requires issuer and verifier runtimes with ML-DSA Web Crypto support. Its public key is an [AKP JWK](https://www.rfc-editor.org/rfc/rfc9964.html#section-3).
 
 ```ts

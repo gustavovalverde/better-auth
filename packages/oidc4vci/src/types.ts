@@ -318,6 +318,8 @@ export type Oidc4vciOptions = {
 	 *
 	 * Receives the compact `header.payload` string and must return the base64url-encoded
 	 * signature produced by the key named in the protected header.
+	 * Issuance verifies the signature against the selected public JWK. The
+	 * adapter's `privateKey` field may contain an opaque key handle.
 	 */
 	credentialSigner?: (data: string) => Awaitable<string>;
 	/**

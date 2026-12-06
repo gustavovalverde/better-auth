@@ -1,6 +1,6 @@
 import { SDJwtVcInstance } from "@sd-jwt/sd-jwt-vc";
 import { APIError } from "better-auth/api";
-import type { resolveSigningKey } from "better-auth/plugins/jwt";
+import type { JWK } from "jose";
 import { base64url, compactVerify, importJWK } from "jose";
 import { DEFAULT_SD_DISCLOSURES, SD_HASH_ALG } from "../constants";
 import type { RequestedClaim, SdJwtDisclosureFrame } from "../types";
@@ -71,13 +71,18 @@ export function buildDisclosureFrame(
 
 export async function issueSdJwtCredential(input: {
 	payload: Record<string, unknown>;
-	signingKey: NonNullable<Awaited<ReturnType<typeof resolveSigningKey>>>;
+	signingKey: {
+		alg: string;
+		kid: string;
+		publicJwk: JWK;
+		privateKey?: CryptoKey | Uint8Array;
+	};
 	disclosureFrame?: SdJwtDisclosureFrame;
 	format: string;
 	additionalHeaders?: Record<string, unknown>;
 	credentialSigner?: (data: string) => Promise<string> | string;
 }) {
-	const { alg, kid, privateKey, publicJwk } = input.signingKey;
+	const { alg, kid, publicJwk } = input.signingKey;
 
 	const hasher = async (data: string | ArrayBuffer, hashAlg: string) => {
 		if (hashAlg !== SD_HASH_ALG) {
@@ -106,6 +111,7 @@ export async function issueSdJwtCredential(input: {
 			return signature;
 		};
 	} else {
+		const { privateKey } = input.signingKey;
 		const signParams = WEB_CRYPTO_SIGN_PARAMS[alg];
 		if (!signParams) {
 			throw new APIError("INTERNAL_SERVER_ERROR", {

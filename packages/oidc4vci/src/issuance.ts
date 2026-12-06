@@ -1,7 +1,10 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { APIError } from "better-auth/api";
 import type { JwtOptions } from "better-auth/plugins/jwt";
-import { resolveSigningKey } from "better-auth/plugins/jwt";
+import {
+	resolvePublicSigningKey,
+	resolveSigningKey,
+} from "better-auth/plugins/jwt";
 import type { User } from "better-auth/types";
 import type { JWK } from "jose";
 import { DEFAULT_MAX_VALID_CREDENTIALS_PER_USER } from "./constants";
@@ -177,16 +180,14 @@ async function signCredential(
 	const disclosureFrame = buildDisclosureFrame(cfg, payload, requestedClaims);
 	// SD-JWT signs raw input using the issuer's keyring. jwt.sign signs
 	// complete JWTs and may be configured separately for OAuth tokens.
-	const signingKey = (await resolveSigningKey(
-		ctx,
-		{ jwks: jwtOptions?.jwks, adapter: jwtOptions?.adapter },
-		{
-			signingAlgorithm: resolveSigningAlgorithm(
-				cfg.signingAlgorithm,
-				jwtOptions,
-			),
-		},
-	))!;
+	const keyOptions = { jwks: jwtOptions?.jwks, adapter: jwtOptions?.adapter };
+	const overrides = {
+		signingAlgorithm: resolveSigningAlgorithm(cfg.signingAlgorithm, jwtOptions),
+	};
+	const { credentialSigner } = options;
+	const signingKey = credentialSigner
+		? await resolvePublicSigningKey(ctx, keyOptions, overrides)
+		: (await resolveSigningKey(ctx, keyOptions, overrides))!;
 	const { kid, alg, publicJwk } = signingKey;
 	const additionalHeaders = await options.resolveCredentialHeaders?.({
 		kid,
@@ -201,6 +202,6 @@ async function signCredential(
 		disclosureFrame,
 		format,
 		additionalHeaders,
-		credentialSigner: options.credentialSigner,
+		credentialSigner,
 	});
 }

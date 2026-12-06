@@ -4,6 +4,7 @@ import type { JWK } from "jose";
 import {
 	base64url,
 	createLocalJWKSet,
+	exportJWK,
 	generateKeyPair,
 	jwtVerify,
 	SignJWT,
@@ -85,6 +86,50 @@ function verifier(rows: Jwk[]) {
 		})),
 	});
 }
+
+it("issues a verifiable credential when the raw signer owns the private key", async () => {
+	const key = await generateKeyPair("EdDSA", { extractable: false });
+	const row: Jwk = {
+		id: "external-1",
+		alg: "EdDSA",
+		publicKey: JSON.stringify(await exportJWK(key.publicKey)),
+		privateKey: "signer-slot-1",
+		createdAt: new Date(),
+	};
+	const getJwks = vi.fn(async () => [row]);
+	const credentialSigner = vi.fn(async (data: string) => {
+		const signature = await crypto.subtle.sign(
+			"Ed25519",
+			key.privateKey,
+			new TextEncoder().encode(data),
+		);
+		return base64url.encode(new Uint8Array(signature));
+	});
+	const issuer = await createIssuer({
+		disableOAuthJwt: true,
+		jwt: {
+			disableSettingJwtHeader: true,
+			jwt: { issuer: BASE_URL },
+			jwks: {
+				disablePrivateKeyEncryption: true,
+				keyPairConfig: { alg: "EdDSA" },
+			},
+			adapter: { getJwks },
+		},
+		oidc4vci: { credentialSigner },
+	});
+
+	const credential = await issue(issuer, CONFIG_ID, () => getJwks.mockClear());
+	const { protectedHeader } = await jwtVerify(credential, key.publicKey, {
+		algorithms: ["EdDSA"],
+		issuer: BASE_URL,
+	});
+	expect(protectedHeader.kid).toBe(row.id);
+	expect(getJwks).toHaveBeenCalledTimes(1);
+	expect(credentialSigner).toHaveBeenCalledExactlyOnceWith(
+		credential.split(".").slice(0, 2).join("."),
+	);
+});
 
 it("uses the key selected for the credential headers even if the key rotates before signing", async () => {
 	const { adapter, rows } = await createEncryptedKeyring();
