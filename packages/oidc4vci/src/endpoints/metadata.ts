@@ -1,3 +1,4 @@
+import type { GenericEndpointContext } from "@better-auth/core";
 import { createHash } from "@better-auth/utils/hash";
 import {
 	clientAuthenticationAnonymous,
@@ -10,6 +11,7 @@ import type {
 } from "@openid4vc/openid4vci";
 import { Openid4vciIssuer, Openid4vciVersion } from "@openid4vc/openid4vci";
 import { createAuthEndpoint } from "better-auth/api";
+import type { JwtOptions } from "better-auth/plugins/jwt";
 import {
 	SUPPORTED_PROOF_ALGS,
 	WELL_KNOWN_CREDENTIAL_ISSUER_PATH,
@@ -21,6 +23,7 @@ import {
 	resolveCredentialIssuer,
 	resolveDeferredEndpoint,
 	resolveNonceEndpoint,
+	resolveSigningAlgorithm,
 	resolveWellKnownAliases,
 } from "../utils/resolvers";
 
@@ -64,15 +67,24 @@ export function getOpenid4vciIssuer() {
 
 function buildCredentialConfigurations(
 	options: Oidc4vciOptions,
+	jwtPlugin: { options: JwtOptions | undefined } | null,
 ): CredentialConfigurationsSupported {
 	const configurations: CredentialConfigurationsSupported = {};
 	const SD_JWT_FORMATS = new Set(["dc+sd-jwt", "vc+sd-jwt"]);
 	const proofTypes = ["jwt", ...Object.keys(options.proofValidators ?? {})];
 	for (const cfg of options.credentialConfigurations) {
 		const format = cfg.format ?? "dc+sd-jwt";
+		const isSdJwt = SD_JWT_FORMATS.has(format);
 		configurations[cfg.id] = {
 			format,
-			...(SD_JWT_FORMATS.has(format) ? { vct: cfg.vct } : {}),
+			...(isSdJwt ? { vct: cfg.vct } : {}),
+			...(isSdJwt && jwtPlugin
+				? {
+						credential_signing_alg_values_supported: [
+							resolveSigningAlgorithm(cfg.signingAlgorithm, jwtPlugin.options),
+						],
+					}
+				: {}),
 			...(cfg.scope ? { scope: cfg.scope } : {}),
 			cryptographic_binding_methods_supported: ["jwk"],
 			proof_types_supported: Object.fromEntries(
@@ -89,7 +101,7 @@ function buildCredentialConfigurations(
 }
 
 function buildIssuerMetadata(
-	ctx: { context: { baseURL: string; getPlugin: (id: string) => unknown } },
+	ctx: GenericEndpointContext,
 	options: Oidc4vciOptions,
 ): CredentialIssuerMetadata {
 	const issuerIdentifier = resolveCredentialIssuer(ctx, options);
@@ -110,12 +122,15 @@ function buildIssuerMetadata(
 		...(authorizationServers
 			? { authorization_servers: authorizationServers }
 			: {}),
-		credential_configurations_supported: buildCredentialConfigurations(options),
+		credential_configurations_supported: buildCredentialConfigurations(
+			options,
+			ctx.context.getPlugin("jwt"),
+		),
 	};
 }
 
 export function buildIssuerMetadataResult(
-	ctx: { context: { baseURL: string; getPlugin: (id: string) => unknown } },
+	ctx: GenericEndpointContext,
 	options: Oidc4vciOptions,
 ): IssuerMetadataResult {
 	const credentialIssuer = buildIssuerMetadata(ctx, options);

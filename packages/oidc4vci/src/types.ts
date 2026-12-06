@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import type { JWSAlgorithms } from "better-auth/plugins/jwt";
 import type { Session, User } from "better-auth/types";
 import type { JWK } from "jose";
 
@@ -138,6 +139,11 @@ export type Oidc4vciOptions = {
 		id: string;
 		vct: string;
 		format?: Oidc4vciCredentialFormat;
+		/**
+		 * Issuer signing algorithm for this configuration. Defaults to the
+		 * JWT plugin's primary key algorithm (EdDSA when unset).
+		 */
+		signingAlgorithm?: JWSAlgorithms;
 		/** OAuth scope that requests this configuration (OID4VCI 1.0 §12.2.4). */
 		scope?: string;
 		sdJwt?: {
@@ -234,6 +240,12 @@ export type Oidc4vciOptions = {
 	 */
 	statusList?: {
 		/**
+		 * Signing algorithm for all status lists at this issuer. Defaults
+		 * to the JWT plugin's primary key algorithm for local signing.
+		 * A custom `jwt.sign` receives this option in its signing config.
+		 */
+		signingAlgorithm?: JWSAlgorithms;
+		/**
 		 * Identifier for the status list (single issuer default is "default").
 		 */
 		listId?: string;
@@ -305,21 +317,20 @@ export type Oidc4vciOptions = {
 	 * Custom raw signer for SD-JWT VC issuance.
 	 *
 	 * Receives the compact `header.payload` string and must return the base64url-encoded
-	 * signature. When provided, the built-in signer is bypassed entirely.
-	 *
-	 * Required for algorithms the platform's Web Crypto does not support (e.g. ML-DSA-65).
+	 * signature produced by the key named in the protected header.
 	 */
 	credentialSigner?: (data: string) => Awaitable<string>;
 	/**
-	 * Resolve additional protected headers for issued SD-JWT VCs and status list JWTs.
+	 * Resolve additional protected headers for SD-JWT VCs and locally signed
+	 * status list JWTs. The callback receives the public JWK of the selected key.
 	 *
-	 * Use this to add x5c certificate chains, custom kid overrides, etc.
-	 * The returned record is spread into the JWT protected header alongside
-	 * the default { kid, typ } fields.
+	 * Use this to add headers such as an x5c certificate chain. The plugin
+	 * sets `alg`, `kid`, and `typ` from the selected key and token format.
 	 */
 	resolveCredentialHeaders?: (input: {
 		kid: string;
 		alg: string;
+		publicJwk: JWK;
 		format: string;
 		credentialConfigurationId: string;
 	}) => Awaitable<Record<string, unknown>>;

@@ -1,12 +1,13 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { StatusList } from "@owf/token-status-list";
 import { APIError } from "better-auth/api";
-import { base64url } from "jose";
+import { resolveSigningKey } from "better-auth/plugins/jwt";
+import { base64url, decodeProtectedHeader, SignJWT } from "jose";
 import type { Oidc4vciOptions } from "./types";
-import { getOrCreateSigningKey, signSdJwtJwt } from "./utils/jwt";
 import {
 	getStatusListUri,
 	resolveCredentialIssuer,
+	resolveSigningAlgorithm,
 	resolveStatusListOptions,
 } from "./utils/resolvers";
 
@@ -211,24 +212,42 @@ export async function buildStatusListJwt(
 		});
 	}
 
-	let additionalHeaders: Record<string, unknown> | undefined;
-	if (options.resolveCredentialHeaders) {
-		const { key, alg } = await getOrCreateSigningKey(ctx, jwtPlugin.options);
-		additionalHeaders = await options.resolveCredentialHeaders({
-			kid: key.id,
-			alg,
-			format: "statuslist+jwt",
-			credentialConfigurationId: "__status_list__",
-		});
+	const jwtOptions = jwtPlugin.options;
+	const signingAlgorithm = options.statusList?.signingAlgorithm;
+	const typ = "statuslist+jwt";
+	if (jwtOptions?.jwt?.sign) {
+		const token = await jwtOptions.jwt.sign(
+			payload,
+			{ typ },
+			{
+				signingAlgorithm,
+			},
+		);
+		if (
+			signingAlgorithm &&
+			decodeProtectedHeader(token).alg !== signingAlgorithm
+		) {
+			throw new APIError("INTERNAL_SERVER_ERROR", {
+				message:
+					"jwt.sign did not use the configured status list signing algorithm",
+			});
+		}
+		return token;
 	}
 
-	return signSdJwtJwt(ctx, {
-		payload,
-		jwtOptions: jwtPlugin.options,
-		header: {
-			typ: "statuslist+jwt",
-			...additionalHeaders,
-		},
-		applyDefaultClaims: false,
+	const { alg, kid, privateKey, publicJwk } = (await resolveSigningKey(
+		ctx,
+		jwtOptions,
+		{ signingAlgorithm: resolveSigningAlgorithm(signingAlgorithm, jwtOptions) },
+	))!;
+	const additionalHeaders = await options.resolveCredentialHeaders?.({
+		alg,
+		kid,
+		publicJwk,
+		format: typ,
+		credentialConfigurationId: "__status_list__",
 	});
+	return new SignJWT(payload)
+		.setProtectedHeader({ ...additionalHeaders, alg, kid, typ })
+		.sign(privateKey);
 }

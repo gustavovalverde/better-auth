@@ -1,3 +1,4 @@
+import type { JWSAlgorithms, JwtOptions } from "better-auth/plugins/jwt";
 import {
 	DEFAULT_STATUS_LIST_BITS,
 	DEFAULT_STATUS_LIST_ID,
@@ -5,6 +6,13 @@ import {
 	DEFAULT_STATUS_LIST_TTL_SECONDS,
 } from "../constants";
 import type { Oidc4vciOptions, StatusListOptions } from "../types";
+
+export function resolveSigningAlgorithm(
+	algorithm: JWSAlgorithms | undefined,
+	jwtOptions: JwtOptions | undefined,
+): JWSAlgorithms {
+	return algorithm ?? jwtOptions?.jwks?.keyPairConfig?.alg ?? "EdDSA";
+}
 
 function getIssuerIdentifier(ctx: {
 	context: { baseURL: string; getPlugin: (id: string) => unknown };

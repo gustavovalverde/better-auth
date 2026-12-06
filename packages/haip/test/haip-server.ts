@@ -6,6 +6,7 @@ import { oidc4vci } from "@better-auth/oidc4vci";
 import type { Oidc4vpOptions } from "@better-auth/oidc4vp";
 import { oidc4vp } from "@better-auth/oidc4vp";
 import { setGlobalConfig } from "@openid4vc/oauth2";
+import type { JwtOptions } from "better-auth/plugins/jwt";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import type { JWK } from "jose";
@@ -103,6 +104,7 @@ export async function createJwtProof(nonce: string) {
 export async function createHaipServer(input?: {
 	haip?: HaipOptions;
 	dpop?: OAuthOptions["dpop"];
+	jwt?: JwtOptions;
 	oidc4vci?: Partial<Oidc4vciOptions>;
 	oidc4vp?: Partial<Oidc4vpOptions>;
 }) {
@@ -110,7 +112,7 @@ export async function createHaipServer(input?: {
 	const authOptions = {
 		baseURL: BASE_URL,
 		plugins: [
-			jwt({ jwt: { issuer: BASE_URL } }),
+			jwt({ jwt: { issuer: BASE_URL }, ...input?.jwt }),
 			oauthProvider({
 				loginPage: "/login",
 				consentPage: "/consent",

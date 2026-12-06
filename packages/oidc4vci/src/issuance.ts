@@ -1,6 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { APIError } from "better-auth/api";
-import type { JwtOptions } from "better-auth/plugins";
+import type { JwtOptions } from "better-auth/plugins/jwt";
+import { resolveSigningKey } from "better-auth/plugins/jwt";
 import type { User } from "better-auth/types";
 import type { JWK } from "jose";
 import { DEFAULT_MAX_VALID_CREDENTIALS_PER_USER } from "./constants";
@@ -16,8 +17,11 @@ import {
 	resolveClaimsForUser,
 	resolveRequestedClaims,
 } from "./utils/claims";
-import { getOrCreateSigningKey } from "./utils/jwt";
-import { getStatusListUri, resolveCredentialIssuer } from "./utils/resolvers";
+import {
+	getStatusListUri,
+	resolveCredentialIssuer,
+	resolveSigningAlgorithm,
+} from "./utils/resolvers";
 import { buildDisclosureFrame, issueSdJwtCredential } from "./utils/sd-jwt";
 
 export type HolderBinding = {
@@ -171,18 +175,29 @@ async function signCredential(
 	};
 
 	const disclosureFrame = buildDisclosureFrame(cfg, payload, requestedClaims);
-	const { key, alg } = await getOrCreateSigningKey(ctx, jwtOptions);
-	const additionalHeaders = options.resolveCredentialHeaders
-		? await options.resolveCredentialHeaders({
-				kid: key.id,
-				alg,
-				format,
-				credentialConfigurationId: cfg.id,
-			})
-		: undefined;
-	return issueSdJwtCredential(ctx, {
+	// SD-JWT signs raw input using the issuer's keyring. jwt.sign signs
+	// complete JWTs and may be configured separately for OAuth tokens.
+	const signingKey = (await resolveSigningKey(
+		ctx,
+		{ jwks: jwtOptions?.jwks, adapter: jwtOptions?.adapter },
+		{
+			signingAlgorithm: resolveSigningAlgorithm(
+				cfg.signingAlgorithm,
+				jwtOptions,
+			),
+		},
+	))!;
+	const { kid, alg, publicJwk } = signingKey;
+	const additionalHeaders = await options.resolveCredentialHeaders?.({
+		kid,
+		alg,
+		publicJwk,
+		format,
+		credentialConfigurationId: cfg.id,
+	});
+	return issueSdJwtCredential({
 		payload,
-		jwtOptions,
+		signingKey,
 		disclosureFrame,
 		format,
 		additionalHeaders,

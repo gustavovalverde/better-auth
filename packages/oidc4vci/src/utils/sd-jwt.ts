@@ -1,11 +1,9 @@
 import { SDJwtVcInstance } from "@sd-jwt/sd-jwt-vc";
 import { APIError } from "better-auth/api";
-import { symmetricDecrypt } from "better-auth/crypto";
-import type { JwtOptions } from "better-auth/plugins";
-import { base64url, importJWK } from "jose";
+import type { resolveSigningKey } from "better-auth/plugins/jwt";
+import { base64url, compactVerify, importJWK } from "jose";
 import { DEFAULT_SD_DISCLOSURES, SD_HASH_ALG } from "../constants";
 import type { RequestedClaim, SdJwtDisclosureFrame } from "../types";
-import { getOrCreateSigningKey } from "./jwt";
 
 /**
  * Web Crypto signature parameters per JWS algorithm (RFC 7518 §3). Web Crypto
@@ -26,6 +24,7 @@ const WEB_CRYPTO_SIGN_PARAMS: Record<
 	PS256: { name: "RSA-PSS", saltLength: 32 },
 	PS384: { name: "RSA-PSS", saltLength: 48 },
 	PS512: { name: "RSA-PSS", saltLength: 64 },
+	"ML-DSA-65": { name: "ML-DSA-65" },
 };
 
 function randomSalt(length: number) {
@@ -70,24 +69,15 @@ export function buildDisclosureFrame(
 	return frame;
 }
 
-export async function issueSdJwtCredential(
-	ctx: {
-		context: {
-			baseURL: string;
-			adapter: { findMany: <T>(args: { model: string }) => Promise<T[]> };
-			secret: string;
-		};
-	},
-	input: {
-		payload: Record<string, unknown>;
-		jwtOptions?: JwtOptions;
-		disclosureFrame?: SdJwtDisclosureFrame;
-		format?: string;
-		additionalHeaders?: Record<string, unknown>;
-		credentialSigner?: (data: string) => Promise<string> | string;
-	},
-) {
-	const { key, alg } = await getOrCreateSigningKey(ctx, input.jwtOptions);
+export async function issueSdJwtCredential(input: {
+	payload: Record<string, unknown>;
+	signingKey: NonNullable<Awaited<ReturnType<typeof resolveSigningKey>>>;
+	disclosureFrame?: SdJwtDisclosureFrame;
+	format: string;
+	additionalHeaders?: Record<string, unknown>;
+	credentialSigner?: (data: string) => Promise<string> | string;
+}) {
+	const { alg, kid, privateKey, publicJwk } = input.signingKey;
 
 	const hasher = async (data: string | ArrayBuffer, hashAlg: string) => {
 		if (hashAlg !== SD_HASH_ALG) {
@@ -105,24 +95,23 @@ export async function issueSdJwtCredential(
 	const saltGenerator = async (length: number) => randomSalt(length);
 
 	let signer: (data: string) => Promise<string>;
-	if (input.credentialSigner) {
-		signer = async (data: string) => input.credentialSigner!(data);
+	const { credentialSigner } = input;
+	if (credentialSigner) {
+		const publicKey = await importJWK(publicJwk, alg);
+		signer = async (data: string) => {
+			const signature = await credentialSigner(data);
+			await compactVerify(`${data}.${signature}`, publicKey, {
+				algorithms: [alg],
+			});
+			return signature;
+		};
 	} else {
-		const privateKeyEncryptionEnabled =
-			!input.jwtOptions?.jwks?.disablePrivateKeyEncryption;
-		const privateWebKey = privateKeyEncryptionEnabled
-			? await symmetricDecrypt({
-					key: ctx.context.secret,
-					data: JSON.parse(key.privateKey),
-				})
-			: key.privateKey;
 		const signParams = WEB_CRYPTO_SIGN_PARAMS[alg];
 		if (!signParams) {
 			throw new APIError("INTERNAL_SERVER_ERROR", {
 				message: `unsupported credential signing alg: ${alg}`,
 			});
 		}
-		const privateKey = await importJWK(JSON.parse(privateWebKey), alg);
 		if (!(privateKey instanceof CryptoKey)) {
 			throw new APIError("INTERNAL_SERVER_ERROR", {
 				message: "credential signing key must be asymmetric",
@@ -151,9 +140,10 @@ export async function issueSdJwtCredential(
 		input.disclosureFrame as Parameters<typeof sdjwt.issue>[1],
 		{
 			header: {
-				kid: key.id,
-				typ: input.format ?? "vc+sd-jwt",
 				...input.additionalHeaders,
+				alg,
+				kid,
+				typ: input.format,
 			},
 		},
 	);

@@ -1,5 +1,5 @@
 import { getListFromStatusListJWT } from "@owf/token-status-list";
-import { decodeJwt } from "jose";
+import { base64url, decodeJwt, generateKeyPair } from "jose";
 import { describe, expect, it } from "vitest";
 import { oidc4vci } from "../src";
 import {
@@ -161,15 +161,21 @@ describe("oidc4vci - valid credentials per user", async () => {
 });
 
 describe("oidc4vci - status list entries", async () => {
+	const wrongKey = await generateKeyPair("EdDSA");
 	const issuer = await createIssuer({
 		oidc4vci: {
-			credentialSigner: () => {
-				throw new Error("signer unavailable");
+			credentialSigner: async (data) => {
+				const signature = await crypto.subtle.sign(
+					"Ed25519",
+					wrongKey.privateKey,
+					new TextEncoder().encode(data),
+				);
+				return base64url.encode(new Uint8Array(signature));
 			},
 		},
 	});
 
-	it("releases the entry of a credential that was never signed", async () => {
+	it("releases the entry when the custom signer uses a different key", async () => {
 		const request = await prepareRequest(issuer);
 		const res = await request.send();
 		expect(res.status).toBe(500);

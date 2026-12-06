@@ -2,9 +2,10 @@ import { oauthProvider } from "@better-auth/oauth-provider";
 import { oidc4vci } from "@better-auth/oidc4vci";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
-import { decodeJwt, decodeProtectedHeader } from "jose";
+import { decodeJwt, importX509, jwtVerify } from "jose";
 import { describe, expect, it } from "vitest";
 import { createX5cHeaders, haip } from "../src";
+import { certificatePublicJwk } from "../src/x5c";
 import {
 	AUTH_BASE_URL,
 	CONFIG_ID,
@@ -15,7 +16,19 @@ import {
 	PRE_AUTH,
 	TOKEN_URL,
 } from "./haip-server";
-import { caCert, leafCert } from "./x509-fixtures";
+import { caCert, leafCert, leafKey, rogueLeafCert } from "./x509-fixtures";
+
+it("omits a certificate for a different key on the same curve", async () => {
+	const resolve = createX5cHeaders([leafCert, caCert]);
+	await expect(
+		resolve({ publicJwk: certificatePublicJwk(rogueLeafCert) }),
+	).resolves.toEqual({});
+});
+
+it("omits a certificate when the issuer does not provide the signing key", async () => {
+	const resolve = createX5cHeaders([leafCert, caCert]);
+	await expect(resolve({ kid: "unknown-key" })).resolves.toEqual({});
+});
 
 describe("haip - plugin setup", () => {
 	it("requires its peer plugins", async () => {
@@ -61,6 +74,23 @@ describe("haip - plugin setup", () => {
 
 describe("haip - profile", async () => {
 	const server = await createHaipServer({
+		jwt: {
+			jwks: {
+				keyPairConfig: { alg: "ES256" },
+				disablePrivateKeyEncryption: true,
+			},
+			adapter: {
+				getJwks: async () => [
+					{
+						id: "issuer-certificate",
+						alg: "ES256",
+						publicKey: JSON.stringify(certificatePublicJwk(leafCert)),
+						privateKey: JSON.stringify(leafKey),
+						createdAt: new Date(),
+					},
+				],
+			},
+		},
 		oidc4vci: {
 			resolveCredentialHeaders: createX5cHeaders([leafCert, caCert]),
 		},
@@ -120,17 +150,29 @@ describe("haip - profile", async () => {
 		).toHaveLength(1);
 
 		const { credential } = await server.issueCredential();
-		const header = decodeProtectedHeader(credential.split("~")[0]!);
+		const key = await importX509(
+			`-----BEGIN CERTIFICATE-----\n${leafCert}\n-----END CERTIFICATE-----`,
+			"ES256",
+		);
+		const { protectedHeader: header } = await jwtVerify(
+			credential.split("~")[0]!,
+			key,
+			{ algorithms: ["ES256"], typ: "dc+sd-jwt" },
+		);
 		expect(header.x5c).toEqual([leafCert, caCert]);
-		expect(header.typ).toBe("dc+sd-jwt");
+		expect(header.kid).toBe("issuer-certificate");
 
 		const statusRes = await server.customFetchImpl(
 			`${AUTH_BASE_URL}/oidc4vci/status-list`,
 		);
-		expect(decodeProtectedHeader(await statusRes.text()).x5c).toEqual([
-			leafCert,
-			caCert,
-		]);
+		expect(statusRes.status).toBe(200);
+		const { protectedHeader: statusHeader } = await jwtVerify(
+			await statusRes.text(),
+			key,
+			{ algorithms: ["ES256"], typ: "statuslist+jwt" },
+		);
+		expect(statusHeader.x5c).toEqual([leafCert, caCert]);
+		expect(statusHeader.kid).toBe("issuer-certificate");
 	});
 });
 

@@ -1,8 +1,7 @@
 import { X509Certificate } from "node:crypto";
 import { base64 } from "@better-auth/utils/base64";
 import type { JWK } from "jose";
-import { base64url } from "jose";
-import type { Awaitable } from "./types";
+import { base64url, calculateJwkThumbprint } from "jose";
 
 const PEM_BLOCK =
 	/-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----/;
@@ -127,16 +126,27 @@ export function validateCertificateChain(
 }
 
 /**
- * Creates a `resolveCredentialHeaders` callback that adds x5c certificate chain
- * headers to SD-JWT VCs and status list JWTs.
+ * Creates a `resolveCredentialHeaders` callback that adds an x5c certificate
+ * chain when the leaf certificate contains the selected signing key.
  *
  * HAIP requires the issuer's X.509 certificate chain in the protected header
  * so verifiers can validate the credential against a PKI trust anchor.
  * Certificates may be given as PEM or base64 DER; the header carries DER.
  */
-export function createX5cHeaders(
-	x5c: string[],
-): () => Awaitable<Record<string, unknown>> {
+export function createX5cHeaders(x5c: string[]) {
 	const entries = x5c.map(toX5cEntry);
-	return () => ({ x5c: entries });
+	const leaf = entries[0] ? certificatePublicJwk(entries[0]) : undefined;
+	return async ({
+		publicJwk,
+	}: {
+		kid?: string;
+		publicJwk?: JWK;
+	} = {}): Promise<Record<string, unknown>> => {
+		if (!leaf || !publicJwk || leaf.kty !== publicJwk.kty) return {};
+		const [leafThumbprint, signerThumbprint] = await Promise.all([
+			calculateJwkThumbprint(leaf),
+			calculateJwkThumbprint(publicJwk),
+		]);
+		return leafThumbprint === signerThumbprint ? { x5c: entries } : {};
+	};
 }

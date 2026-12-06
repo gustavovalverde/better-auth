@@ -117,6 +117,7 @@ const PAIRWISE_SECRET = "test-pairwise-secret-key-32chars!!";
 export async function createIssuer(overrides?: {
 	accessTokenExpiresIn?: OAuthOptions<Scope[]>["accessTokenExpiresIn"];
 	dpop?: OAuthOptions["dpop"];
+	disableOAuthJwt?: boolean;
 	jwt?: JwtOptions;
 	oidc4vci?: Partial<Oidc4vciOptions>;
 	plugins?: BetterAuthOptions["plugins"];
@@ -135,6 +136,9 @@ export async function createIssuer(overrides?: {
 				consentPage: "/consent",
 				enforcePerClientResources: false,
 				resources: [AUTH_BASE_URL, CREDENTIAL_URL],
+				...(overrides?.disableOAuthJwt && {
+					disableJwtPlugin: true,
+				}),
 				grantTypes: [
 					"authorization_code",
 					"client_credentials",
