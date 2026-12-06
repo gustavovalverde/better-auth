@@ -59,7 +59,6 @@ export const schema = {
 			verificationId: {
 				type: "string",
 				required: true,
-				unique: true,
 			},
 			owner: {
 				type: "string",
@@ -75,6 +74,8 @@ export const schema = {
 				index: true,
 			},
 		},
+		// MongoDB awaits table-level index creation before inserting a lease.
+		indexes: [{ fields: ["verificationId"], unique: true }],
 	},
 	oidc4vciIssuedCredential: {
 		modelName: "oidc4vciIssuedCredential",

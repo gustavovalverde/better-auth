@@ -1,5 +1,8 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { getCurrentAdapter } from "@better-auth/core/context";
+import {
+	getCurrentAdapter,
+	runWithTransaction,
+} from "@better-auth/core/context";
 import { APIError, isAPIError } from "better-auth/api";
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import type { User } from "better-auth/types";
@@ -169,11 +172,22 @@ export async function issueCredential(
 			if (!(await input.completeIssuance(isFresh, finalize)))
 				throw issuancePending;
 		} else {
-			await finalize();
-			if (!isFresh()) {
-				// This attempt just promoted the row and has yet to release the credential.
-				await setStatus(0, PROVISIONAL_STATUS);
-				throw issuancePending;
+			const { adapter, logger } = ctx.context;
+			if (adapter.options?.adapterConfig.transaction === false) {
+				await finalize();
+				if (!isFresh()) {
+					try {
+						await setStatus(0, PROVISIONAL_STATUS);
+					} catch (error) {
+						logger.error("Could not demote the undelivered credential", error);
+					}
+					throw issuancePending;
+				}
+			} else {
+				await runWithTransaction(adapter, async () => {
+					await finalize();
+					if (!isFresh()) throw issuancePending;
+				});
 			}
 		}
 		return credential;

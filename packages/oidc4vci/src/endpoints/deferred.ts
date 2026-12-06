@@ -286,6 +286,16 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				});
 			}
 
+			const requireCurrentApproval = async () => {
+				const current = await lookup();
+				if (!isLive(current))
+					invalidTransaction("invalid or expired transaction_id");
+				if (
+					current.id !== verification.id ||
+					current.value !== verification.value
+				)
+					invalidTransaction();
+			};
 			const pending = (retry: boolean) => {
 				ctx.setStatus(202);
 				return ctx.json({
@@ -304,8 +314,10 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				);
 				if (!isLive(verification))
 					invalidTransaction("invalid or expired transaction_id");
-				if (lease && lease.takeoverAt.getTime() > Date.now())
+				if (lease && lease.takeoverAt.getTime() > Date.now()) {
+					await requireCurrentApproval();
 					return pending(true);
+				}
 			}
 			if (typeof options.deferredIssuance?.isReady === "function") {
 				const ready = await options.deferredIssuance.isReady({
@@ -315,7 +327,10 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				});
 				if (!isLive(verification))
 					invalidTransaction("invalid or expired transaction_id");
-				if (!ready) return pending(false);
+				if (!ready) {
+					await requireCurrentApproval();
+					return pending(false);
+				}
 			}
 
 			if (!isLive(verification))
@@ -333,22 +348,12 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 					claimLease(adapter, verification, owner),
 				))
 			) {
-				if (!isLive(await lookup()))
-					invalidTransaction("invalid or expired transaction_id");
+				await requireCurrentApproval();
 				return pending(true);
 			}
 			let completed = false;
 			try {
-				if (!cacheOnly) {
-					const current = await lookup();
-					if (!isLive(current))
-						invalidTransaction("invalid or expired transaction_id");
-					if (
-						current.id !== verification.id ||
-						current.value !== verification.value
-					)
-						invalidTransaction();
-				}
+				if (!cacheOnly) await requireCurrentApproval();
 				const user = await withCredentialStorage(() =>
 					internalAdapter.findUserById(userId),
 				);
@@ -397,8 +402,7 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 									}),
 								);
 								if (completing?.owner !== owner) {
-									if (!isLive(await lookup()))
-										invalidTransaction("invalid or expired transaction_id");
+									await requireCurrentApproval();
 									const lease = await withCredentialStorage(() =>
 										findLease(txAdapter, verification.id),
 									);
@@ -418,8 +422,7 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 									internalAdapter.consumeVerificationValue(identifier),
 								);
 								if (!consumed) {
-									if (!isLive(verification))
-										invalidTransaction("invalid or expired transaction_id");
+									await requireCurrentApproval();
 									throw new APIError("INTERNAL_SERVER_ERROR", {
 										error: "server_error",
 										error_description:
@@ -448,8 +451,7 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				});
 				if (credential !== null)
 					return ctx.json({ credentials: [{ credential }] });
-				if (!isLive(verification))
-					invalidTransaction("invalid or expired transaction_id");
+				await requireCurrentApproval();
 				return pending(true);
 			} finally {
 				if (cacheOnly) {

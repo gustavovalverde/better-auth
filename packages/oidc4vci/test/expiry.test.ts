@@ -589,27 +589,43 @@ describe.each(["immediate", "deferred"] as const)(
 );
 
 /** @see https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1.4 */
-it("returns a retryable 503 when the immediate status write outlasts the deadline", async () => {
+it("rolls back a late immediate status write when a demotion would fail", async () => {
 	const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
 	let reads = 0;
 	const issuer = await createIssuer({
 		oidc4vci: {
 			credentialClock: () => (++reads === 4 ? deadline - 2 : deadline - 10_000),
 			resolveCredentialExpiry: () => new Date(deadline),
+			maxValidCredentialsPerUser: 1,
 		},
 	});
 	const { tokens } = await issuer.issueAccessToken();
 	const { adapter } = await issuer.auth.$context;
-	const updateMany = adapter.updateMany.bind(adapter);
-	const statusWrite = vi
-		.spyOn(adapter, "updateMany")
-		.mockImplementation(async (query) => {
+	const demote = vi.fn(() => {
+		throw new Error("test status demotion failed");
+	});
+	let promotions = 0;
+	const interceptStatusWrites = (
+		target: Pick<typeof adapter, "updateMany">,
+	) => {
+		const updateMany = target.updateMany.bind(target);
+		vi.spyOn(target, "updateMany").mockImplementation(async (query) => {
+			if (query.model !== issuedCredentialModel) return updateMany(query);
+			if (query.update.status !== 0) return demote();
 			const updated = await updateMany(query);
-			if (query.model === issuedCredentialModel && query.update.status === 0) {
-				vi.advanceTimersByTime(10);
-			}
+			promotions++;
+			vi.advanceTimersByTime(10);
 			return updated;
 		});
+	};
+	interceptStatusWrites(adapter);
+	const transaction = adapter.transaction.bind(adapter);
+	vi.spyOn(adapter, "transaction").mockImplementation((callback) =>
+		transaction(async (txAdapter) => {
+			interceptStatusWrites(txAdapter);
+			return callback(txAdapter);
+		}),
+	);
 	const issue = async () => {
 		const { proofJwt } = await createJwtProof({ nonce: await issuer.nonce() });
 		return issuer.requestCredential({
@@ -623,17 +639,12 @@ it("returns a retryable 503 when the immediate status write outlasts the deadlin
 	vi.useFakeTimers({ toFake: ["performance"] });
 	try {
 		const refused = await issue();
-		expect(statusWrite).toHaveBeenCalledWith(
-			expect.objectContaining({
-				model: issuedCredentialModel,
-				update: { status: 0 },
-			}),
-		);
+		expect(promotions).toBe(1);
 		expect(refused.status).toBe(503);
 		expect(refused.headers.get("retry-after")).toBe("1");
 		expect(await refused.json()).toMatchObject({ error: "server_error" });
 		expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
-		statusWrite.mockRestore();
+		expect(demote).not.toHaveBeenCalled();
 		expect((await issue()).status).toBe(200);
 	} finally {
 		vi.useRealTimers();

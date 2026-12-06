@@ -554,6 +554,67 @@ it.each(["database", "cache only"] as const)(
 	},
 );
 
+/** @see https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-9.3 */
+describe.each(["database", "database and cache"] as const)(
+	"deleted approval using %s",
+	(storage) => {
+		it.each(["readiness", "signing"] as const)(
+			"returns invalid_transaction_id when the approval is removed during %s",
+			async (stage) => {
+				let deleteApproval: () => Promise<void>;
+				const isReady = vi.fn(async () => {
+					await deleteApproval();
+					return false;
+				});
+				const resolveCredentialHeaders = vi.fn(async () => {
+					await deleteApproval();
+					return {};
+				});
+				const { adapter, poll } = await startDeferred(
+					{
+						deferredIssuance: {
+							shouldDefer: () => true,
+							isReady: stage === "readiness" ? isReady : undefined,
+						},
+						resolveCredentialHeaders:
+							stage === "signing" ? resolveCredentialHeaders : undefined,
+					},
+					storage,
+				);
+				deleteApproval = async () => {
+					const approvals = await adapter.findMany<{
+						id: string;
+						value: string;
+					}>({
+						model: "verification",
+					});
+					const approval = approvals.find(({ value }) =>
+						value.includes(VERIFICATION_TYPES.DEFERRED_CREDENTIAL),
+					);
+					expect(approval).toBeDefined();
+					expect(
+						await adapter.deleteMany({
+							model: "verification",
+							where: [{ field: "id", value: approval!.id }],
+						}),
+					).toBe(1);
+				};
+				const refused = await poll();
+				expect(
+					stage === "readiness" ? isReady : resolveCredentialHeaders,
+				).toHaveBeenCalledOnce();
+				expect(refused.status).toBe(400);
+				expect(await refused.json()).toMatchObject({
+					error: "invalid_transaction_id",
+				});
+				expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(
+					0,
+				);
+			},
+		);
+	},
+);
+
 it("lets a signer finish after the lease expires when it still owns the claim", async () => {
 	const resolveCredentialHeaders = vi.fn(() => {
 		vi.setSystemTime(Date.now() + 61_000);
@@ -644,20 +705,29 @@ it.each(["clock read", "status write"] as const)(
 		});
 		const { tokens } = await issuer.issueAccessToken();
 		const { adapter } = await issuer.auth.$context;
-		const updateMany = adapter.updateMany.bind(adapter);
-		const statusWrite = vi
-			.spyOn(adapter, "updateMany")
-			.mockImplementation(async (query) => {
-				const updated = await updateMany(query);
-				if (
-					delay === "status write" &&
-					query.model === "oidc4vciIssuedCredential" &&
-					query.update.status === 0
-				) {
-					vi.advanceTimersByTime(10);
-				}
-				return updated;
-			});
+		const statusWrite = vi.fn();
+		const transaction = adapter.transaction.bind(adapter);
+		const spy = vi
+			.spyOn(adapter, "transaction")
+			.mockImplementation((callback) =>
+				transaction(async (txAdapter) => {
+					const updateMany = txAdapter.updateMany.bind(txAdapter);
+					vi.spyOn(txAdapter, "updateMany").mockImplementation(
+						async (query) => {
+							const updated = await updateMany(query);
+							if (
+								query.model === "oidc4vciIssuedCredential" &&
+								query.update.status === 0
+							) {
+								statusWrite(query);
+								vi.advanceTimersByTime(10);
+							}
+							return updated;
+						},
+					);
+					return callback(txAdapter);
+				}),
+			);
 		const credentialIdentifier =
 			tokens.authorization_details?.[0]?.credential_identifiers?.[0];
 		expect(credentialIdentifier).toBeTypeOf("string");
@@ -686,7 +756,7 @@ it.each(["clock read", "status write"] as const)(
 			expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(
 				0,
 			);
-			statusWrite.mockRestore();
+			spy.mockRestore();
 			const body = await response.json();
 			expect(body).toEqual({ transaction_id: expect.any(String), interval: 2 });
 
