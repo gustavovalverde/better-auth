@@ -1,6 +1,11 @@
 import { extendOAuthProvider } from "@better-auth/oauth-provider";
-import { enableAuthorizationCodeGrantClaims } from "@better-auth/oauth-provider/internal";
 import type { BetterAuthPlugin } from "better-auth";
+import {
+	AUTHORIZATION_GRANT_MODEL,
+	adaptCredentialAuthorizationRequest,
+	addCredentialTokenDetails,
+	credentialAuthorizationGrantExtension,
+} from "./authorization-grant";
 import { MAX_STATUS_LIST_SIZE, PROTECTED_CREDENTIAL_CLAIMS } from "./constants";
 import { createCredentialEndpoint } from "./endpoints/credential";
 import { createDeferredCredentialEndpoint } from "./endpoints/deferred";
@@ -92,8 +97,13 @@ export function oidc4vci(options: Oidc4vciOptions) {
 					databaseHooks: {
 						user: {
 							delete: {
-								after: (user: { id: string }) =>
-									deleteUserCredentialQuotas(ctx.adapter, user.id),
+								after: async (user: { id: string }) => {
+									await deleteUserCredentialQuotas(ctx.adapter, user.id);
+									await ctx.adapter.deleteMany({
+										model: AUTHORIZATION_GRANT_MODEL,
+										where: [{ field: "userId", value: user.id }],
+									});
+								},
 							},
 						},
 					},
@@ -110,13 +120,27 @@ export function oidc4vci(options: Oidc4vciOptions) {
 			) {
 				validateSigningKeyOptions(jwtPlugin?.options, options);
 			}
-			enableAuthorizationCodeGrantClaims(provider.options);
 			extendOAuthProvider(ctx, {
+				...credentialAuthorizationGrantExtension(options),
 				grants: {
 					[PRE_AUTH_GRANT_TYPE]: createPreAuthorizedCodeHandler(options),
 				},
 			});
 			return cleanup;
+		},
+		hooks: {
+			before: [
+				{
+					matcher: ({ path }) => path === "/oauth2/par",
+					handler: adaptCredentialAuthorizationRequest(options),
+				},
+			],
+			after: [
+				{
+					matcher: ({ path }) => path === "/oauth2/token",
+					handler: addCredentialTokenDetails,
+				},
+			],
 		},
 		endpoints: {
 			/**

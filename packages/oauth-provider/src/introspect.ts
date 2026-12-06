@@ -316,7 +316,6 @@ async function validateOpaqueAccessToken(
 				referenceId: accessToken.referenceId,
 				metadata: parseClientMetadata(client.metadata),
 				perRequestClaims: accessToken.accessTokenClaims ?? undefined,
-				authorizationCodeId: accessToken.authorizationCodeId,
 				resourcePolicyClaims,
 				grantId,
 			})

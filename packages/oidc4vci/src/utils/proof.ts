@@ -5,7 +5,7 @@ import { APIError } from "better-auth/api";
 import { decodeProtectedHeader } from "jose";
 import { throwBearerTokenError } from "../error";
 import type { Oidc4vciOptions } from "../types";
-import { resolveCredentialEndpoint } from "./resolvers";
+import { resolveCredentialAudience } from "./resolvers";
 import { getProviderApi } from "./token";
 
 function resolveDpopSigningAlgorithms(
@@ -67,10 +67,7 @@ export async function requireCredentialAccessToken(
 	endpointUrl: string,
 ) {
 	const tokenPayload = await getProviderApi(ctx).verifyResourceRequest({
-		audience:
-			options.accessTokenAudience ??
-			options.credentialAudience ??
-			resolveCredentialEndpoint(ctx, options),
+		audience: resolveCredentialAudience(ctx, options),
 	});
 
 	const dpopBound = !!getDpopJktFromPayload(tokenPayload);
@@ -108,9 +105,17 @@ export async function requireCredentialAccessToken(
 	if (options.accessTokenValidator && ctx.request) {
 		await options.accessTokenValidator({
 			request: ctx.request,
-			tokenPayload: tokenPayload as Record<string, unknown>,
+			tokenPayload: deepFreeze(structuredClone(tokenPayload)),
 		});
 	}
 
 	return { tokenPayload, userId, clientId };
+}
+
+function deepFreeze<T>(value: T): T {
+	if (value && typeof value === "object" && !Object.isFrozen(value)) {
+		Object.freeze(value);
+		for (const member of Object.values(value)) deepFreeze(member);
+	}
+	return value;
 }

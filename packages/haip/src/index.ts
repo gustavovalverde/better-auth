@@ -89,6 +89,14 @@ export function haip(options?: HaipOptions) {
 			// HAIP's DPoP profile for the credential endpoints: bound tokens and
 			// ES256 proofs, unless the oidc4vci plugin sets its own policy.
 			const oidc4vci = ctx.getPlugin("oidc4vci");
+			const missingScope = oidc4vci?.options.credentialConfigurations.find(
+				({ scope }) => !scope?.trim(),
+			);
+			if (missingScope) {
+				throw new Error(
+					`@better-auth/haip credential configuration ${missingScope.id} requires a scope`,
+				);
+			}
 			if (oidc4vci && !oidc4vci.options.dpop) {
 				oidc4vci.options.dpop = {
 					required: options?.requireDpop ?? true,

@@ -1,6 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { JWK } from "jose";
-import { exportJWK, generateKeyPair, importJWK, SignJWT } from "jose";
+import {
+	decodeJwt,
+	exportJWK,
+	generateKeyPair,
+	importJWK,
+	SignJWT,
+} from "jose";
 import { describe, expect, it } from "vitest";
 import type { HaipOptions } from "../src";
 import {
@@ -415,77 +421,127 @@ describe("haip - attestation challenges", async () => {
 	});
 });
 
-it("issues a HAIP credential from an attested authorization-code grant", async () => {
-	const { server, instance, instanceJwk, x5cSigner } = await setup();
-	const { headers } = await server.signInWithTestUser();
-	const { client_id: clientId } = await server.createClient(headers, {
-		token_endpoint_auth_method: WALLET_ATTESTATION_AUTH_METHOD,
-		grant_types: ["authorization_code"],
-	});
-	const attestation = await createAttestation({
-		signer: x5cSigner,
-		clientId,
-		instanceJwk,
-	});
-	const authentication = async () => ({
-		client_id: clientId,
-		client_assertion_type: WALLET_ATTESTATION_TYPE,
-		client_assertion: `${attestation}~${await createPop({ instanceKey: instance.privateKey })}`,
-	});
-	const redirectUri = "https://wallet.example/cb";
-	const verifier = randomBytes(48).toString("base64url");
-	const dpop = await createDpopKey();
-	const parUrl = `${AUTH_BASE_URL}/oauth2/par`;
-	const pushed = await server.postForm(
-		parUrl,
-		{
-			...(await authentication()),
-			redirect_uri: redirectUri,
-			response_type: "code",
-			scope: "openid profile",
-			resource: CREDENTIAL_URL,
-			state: "attested-wallet",
-			code_challenge: createHash("sha256").update(verifier).digest("base64url"),
-			code_challenge_method: "S256",
-		},
-		{ dpop: await createDpopProof(dpop, { url: parUrl }) },
-	);
-	expect(pushed.status, await pushed.clone().text()).toBe(201);
-	const { request_uri } = await pushed.json();
-	const url = new URL(`${AUTH_BASE_URL}/oauth2/authorize`);
-	url.searchParams.set("request_uri", request_uri);
-	url.searchParams.set("client_id", clientId);
-	const authorized = await server.customFetchImpl(url, {
-		headers,
-		redirect: "manual",
-	});
-	const redirect = new URL(authorized.headers.get("location") ?? "", BASE_URL);
-	const code = redirect.searchParams.get("code");
-	expect(code).toBeTruthy();
-	expect(redirect.searchParams.get("iss")).toBe(BASE_URL);
-	const tokens = await server.postForm(
-		TOKEN_URL,
-		{
-			...(await authentication()),
-			grant_type: "authorization_code",
-			code: code!,
-			code_verifier: verifier,
-			redirect_uri: redirectUri,
-			resource: CREDENTIAL_URL,
-		},
-		{ dpop: await createDpopProof(dpop, { url: TOKEN_URL }) },
-	);
-	expect(tokens.status, await tokens.clone().text()).toBe(200);
-	const { access_token, token_type } = await tokens.json();
-	expect(token_type).toBe("DPoP");
-	const { proofJwt } = await createJwtProof(await server.nonce());
-	const credential = await server.requestCredential({
-		accessToken: access_token,
-		dpop,
-		body: {
-			credential_configuration_id: CONFIG_ID,
-			proofs: { jwt: [proofJwt] },
-		},
-	});
-	expect(credential.status, await credential.clone().text()).toBe(200);
-});
+it.each([false, true])(
+	"issues a HAIP credential from an attested authorization-code grant (authorization_details=%s)",
+	async (withDetails) => {
+		const { server, instance, instanceJwk, x5cSigner } = await setup();
+		const { headers } = await server.signInWithTestUser();
+		const { client_id: clientId } = await server.createClient(headers, {
+			token_endpoint_auth_method: WALLET_ATTESTATION_AUTH_METHOD,
+			grant_types: ["authorization_code"],
+		});
+		const attestation = await createAttestation({
+			signer: x5cSigner,
+			clientId,
+			instanceJwk,
+		});
+		const authentication = async () => ({
+			client_id: clientId,
+			client_assertion_type: WALLET_ATTESTATION_TYPE,
+			client_assertion: `${attestation}~${await createPop({ instanceKey: instance.privateKey })}`,
+		});
+		const redirectUri = "https://wallet.example/cb";
+		const verifier = randomBytes(48).toString("base64url");
+		const dpop = await createDpopKey();
+		const parUrl = `${AUTH_BASE_URL}/oauth2/par`;
+		const pushed = await server.postForm(
+			parUrl,
+			{
+				...(await authentication()),
+				...(withDetails && {
+					authorization_details: JSON.stringify([
+						{
+							type: "openid_credential",
+							credential_configuration_id: CONFIG_ID,
+							claims: [{ path: ["name"] }],
+						},
+					]),
+				}),
+				redirect_uri: redirectUri,
+				response_type: "code",
+				scope: "openid profile",
+				resource: CREDENTIAL_URL,
+				state: "attested-wallet",
+				code_challenge: createHash("sha256")
+					.update(verifier)
+					.digest("base64url"),
+				code_challenge_method: "S256",
+			},
+			{ dpop: await createDpopProof(dpop, { url: parUrl }) },
+		);
+		expect(pushed.status, await pushed.clone().text()).toBe(201);
+		const { request_uri } = await pushed.json();
+		const url = new URL(`${AUTH_BASE_URL}/oauth2/authorize`);
+		url.searchParams.set("request_uri", request_uri);
+		url.searchParams.set("client_id", clientId);
+		const authorized = await server.customFetchImpl(url, {
+			headers,
+			redirect: "manual",
+		});
+		const redirect = new URL(
+			authorized.headers.get("location") ?? "",
+			BASE_URL,
+		);
+		const code = redirect.searchParams.get("code");
+		expect(code).toBeTruthy();
+		expect(redirect.searchParams.get("iss")).toBe(BASE_URL);
+		const tokens = await server.postForm(
+			TOKEN_URL,
+			{
+				...(await authentication()),
+				grant_type: "authorization_code",
+				code: code!,
+				code_verifier: verifier,
+				redirect_uri: redirectUri,
+				resource: CREDENTIAL_URL,
+			},
+			{ dpop: await createDpopProof(dpop, { url: TOKEN_URL }) },
+		);
+		expect(tokens.status, await tokens.clone().text()).toBe(200);
+		const { access_token, token_type, authorization_details } =
+			await tokens.json();
+		expect(token_type).toBe("DPoP");
+		let credentialRequest:
+			| { credential_identifier: string }
+			| { credential_configuration_id: string };
+		if (withDetails) {
+			expect(authorization_details).toEqual([
+				{
+					type: "openid_credential",
+					credential_configuration_id: CONFIG_ID,
+					credential_identifiers: [expect.any(String)],
+					claims: [{ path: ["name"] }],
+				},
+			]);
+			credentialRequest = {
+				credential_identifier:
+					authorization_details[0].credential_identifiers[0],
+			};
+		} else {
+			credentialRequest = { credential_configuration_id: CONFIG_ID };
+		}
+		const { proofJwt } = await createJwtProof(await server.nonce());
+		const credential = await server.requestCredential({
+			accessToken: access_token,
+			dpop,
+			body: {
+				...credentialRequest,
+				proofs: { jwt: [proofJwt] },
+			},
+		});
+		expect(credential.status, await credential.clone().text()).toBe(200);
+		if (withDetails) {
+			const { credentials } = await credential.json();
+			const [jwt, ...disclosures] = credentials[0].credential.split("~");
+			expect(decodeJwt(jwt!)).not.toHaveProperty("email");
+			expect(
+				disclosures
+					.filter(Boolean)
+					.map(
+						(part: string) =>
+							JSON.parse(Buffer.from(part, "base64url").toString())[1],
+					),
+			).toEqual(["name"]);
+		}
+	},
+);

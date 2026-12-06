@@ -64,7 +64,7 @@ export type CredentialClaimValue =
 	| boolean
 	| null
 	| readonly CredentialClaimValue[]
-	| { readonly [name: string]: CredentialClaimValue | undefined };
+	| { readonly [name: string]: CredentialClaimValue };
 
 /** Claim values and symbol-keyed issuer metadata such as `credentialIssuanceContext`. */
 export type ResolveClaimsResult = {
@@ -412,13 +412,14 @@ export type Oidc4vciOptions = {
 	/**
 	 * Additional access token checks, run after the oauth-provider validated
 	 * the token and its DPoP proof. `tokenPayload` is the provider's RFC 7662
-	 * introspection form: `active`, `client_id`, and the user id in `sub`,
+	 * introspection form, provided as a deep-frozen copy with `active`,
+	 * `client_id`, and the user id in `sub`,
 	 * even when the token's own `sub` is pairwise. Throw to reject the
 	 * request.
 	 */
 	accessTokenValidator?: (input: {
 		request: Request;
-		tokenPayload: Record<string, unknown>;
+		tokenPayload: Readonly<Record<string, unknown>>;
 	}) => Awaitable<void>;
 	/**
 	 * Validators for proof types other than `jwt`, keyed by proof type (for

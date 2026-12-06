@@ -19,6 +19,7 @@ for (const { name, enabled } of quotaDatabases) {
 				oidc4vciCredentialQuota: _quota,
 				oidc4vciApproval: _approval,
 				oidc4vciCredentialSpend: _spend,
+				oidc4vciAuthorizationGrant: _grant,
 				oidc4vciIssuedCredential: issued,
 				...legacy
 			} = schema;
@@ -78,6 +79,7 @@ for (const { name, enabled } of quotaDatabases) {
 			expect(sql).toContain("oidc4vciCredentialQuota");
 			expect(sql).toContain("oidc4vciApproval");
 			expect(sql).toContain("oidc4vciCredentialSpend");
+			expect(sql).toContain("oidc4vciAuthorizationGrant");
 			expect(sql).toContain("quotaReservationExpiresAt");
 			expect(sql).toContain("signedNotBefore");
 			expect(sql).toContain("signedExpiresAt");

@@ -105,17 +105,3 @@ export async function commitIssuanceApprovals(
 		if (consumed.value !== record.value) reject();
 	}
 }
-
-export async function restorePublicationApprovals(
-	tx: DBTransactionAdapter,
-	approvals: IssuanceApproval[],
-) {
-	// Preserve the original deadline. A later consume still checks it in a transaction.
-	for (const { record } of approvals) {
-		await tx.create({
-			model: APPROVAL_MODEL,
-			data: { ...record, leaseOwner: null, leaseTakeoverAt: null },
-			forceAllowId: true,
-		});
-	}
-}

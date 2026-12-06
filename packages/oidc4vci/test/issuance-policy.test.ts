@@ -1,4 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
+import { oauthProvider } from "@better-auth/oauth-provider";
+import { betterAuth } from "better-auth";
 import { decodeJwt } from "jose";
 import { expect, it } from "vitest";
 import {
@@ -113,10 +115,13 @@ it.each([false, true])(
 );
 
 async function authorizeWallet(
-	issuer: Issuer,
+	issuer: {
+		customFetchImpl: (url: string, init?: RequestInit) => Promise<Response>;
+	},
 	headers: Headers,
 	clientId: string,
 	scope = "openid profile",
+	resource = CREDENTIAL_URL,
 ) {
 	const verifier = randomBytes(48).toString("base64url");
 	const redirectUri = "https://wallet.example/cb";
@@ -125,7 +130,7 @@ async function authorizeWallet(
 		redirect_uri: redirectUri,
 		response_type: "code",
 		scope,
-		resource: CREDENTIAL_URL,
+		resource,
 		state: "wallet",
 		code_challenge: createHash("sha256").update(verifier).digest("base64url"),
 		code_challenge_method: "S256",
@@ -150,7 +155,7 @@ async function authorizeWallet(
 				code_verifier: verifier,
 				client_id: clientId,
 				redirect_uri: redirectUri,
-				resource: CREDENTIAL_URL,
+				resource,
 			}).toString(),
 		},
 	);
@@ -188,8 +193,7 @@ it.each([false, true])(
 		expect(credential.status).toBe(403);
 		expect(await credential.json()).toMatchObject({
 			error: "insufficient_scope",
-			error_description:
-				"access token not authorized for requested credential configuration",
+			error_description: expect.stringContaining("re-authorize"),
 		});
 		claims = {};
 		expect((await issue(issuer, original.access_token)).status).toBe(200);
@@ -222,6 +226,120 @@ it("clears the encrypted offer copy when redeeming the code", async () => {
 			where: [{ field: "id", value: offer.offer_id }],
 		}),
 	).toMatchObject({ preAuthorizedCodeEncrypted: "", txCodeHash: null });
+});
+
+it("rejects a legacy access token and a refresh derived from the legacy grant", async () => {
+	const issuer = await createIssuer({
+		disableOAuthJwt: true,
+		oidc4vci: {
+			credentialConfigurations: [
+				{ id: CONFIG_ID, vct: "urn:example:profile", scope: "profile" },
+			],
+		},
+	});
+	const { headers } = await issuer.signInWithTestUser();
+	const client = await issuer.auth.api.adminCreateOAuthClient({
+		headers,
+		body: {
+			redirect_uris: ["https://wallet.example/cb"],
+			token_endpoint_auth_method: "none",
+			grant_types: ["authorization_code", "refresh_token"],
+			skip_consent: true,
+		},
+	});
+	const context = await issuer.auth.$context;
+	const legacy = betterAuth({
+		...context.options,
+		plugins: [
+			...context.options.plugins!.filter(
+				({ id }) => id !== "oidc4vci" && id !== "oauth-provider",
+			),
+			oauthProvider({
+				...context.getPlugin("oauth-provider")!.options,
+				extensions: [],
+			}),
+		],
+	});
+	const tokens = await authorizeWallet(
+		{
+			customFetchImpl: (url, init) => legacy.handler(new Request(url, init)),
+		},
+		headers,
+		client.client_id,
+		"openid profile offline_access",
+	);
+	expect(tokens.refresh_token).toBeTypeOf("string");
+	const refresh = await issuer.customFetchImpl(
+		`${AUTH_BASE_URL}/oauth2/token`,
+		{
+			method: "POST",
+			body: new URLSearchParams({
+				grant_type: "refresh_token",
+				refresh_token: tokens.refresh_token!,
+				client_id: client.client_id,
+				resource: CREDENTIAL_URL,
+			}),
+		},
+	);
+	expect(refresh.status, await refresh.clone().text()).toBe(200);
+	for (const token of [
+		tokens.access_token,
+		(await refresh.json()).access_token,
+	]) {
+		const response = await issue(issuer, token);
+		expect(response.status).toBe(403);
+		expect(await response.json()).toMatchObject({
+			error: "insufficient_scope",
+			error_description: expect.stringContaining("re-authorize"),
+		});
+	}
+});
+
+it("leaves a different resource's access token claims alone", async () => {
+	const details = [{ type: "reports", actions: ["read"] }];
+	const issuer = await createIssuer({
+		customAccessTokenClaims: () => ({ authorization_details: details }),
+	});
+	const { headers } = await issuer.signInWithTestUser();
+	const client = await issuer.createWalletClient(headers);
+	const { access_token } = await authorizeWallet(
+		issuer,
+		headers,
+		client,
+		"openid profile",
+		AUTH_BASE_URL,
+	);
+	const claims = decodeJwt(access_token);
+	expect(claims.authorization_details).toEqual(details);
+	expect(
+		Object.keys(claims).filter((key) =>
+			/authorization_code_grant|oidc4vci_grant/.test(key),
+		),
+	).toEqual([]);
+});
+
+it("passes a separate deep-frozen introspection result to access-token validators", async () => {
+	let observed: unknown;
+	const issuer = await createIssuer({
+		oidc4vci: {
+			accessTokenValidator({ tokenPayload }) {
+				const details = tokenPayload.authorization_details as {
+					credential_identifiers: string[];
+				}[];
+				observed = [
+					Object.isFrozen(tokenPayload),
+					Object.isFrozen(details),
+					Object.isFrozen(details[0]!),
+					Object.isFrozen(details[0]!.credential_identifiers),
+				];
+				Reflect.set(details[0]!.credential_identifiers, 0, "redacted");
+			},
+		},
+	});
+	const { tokens } = await issuer.issueAccessToken();
+	const response = await issue(issuer, tokens.access_token);
+	expect(observed).toEqual([true, true, true, true]);
+	expect(response.status, await response.clone().text()).toBe(200);
 });
 
 it.each([false, true])(
@@ -438,25 +556,31 @@ it("keeps the approved selection frozen while resolving claims", async () => {
 	});
 });
 
-it.each([Symbol("missing"), () => "not a claim"])(
-	"refuses non-JSON mandatory values",
-	async (name) => {
-		const issuer = await createIssuer({
-			oidc4vci: {
-				resolveClaims: () =>
-					({ name }) as unknown as import("../src").ResolveClaimsResult,
-			},
-		});
-		const { tokens } = await issuer.issueAccessToken({
-			offer: { claims: [{ path: ["name"], mandatory: true }] },
-		});
-		const response = await issue(issuer, tokens.access_token);
-		expect(response.status).toBe(400);
-		expect(await response.json()).toMatchObject({
-			error_description: "missing required claims: name",
-		});
-	},
-);
+it.each([
+	Symbol("missing"),
+	() => "not a claim",
+	new Map([["country", "US"]]),
+	new Set(["US"]),
+	new (class Address {
+		country = "US";
+	})(),
+	{ address: [new Map([["country", "US"]])] },
+])("refuses non-JSON mandatory values", async (name) => {
+	const issuer = await createIssuer({
+		oidc4vci: {
+			resolveClaims: () =>
+				({ name }) as unknown as import("../src").ResolveClaimsResult,
+		},
+	});
+	const { tokens } = await issuer.issueAccessToken({
+		offer: { claims: [{ path: ["name"], mandatory: true }] },
+	});
+	const response = await issue(issuer, tokens.access_token);
+	expect(response.status).toBe(400);
+	expect(await response.json()).toMatchObject({
+		error_description: "missing required claims: name",
+	});
+});
 
 it.each([false, true])(
 	"rejects a tx_code presence mismatch without spending the code (required=%s)",

@@ -64,6 +64,20 @@ export const schema = {
 		},
 		indexes: [{ fields: ["identifier"], unique: true }],
 	},
+	oidc4vciAuthorizationGrant: {
+		fields: {
+			providerGrant: { type: "string", required: true },
+			userId: {
+				type: "string",
+				required: true,
+				references: { model: "user", field: "id", onDelete: "cascade" },
+				index: true,
+			},
+			clientId: { type: "string", required: true },
+			configurations: { type: "string", required: true },
+		},
+		indexes: [{ fields: ["providerGrant"], unique: true }],
+	},
 	oidc4vciCredentialSpend: {
 		fields: {
 			grantReference: { type: "string", required: true },

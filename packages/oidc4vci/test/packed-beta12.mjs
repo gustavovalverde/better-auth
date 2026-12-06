@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
@@ -33,7 +34,11 @@ function packageJson(name) {
 
 const require = createRequire(import.meta.url);
 const requireFromVci = createRequire(require.resolve("@better-auth/oidc4vci"));
-for (const name of ["better-auth", "@better-auth/core"]) {
+for (const name of [
+	"better-auth",
+	"@better-auth/core",
+	"@better-auth/oauth-provider",
+]) {
 	assert.equal(packageJson(name).version, "1.8.0-beta.12");
 	assert.equal(requireFromVci.resolve(name), require.resolve(name));
 }
@@ -83,7 +88,12 @@ async function createIssuer(
 				enforcePerClientResources: false,
 				resources: [authURL, credentialURL],
 				disableJwtPlugin: true,
-				grantTypes: ["authorization_code", PRE_AUTH_GRANT_TYPE],
+				pushedAuthorizationRequests: { enabled: true },
+				grantTypes: [
+					"authorization_code",
+					"refresh_token",
+					PRE_AUTH_GRANT_TYPE,
+				],
 			}),
 			oidc4vci({
 				credentialConfigurations: configurations,
@@ -116,11 +126,7 @@ async function createIssuer(
 	};
 }
 
-async function requestCredential(
-	{ auth, fetch, headers },
-	id,
-	deferred = false,
-) {
+async function redeemOffer({ auth, fetch, headers }, id) {
 	const client = await auth.api.adminCreateOAuthClient({
 		headers,
 		body: {
@@ -144,7 +150,12 @@ async function requestCredential(
 		}),
 	});
 	assert.equal(token.status, 200, "redeem the credential offer");
-	const { access_token } = await token.json();
+	return (await token.json()).access_token;
+}
+
+async function requestCredential(issuer, id, deferred = false, token) {
+	const { fetch } = issuer;
+	const accessToken = token ?? (await redeemOffer(issuer, id));
 	const nonce = await fetch(`${authURL}/oidc4vci/nonce`, {
 		method: "POST",
 	});
@@ -161,14 +172,14 @@ async function requestCredential(
 		.setIssuedAt()
 		.sign(holder.privateKey);
 	const authorization = {
-		authorization: `Bearer ${access_token}`,
+		authorization: `Bearer ${accessToken}`,
 		"content-type": "application/json",
 	};
 	const response = await fetch(credentialURL, {
 		method: "POST",
 		headers: authorization,
 		body: JSON.stringify({
-			credential_configuration_id: id,
+			...(typeof id === "string" ? { credential_configuration_id: id } : id),
 			proofs: { jwt: [proof] },
 		}),
 	});
@@ -183,9 +194,6 @@ async function requestCredential(
 			headers: authorization,
 			body: JSON.stringify({ transaction_id }),
 		});
-	const vetoed = await poll();
-	assert.equal(vetoed.status, 500);
-	assert.equal((await vetoed.json()).error, "server_error");
 	const issued = await poll();
 	assert.equal(issued.status, 200);
 	const replay = await poll();
@@ -369,7 +377,8 @@ const deferred = await createIssuer(
 				delete: {
 					async before(_verification, ctx) {
 						if (ctx?.path === "/oidc4vci/credential/deferred") {
-							return ++deleteBefore > 1;
+							deleteBefore++;
+							return false;
 						}
 					},
 					async after(_verification, ctx) {
@@ -381,8 +390,8 @@ const deferred = await createIssuer(
 	},
 );
 const deferredResponse = await requestCredential(deferred, classical.id, true);
-assert.equal(deleteBefore, 2);
-assert.equal(deleteAfter, 1);
+assert.equal(deleteBefore, 0);
+assert.equal(deleteAfter, 0);
 const { credentials } = await deferredResponse.json();
 await jwtVerify(
 	credentials[0].credential.split("~")[0],
@@ -390,6 +399,149 @@ await jwtVerify(
 	{ algorithms: ["EdDSA"], issuer: baseURL },
 );
 
+const authorizationCodeIssuer = await createIssuer(
+	[
+		{ ...classical, scope: "profile" },
+		{ id: "secondary", vct: "urn:example:secondary", scope: "email" },
+	],
+	{},
+	{},
+	[haip({ requireDpop: false })],
+);
+const wallet = await authorizationCodeIssuer.auth.api.adminCreateOAuthClient({
+	headers: authorizationCodeIssuer.headers,
+	body: {
+		redirect_uris: ["https://wallet.example/cb"],
+		token_endpoint_auth_method: "none",
+		grant_types: ["authorization_code", "refresh_token"],
+		skip_consent: true,
+	},
+});
+const verifier = randomBytes(48).toString("base64url");
+const authQuery = new URLSearchParams({
+	client_id: wallet.client_id,
+	redirect_uri: "https://wallet.example/cb",
+	response_type: "code",
+	scope: "openid profile email offline_access",
+	resource: credentialURL,
+	code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+	code_challenge_method: "S256",
+});
+const authorized = await authorizationCodeIssuer.fetch(
+	`${authURL}/oauth2/authorize?${authQuery}`,
+	{
+		headers: authorizationCodeIssuer.headers,
+	},
+);
+const code = new URL(authorized.headers.get("location")).searchParams.get(
+	"code",
+);
+assert.ok(code);
+async function exchange(parameters) {
+	const response = await authorizationCodeIssuer.fetch(
+		`${authURL}/oauth2/token`,
+		{
+			method: "POST",
+			body: new URLSearchParams({
+				client_id: wallet.client_id,
+				resource: credentialURL,
+				...parameters,
+			}),
+		},
+	);
+	assert.equal(response.status, 200, await response.clone().text());
+	assert.match(response.headers.get("cache-control") ?? "", /no-store/);
+	return response.json();
+}
+const initial = await exchange({
+	grant_type: "authorization_code",
+	code,
+	code_verifier: verifier,
+	redirect_uri: "https://wallet.example/cb",
+});
+assert.ok(initial.refresh_token);
+const first = await requestCredential(
+	authorizationCodeIssuer,
+	classical.id,
+	false,
+	initial.access_token,
+);
+assert.equal(first.status, 200, await first.clone().text());
+const rotated = await exchange({
+	grant_type: "refresh_token",
+	refresh_token: initial.refresh_token,
+});
+const duplicate = await requestCredential(
+	authorizationCodeIssuer,
+	classical.id,
+	false,
+	rotated.access_token,
+);
+assert.equal(duplicate.status, 400, await duplicate.clone().text());
+assert.equal((await duplicate.json()).error, "credential_request_denied");
+assert.equal(
+	(
+		await requestCredential(
+			authorizationCodeIssuer,
+			"secondary",
+			false,
+			rotated.access_token,
+		)
+	).status,
+	200,
+);
+
+const rarVerifier = randomBytes(48).toString("base64url");
+const rarQuery = new URLSearchParams(authQuery);
+rarQuery.set("scope", "openid profile");
+rarQuery.set(
+	"code_challenge",
+	createHash("sha256").update(rarVerifier).digest("base64url"),
+);
+rarQuery.set(
+	"authorization_details",
+	JSON.stringify([
+		{
+			type: "openid_credential",
+			credential_configuration_id: classical.id,
+			claims: [{ path: ["name"] }],
+		},
+	]),
+);
+const par = await authorizationCodeIssuer.fetch(`${authURL}/oauth2/par`, {
+	method: "POST",
+	body: rarQuery,
+});
+assert.equal(par.status, 201, await par.clone().text());
+const fromPar = await authorizationCodeIssuer.fetch(
+	`${authURL}/oauth2/authorize?${new URLSearchParams({
+		client_id: wallet.client_id,
+		request_uri: (await par.json()).request_uri,
+	})}`,
+	{ headers: authorizationCodeIssuer.headers },
+);
+const rarCode = new URL(fromPar.headers.get("location")).searchParams.get(
+	"code",
+);
+assert.ok(rarCode);
+const rar = await exchange({
+	grant_type: "authorization_code",
+	code: rarCode,
+	code_verifier: rarVerifier,
+	redirect_uri: "https://wallet.example/cb",
+});
+const detail = rar.authorization_details[0];
+assert.equal(detail.type, "openid_credential");
+assert.equal(detail.credential_configuration_id, classical.id);
+assert.deepEqual(detail.claims, [{ path: ["name"] }]);
+const rarCredential = await requestCredential(
+	authorizationCodeIssuer,
+	{ credential_identifier: detail.credential_identifiers[0] },
+	false,
+	rar.access_token,
+);
+assert.equal(rarCredential.status, 200, await rarCredential.clone().text());
+
 console.log(
-	"Loaded 4 packed plugins and verified 5 credentials, including one deferred credential, 1 status list, and 2 default JWTs. Checked the clock, issuance context, verification delete veto, HTTP JWKS hook and rate-limit isolation, the resolver signal, and metadata-only algorithm discovery.",
+	"Loaded 4 packed plugins with the published OAuth provider beta.12 and verified 8 credential deliveries, a refresh sharing its grant spend, a PAR claim selection, 1 status list, and 2 default JWTs.",
 );

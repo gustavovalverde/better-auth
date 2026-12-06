@@ -1,6 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { runWithAdapter, runWithRequestState } from "@better-auth/core/context";
-import { getAuthEndpointUrl } from "@better-auth/oauth-provider/internal";
 import { APIError } from "better-auth/api";
 import { symmetricDecrypt } from "better-auth/crypto";
 import type { JWKOptions, JwtOptions } from "better-auth/plugins/jwt";
@@ -17,7 +16,11 @@ import type {
 	Oidc4vciOptions,
 	Oidc4vciSigningAlgorithm,
 } from "../types";
-import { getSigningContext, resolveSigningAlgorithm } from "./resolvers";
+import {
+	getSigningContext,
+	resolveSigningAlgorithm,
+	stripTrailingSlash,
+} from "./resolvers";
 
 export function validateSigningKeyOptions(
 	jwtOptions: JwtOptions | undefined,
@@ -218,7 +221,10 @@ async function readPublishedJwks(
 
 	const { getJwks } = jwtPlugin.endpoints;
 	const path = getJwks.path;
-	const request = new Request(getAuthEndpointUrl(ctx, path), { signal });
+	const request = new Request(
+		`${stripTrailingSlash(ctx.context.baseURL)}${path}`,
+		{ signal },
+	);
 	// Better Auth has already resolved the host and applied its proxy policy.
 	const resolved = ctx.context;
 	const context = {

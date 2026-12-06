@@ -120,10 +120,16 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				tokenPayload as Record<string, unknown>,
 				userId,
 				clientId,
-				{ configurationId: value.credentialConfigurationId },
+				value.credentialIdentifier
+					? { identifier: value.credentialIdentifier }
+					: { configurationId: value.credentialConfigurationId },
 				invalidTransaction,
 			);
-			if (grant.reference !== value.grantReference) invalidTransaction();
+			if (
+				grant.reference !== value.grantReference ||
+				grant.cfg.id !== value.credentialConfigurationId
+			)
+				invalidTransaction();
 			const { cfg, approval } = grant;
 
 			const key = await ensureCredentialQuota(ctx, {

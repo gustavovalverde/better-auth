@@ -1,7 +1,11 @@
 import type { User } from "better-auth/types";
-import { PROTECTED_CREDENTIAL_CLAIMS } from "../constants";
+import {
+	DEFAULT_SD_DISCLOSURES,
+	PROTECTED_CREDENTIAL_CLAIMS,
+} from "../constants";
 import type {
 	CredentialClaimValue,
+	CredentialConfiguration,
 	Oidc4vciOptions,
 	RequestedClaim,
 	ResolveClaimsInput,
@@ -19,22 +23,49 @@ export function resolveRequestedClaims(
 	return Array.from(claims, ([name, mandatory]) => ({ name, mandatory }));
 }
 
+export function defaultRequestedClaims(cfg: CredentialConfiguration) {
+	return resolveRequestedClaims(
+		(cfg.sdJwt?.disclosures ?? DEFAULT_SD_DISCLOSURES).map((name) => ({
+			path: [name],
+		})),
+	);
+}
+
+function copyJsonClaim(
+	value: unknown,
+	visiting: Set<object>,
+): CredentialClaimValue {
+	if (value === null || typeof value === "boolean" || typeof value === "string")
+		return value;
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	if (typeof value !== "object" || visiting.has(value))
+		throw new TypeError("invalid credential claim");
+
+	const array = Array.isArray(value);
+	const prototype = Object.getPrototypeOf(value);
+	if (
+		array
+			? prototype !== Array.prototype
+			: prototype !== null && prototype !== Object.prototype
+	)
+		throw new TypeError("credential claim must use plain JSON values");
+
+	visiting.add(value);
+	const copy = array
+		? Array.from(value, (item) => copyJsonClaim(item, visiting))
+		: Object.fromEntries(
+				Object.entries(value).map(([name, item]) => [
+					name,
+					copyJsonClaim(item, visiting),
+				]),
+			);
+	visiting.delete(value);
+	return copy;
+}
+
 function jsonClaim(value: unknown): CredentialClaimValue | undefined {
-	if (typeof value === "function" || typeof value === "symbol")
-		return undefined;
 	try {
-		const encoded = JSON.stringify(value, (_key, member: unknown) => {
-			if (
-				typeof member === "function" ||
-				typeof member === "symbol" ||
-				(typeof member === "number" && !Number.isFinite(member))
-			)
-				throw new TypeError("invalid credential claim");
-			return member;
-		});
-		return encoded === undefined
-			? undefined
-			: (JSON.parse(encoded) as CredentialClaimValue);
+		return copyJsonClaim(value, new Set());
 	} catch {
 		return undefined;
 	}

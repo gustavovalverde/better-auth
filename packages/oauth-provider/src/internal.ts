@@ -8,10 +8,6 @@
 
 export { getAcrValuesSupported, LEVEL_0_ACR } from "./authentication-context";
 export {
-	AUTHORIZATION_CODE_GRANT_CLAIM,
-	enableAuthorizationCodeGrantClaims,
-} from "./claims";
-export {
 	type PublicClientJwksValidationResult,
 	validatePublicClientJwks,
 } from "./client-jwks";

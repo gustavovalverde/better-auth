@@ -6,18 +6,6 @@ import type { OAuthOptions, SchemaClient, Scope } from "./types";
 import type { GrantType } from "./types/oauth";
 import { ENCRYPTED_SUBJECTS_CLAIM } from "./utils";
 
-/** Stable authorization-code grant identity for first-party resource servers. */
-export const AUTHORIZATION_CODE_GRANT_CLAIM = "ba_authorization_code_grant";
-
-const authorizationCodeGrantConsumers = new WeakSet<OAuthOptions<Scope[]>>();
-
-/** Include the provider-owned grant identity on JWT and opaque access tokens. */
-export function enableAuthorizationCodeGrantClaims(
-	opts: OAuthOptions<Scope[]>,
-) {
-	authorizationCodeGrantConsumers.add(opts);
-}
-
 /**
  * Claim names the authorization server owns on a JWT access token, which no
  * claim source (the `customAccessTokenClaims` plugin option, an extension
@@ -46,7 +34,6 @@ const RESERVED_ACCESS_TOKEN_CLAIMS = new Set([
 	"act",
 	"reference_id",
 	ENCRYPTED_SUBJECTS_CLAIM,
-	AUTHORIZATION_CODE_GRANT_CLAIM,
 ]);
 
 /**
@@ -164,7 +151,6 @@ export interface AccessTokenClaimsInput {
 	resourcePolicyClaims: Record<string, unknown>;
 	/** See {@link OAuthClaimExtensionInput.grantId}. */
 	grantId?: string;
-	authorizationCodeId?: string | null;
 }
 
 /**
@@ -239,14 +225,6 @@ export async function resolveAccessTokenClaims(
 	// RFC 9396 §9: details a grant issues are what the user approved, so a
 	// deployment hook cannot replace them, or add any when none apply.
 	const grantedDetails = perRequestClaims?.authorization_details;
-	if (
-		input.authorizationCodeId &&
-		grantId &&
-		authorizationCodeGrantConsumers.has(opts)
-	) {
-		claims[AUTHORIZATION_CODE_GRANT_CLAIM] = grantId;
-		claims.authorization_details = undefined;
-	}
 	if (grantedDetails !== undefined) {
 		claims.authorization_details =
 			Array.isArray(grantedDetails) && grantedDetails.length === 0

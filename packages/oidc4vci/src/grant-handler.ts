@@ -4,10 +4,6 @@ import type {
 	OAuthProviderApi,
 } from "@better-auth/oauth-provider";
 import { getOAuthProviderApi } from "@better-auth/oauth-provider";
-import {
-	toResourceList,
-	validateClientScopes,
-} from "@better-auth/oauth-provider/internal";
 import { APIError } from "better-auth/api";
 import { constantTimeEqual, generateRandomString } from "better-auth/crypto";
 import type { CredentialApprovalValue } from "./approval";
@@ -17,7 +13,7 @@ import {
 	findIssuanceApproval,
 } from "./approval";
 import { readCredentialClock } from "./clock";
-import { VERIFICATION_TYPES } from "./constants";
+import { CREDENTIAL_GRANT_CLAIM, VERIFICATION_TYPES } from "./constants";
 import {
 	requireCredentialTransactions,
 	withCredentialTransaction,
@@ -166,7 +162,12 @@ export function createPreAuthorizedCodeHandler(
 					error: "unauthorized_client",
 				});
 			}
-			validateClientScopes(resolved, ["openid"]);
+			if (resolved.scopes && !resolved.scopes.includes("openid")) {
+				throw new APIError("BAD_REQUEST", {
+					error: "invalid_scope",
+					error_description: "client does not allow scope openid",
+				});
+			}
 			client = resolved;
 		}
 		if (client.clientId !== value.clientId) {
@@ -187,7 +188,10 @@ export function createPreAuthorizedCodeHandler(
 		// for another protected resource.
 		const credentialAudience =
 			value.credentialAudience ?? `${ctx.context.baseURL}/oidc4vci/credential`;
-		const requestedResources = toResourceList(body.resource) ?? [];
+		const requestedResources =
+			typeof body.resource === "string"
+				? [body.resource]
+				: (body.resource ?? []);
 		if (
 			requestedResources.some((resource) => resource !== credentialAudience)
 		) {
@@ -267,6 +271,7 @@ export function createPreAuthorizedCodeHandler(
 				confirmation,
 				authorizationDetails: [detail],
 				accessTokenClaims: {
+					[CREDENTIAL_GRANT_CLAIM]: `pre_authorized_code:${credentialIdentifier}`,
 					credential_configuration_id: value.credentialConfigurationId,
 					issuer_state: value.issuerState,
 				},

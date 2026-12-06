@@ -444,7 +444,7 @@ describe.each(["immediate", "deferred"] as const)(
 			},
 		);
 
-		it("rechecks the clock after the last status transaction commits", async () => {
+		it("rechecks the clock before publication when preparation crosses expiry", async () => {
 			const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
 			let clock = deadline - 1_000;
 			const request = await prepareIssuance({
@@ -466,8 +466,7 @@ describe.each(["immediate", "deferred"] as const)(
 						const updated = await updateMany(query);
 						if (
 							query.model === issuedCredentialModel &&
-							typeof query.update.status === "number" &&
-							query.update.status !== PROVISIONAL_STATUS &&
+							query.update.status === PREPARED_STATUS &&
 							updated === 1
 						)
 							committedStatus = true;
@@ -514,7 +513,7 @@ describe.each(["immediate", "deferred"] as const)(
 		});
 
 		it.each(mode === "deferred" ? ["database", "cache"] : ["database"])(
-			"retries a %s authorization after the publication commit crosses expiry",
+			"keeps a %s publication final when commit crosses expiry",
 			async (storage) => {
 				const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
 				let clock = deadline - 1_000;
@@ -555,13 +554,14 @@ describe.each(["immediate", "deferred"] as const)(
 				);
 				const late = await request.issue();
 				expect(delayed).toHaveBeenCalledOnce();
-				expect(late.status, await late.clone().text()).toBe(
-					mode === "immediate" ? 503 : 202,
+				expect(late.status, await late.clone().text()).toBe(200);
+				expect(readCredential(await late.json())).toBeTypeOf("string");
+				expect(await adapter.count({ model: issuedCredentialModel })).toBe(1);
+				expect(await adapter.count({ model: "oidc4vciCredentialSpend" })).toBe(
+					1,
 				);
-				expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
 				clock = deadline - 1_000;
-				const retry = await request.issue();
-				expect(retry.status, await retry.clone().text()).toBe(200);
+				expect((await request.issue()).status).toBe(400);
 			},
 		);
 

@@ -53,6 +53,19 @@ describe("haip - plugin setup", () => {
 		);
 	});
 
+	it("requires an issuance scope on each credential configuration", async () => {
+		await expect(
+			createHaipServer({
+				oidc4vci: {
+					credentialConfigurations: [
+						{ id: "scoped", vct: "urn:example:scoped", scope: "profile" },
+						{ id: "missing", vct: "urn:example:missing" },
+					],
+				},
+			}),
+		).rejects.toThrow("credential configuration missing requires a scope");
+	});
+
 	it("requires trusted issuers for wallet attestation", () => {
 		expect(() => haip({ walletAttestation: { trustedIssuers: [] } })).toThrow(
 			"trusted issuer",

@@ -1,14 +1,9 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { parseAccessTokenAuthorization } from "@better-auth/core/oauth2";
-import { AUTHORIZATION_CODE_GRANT_CLAIM } from "@better-auth/oauth-provider/internal";
-import * as z from "zod";
 import type { CredentialApprovalValue, IssuanceApproval } from "../approval";
 import { findIssuanceApproval, parseApproval } from "../approval";
-import {
-	DEFAULT_SD_DISCLOSURES,
-	PROTECTED_CREDENTIAL_CLAIMS,
-	VERIFICATION_TYPES,
-} from "../constants";
+import { findApprovedConfiguration } from "../authorization-grant";
+import { CREDENTIAL_GRANT_CLAIM, VERIFICATION_TYPES } from "../constants";
 import {
 	throwBearerTokenError,
 	throwOidc4vciCredentialError,
@@ -19,7 +14,6 @@ import type {
 	Oidc4vciOptions,
 	RequestedClaim,
 } from "../types";
-import { resolveRequestedClaims } from "./claims";
 import { hashCredentialAccessToken, hashIssuerToken } from "./token";
 
 function rejectCredentialConfiguration(): never {
@@ -42,15 +36,7 @@ type CredentialAuthorizationDetail = {
 	type: "openid_credential";
 	credential_configuration_id?: unknown;
 	credential_identifiers?: unknown;
-	claims?: unknown;
 };
-
-const claimSelection = z.array(
-	z.object({
-		path: z.tuple([z.string().min(1)]),
-		mandatory: z.boolean().optional(),
-	}),
-);
 
 function getCredentialDetails(payload: Record<string, unknown>) {
 	return Array.isArray(payload.authorization_details)
@@ -77,43 +63,6 @@ function requireConfiguration(options: Oidc4vciOptions, id: string) {
 	return cfg;
 }
 
-function authorizationCodeSelection(
-	cfg: CredentialConfiguration,
-	details: CredentialAuthorizationDetail[],
-	payload: Record<string, unknown>,
-) {
-	const defaults = () =>
-		resolveRequestedClaims(
-			(cfg.sdJwt?.disclosures ?? DEFAULT_SD_DISCLOSURES).map((name) => ({
-				path: [name],
-			})),
-		);
-	if (!details.length) {
-		const scopes =
-			typeof payload.scope === "string" ? payload.scope.split(" ") : [];
-		if (!cfg.scope || !scopes.includes(cfg.scope))
-			rejectCredentialConfiguration();
-		return defaults();
-	}
-
-	const matching = details.filter(
-		(detail) => detail.credential_configuration_id === cfg.id,
-	);
-	if (matching.length !== 1) rejectCredentialConfiguration();
-	const selection = claimSelection.safeParse(matching[0]?.claims ?? []);
-	if (
-		!selection.success ||
-		selection.data.some(
-			({ path, mandatory }) =>
-				!mandatory && PROTECTED_CREDENTIAL_CLAIMS.has(path[0]),
-		)
-	)
-		rejectCredentialConfiguration();
-	return selection.data.length
-		? resolveRequestedClaims(selection.data)
-		: defaults();
-}
-
 /** Authorizes a request using only provider-owned grant state. */
 export async function authorizeCredentialGrant(
 	ctx: GenericEndpointContext,
@@ -124,22 +73,49 @@ export async function authorizeCredentialGrant(
 	request: { configurationId?: string; identifier?: string },
 	reject: () => never,
 ): Promise<AuthorizedCredentialGrant> {
-	const details = getCredentialDetails(tokenPayload);
-	const grantId = tokenPayload[AUTHORIZATION_CODE_GRANT_CLAIM];
-	if (typeof grantId === "string" && grantId) {
-		if (request.identifier || !request.configurationId) reject();
-		const cfg = requireConfiguration(options, request.configurationId);
+	const reference = tokenPayload[CREDENTIAL_GRANT_CLAIM];
+	if (typeof reference !== "string") {
+		throwBearerTokenError({
+			status: "FORBIDDEN",
+			error: "insufficient_scope",
+			errorDescription:
+				"access token has no credential grant reference; re-authorize to issue a credential",
+		});
+	}
+	const codePrefix = "authorization_code:";
+	if (reference.startsWith(codePrefix)) {
+		const approved = await withCredentialStorage(() =>
+			findApprovedConfiguration(
+				ctx.context.adapter,
+				reference.slice(codePrefix.length),
+				userId,
+				clientId,
+				request,
+			),
+		);
+		if (!approved && request.identifier) reject();
+		const scopes =
+			typeof tokenPayload.scope === "string"
+				? tokenPayload.scope.split(" ")
+				: [];
+		if (!approved || !scopes.includes(approved.scope))
+			rejectCredentialConfiguration();
 		return {
-			cfg,
-			reference: `authorization_code:${grantId}`,
-			requestedClaims: authorizationCodeSelection(cfg, details, tokenPayload),
+			cfg: requireConfiguration(options, approved.id),
+			reference,
+			requestedClaims: approved.requestedClaims,
 		};
 	}
+	const details = getCredentialDetails(tokenPayload);
 	const detail = details[0];
 	const handles = detail?.credential_identifiers;
 	const handle =
 		Array.isArray(handles) && handles.length === 1 ? handles[0] : null;
-	if (details.length !== 1 || typeof handle !== "string") {
+	if (
+		details.length !== 1 ||
+		typeof handle !== "string" ||
+		reference !== `pre_authorized_code:${handle}`
+	) {
 		rejectCredentialConfiguration();
 	}
 	if (

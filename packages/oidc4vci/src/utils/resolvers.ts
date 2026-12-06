@@ -87,8 +87,10 @@ export function resolveAuthorizationServers(options: Oidc4vciOptions) {
 	return undefined;
 }
 
-function stripTrailingSlash(value: string) {
-	return value.replace(/\/+$/, "");
+export function stripTrailingSlash(value: string) {
+	let end = value.length;
+	while (end > 0 && value[end - 1] === "/") end--;
+	return value.slice(0, end);
 }
 
 function resolveIssuerBaseURL(
@@ -104,6 +106,17 @@ export function resolveCredentialEndpoint(
 	options: Oidc4vciOptions,
 ) {
 	return `${resolveIssuerBaseURL(ctx, options)}/oidc4vci/credential`;
+}
+
+export function resolveCredentialAudience(
+	ctx: { context: { baseURL: string } },
+	options: Oidc4vciOptions,
+) {
+	return (
+		options.accessTokenAudience ??
+		options.credentialAudience ??
+		resolveCredentialEndpoint(ctx, options)
+	);
 }
 
 export function resolveNonceEndpoint(

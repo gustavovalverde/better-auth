@@ -7,11 +7,7 @@ import type { JwtOptions } from "better-auth/plugins/jwt";
 import type { User } from "better-auth/types";
 import type { JWK } from "jose";
 import type { IssuanceApproval } from "./approval";
-import {
-	commitIssuanceApprovals,
-	isLiveApproval,
-	restorePublicationApprovals,
-} from "./approval";
+import { commitIssuanceApprovals, isLiveApproval } from "./approval";
 import { readCredentialClock } from "./clock";
 import { credentialIssuanceContext } from "./constants";
 import { throwOidc4vciCredentialError, withCredentialStorage } from "./error";
@@ -245,78 +241,58 @@ export async function issueCredential(
 			hash.digest(input.grantReference),
 			hash.digest(cfg.id),
 		]);
-		const { isFresh, spend } = await withCredentialQuotaTransaction(
-			ctx,
-			key,
-			async (adapter) => {
-				const freshness = await assertFutureCredentialExpiry(
-					options,
-					adapter,
-					exp,
-					true,
-				);
-				const now = new Date(freshness.now);
-				const isFresh = () => signingFreshness.isFresh() && freshness.isFresh();
-				if (!isFresh() || publishBy <= now) throw issuancePending;
-				if (input.canPublish && !(await input.canPublish(adapter)))
-					throw issuancePending;
-				const startsAt = new Date(
-					Math.max(freshness.now, signedNotBefore?.getTime() ?? freshness.now),
-				);
-				if (
-					!(await remainingCredentialQuota(
-						adapter,
-						options,
-						scope,
-						startsAt,
-						signedExpiresAt,
-					))
-				) {
-					denyCredentialQuota();
-				}
-				const published = await adapter.updateMany({
-					model: ISSUED_CREDENTIAL_MODEL,
-					where: [...liveCredentialReservation(entry.id, PREPARED_STATUS, now)],
-					update: {
-						status: 0,
-						quotaReservationExpiresAt: null,
-						signedNotBefore,
-						signedExpiresAt,
-					},
-				});
-				if (published !== 1 || !isFresh()) throw issuancePending;
-				await commitIssuanceApprovals(adapter, approvals, now);
-				if (!isFresh()) throw issuancePending;
-				const spend = await recordCredentialSpend(adapter, {
-					grantReference,
-					credentialConfigurationId,
-				});
-				if (!isFresh()) throw issuancePending;
-				return { isFresh, spend };
-			},
-		);
-		try {
-			await assertFutureCredentialExpiry(
+		await withCredentialQuotaTransaction(ctx, key, async (adapter) => {
+			const freshness = await assertFutureCredentialExpiry(
 				options,
-				ctx.context.adapter,
+				adapter,
 				exp,
 				true,
 			);
-			if (!isFresh()) throw issuancePending;
-		} catch (error) {
-			await withCredentialQuotaTransaction(ctx, key, async (adapter) => {
-				await adapter.deleteMany({
-					model: ISSUED_CREDENTIAL_MODEL,
-					where: [{ field: "id", value: entry.id }],
-				});
-				await restorePublicationApprovals(adapter, approvals);
-				await adapter.deleteMany({
-					model: CREDENTIAL_SPEND_MODEL,
-					where: [{ field: "id", value: spend.id }],
-				});
+			const now = new Date(freshness.now);
+			const isFresh = () => signingFreshness.isFresh() && freshness.isFresh();
+			if (!isFresh() || publishBy <= now) throw issuancePending;
+			if (input.canPublish && !(await input.canPublish(adapter)))
+				throw issuancePending;
+			const startsAt = new Date(
+				Math.max(freshness.now, signedNotBefore?.getTime() ?? freshness.now),
+			);
+			if (
+				!(await remainingCredentialQuota(
+					adapter,
+					options,
+					scope,
+					startsAt,
+					signedExpiresAt,
+				))
+			) {
+				denyCredentialQuota();
+			}
+			const published = await adapter.updateMany({
+				model: ISSUED_CREDENTIAL_MODEL,
+				where: [...liveCredentialReservation(entry.id, PREPARED_STATUS, now)],
+				update: {
+					status: 0,
+					quotaReservationExpiresAt: null,
+					signedNotBefore,
+					signedExpiresAt,
+				},
 			});
-			throw error;
-		}
+			if (published !== 1 || !isFresh()) throw issuancePending;
+			await commitIssuanceApprovals(adapter, approvals, now);
+			if (!isFresh()) throw issuancePending;
+			await recordCredentialSpend(adapter, {
+				grantReference,
+				credentialConfigurationId,
+			});
+			const completion = await assertFutureCredentialExpiry(
+				options,
+				adapter,
+				exp,
+				true,
+			);
+			if (!isFresh() || completion.now >= publishBy.getTime())
+				throw issuancePending;
+		});
 		return credential;
 	} catch (error) {
 		try {
@@ -356,7 +332,6 @@ async function recordCredentialSpend(
 			data,
 		});
 		if (!spend) throw new Error("could not record the credential grant spend");
-		return spend;
 	} catch (error) {
 		if (!isUniqueViolation(error)) throw error;
 		throwOidc4vciCredentialError(

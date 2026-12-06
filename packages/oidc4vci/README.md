@@ -63,13 +63,13 @@ To revalidate the evidence used for the claims, import `credentialIssuanceContex
 
 The issuer calls `resolveCredentialExpiry` after allocating the status entry and before signing, including when completing a deferred request. The callback also receives the entry's `statusListId` and `statusListIndex`. If the evidence has been revoked, return a date at or before the current time. The endpoint returns `credential_request_denied` and removes the unsigned status entry.
 
-When you run multiple issuer instances, set `credentialClock` to read database time through the adapter it receives. It supplies approval expiry checks, quota checks, and credential timing. If a clock reading or a storage delay leaves freshness uncertain, a deferred poll can retry the same transaction. An immediate request returns a transaction to poll when `deferredIssuance.shouldDefer` is configured. Otherwise, it returns HTTP 503 with `Retry-After`. A wallet can retry with the same credential identifier and a fresh nonce and proof while the identifier and access token remain valid.
+When you run multiple issuer instances, set `credentialClock` to read database time through the adapter it receives. It supplies approval expiry checks, quota checks, and credential timing. If the final clock check inside the publication transaction leaves freshness uncertain, a deferred poll can retry the same transaction. An immediate request returns a transaction to poll when `deferredIssuance.shouldDefer` is configured. Otherwise, it returns HTTP 503 with `Retry-After`. A wallet can retry with the same credential identifier and a fresh nonce and proof while the identifier and access token remain valid. Publication is final at commit, and a commit or delivery delay can outlast the signed expiry.
 
 The issuer keeps protected claims such as `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, `vct`, and `vct#integrity` in the signed JWT payload whenever they are present. An offer selects top-level claims, and the issuer checks mandatory claims in the final payload. An empty selection uses the configuration’s `sdJwt.disclosures`.
 
 ## Credential grants
 
-Set `scope` on a configuration to issue it through the OAuth authorization-code flow. Allow the scope in the OAuth provider and the wallet client. HAIP 1.0 requires a scope on every advertised configuration. The issuer uses the provider's protected credential authorization details when present. A scope grant uses the configuration's default disclosures.
+Set `scope` on a configuration to issue it through the OAuth authorization-code flow. Allow the scope in the OAuth provider and the wallet client. HAIP requires a scope on every advertised configuration. Wallets can use `openid_credential` authorization details at PAR to select the configuration and top-level claims. The issuer stores the selection at code redemption in `oidc4vciAuthorizationGrant`. A scope-only grant uses the configuration's default disclosures.
 
 A grant can publish one credential per configuration. The issuer writes the status and a unique grant spend in `oidc4vciCredentialSpend` in the same transaction. Refreshing an access token leaves the grant reference unchanged. Spend rows persist after credentials expire.
 
@@ -77,9 +77,9 @@ Redeeming a pre-authorized code stores the token exchange and its credential app
 
 A deferred poll uses an access token from the originating grant. Publication consumes the deferred transaction and any pre-authorized approval alongside the status and spend writes. A failure before commit lets the wallet retry while the approvals and access token remain valid.
 
-The issuer stores codes, grant approvals, and deferred transactions in `oidc4vciApproval` even when you configure secondary storage. The offer URI uses an encrypted copy of the code in `oidc4vciOffer`. Redemption clears that copy and the transaction-code verifier atomically. Retrieving the URI after redemption returns HTTP 410. Migrate any policy that relied on verification delete-before hooks before upgrading, because the hooks no longer see OIDC4VCI approvals. `authorizeCredentialOffer` and `resolveClaims` can enforce policies in their respective stages.
+The issuer stores pre-authorized codes, their approvals, and deferred transactions in `oidc4vciApproval` even when you configure secondary storage. The offer URI uses an encrypted copy of the code in `oidc4vciOffer`. Redemption clears that copy and the transaction-code verifier atomically. Retrieving the URI after redemption returns HTTP 410. Migrate any policy that relied on verification delete-before hooks before upgrading, because the hooks no longer see OIDC4VCI approvals. `authorizeCredentialOffer` and `resolveClaims` can enforce policies in their respective stages.
 
-Complete or discard pending deferred transactions before applying the schema update. Reissue outstanding offers and redeem new grants after the upgrade.
+Complete or discard pending deferred transactions before applying the schema update. Reissue outstanding offers and have wallets re-authorize after the upgrade. Credential issuance refuses access tokens from pre-upgrade grants, including tokens obtained by refreshing those grants.
 
 ## Credential quota
 
