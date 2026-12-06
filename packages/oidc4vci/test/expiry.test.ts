@@ -1,9 +1,9 @@
 import type { BetterAuthOptions } from "@better-auth/core";
-import { getCurrentAdapter } from "@better-auth/core/context";
 import { createLocalJWKSet, jwtVerify } from "jose";
 import { describe, expect, it, vi } from "vitest";
 import type { Oidc4vciOptions } from "../src";
 import { credentialIssuanceContext } from "../src";
+import { PREPARED_STATUS, PROVISIONAL_STATUS } from "../src/status-list";
 import {
 	BASE_URL,
 	CONFIG_ID,
@@ -204,7 +204,7 @@ describe.each(["immediate", "deferred"] as const)(
 			const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
 			const finalRead = Promise.withResolvers<void>();
 			const delayedSample = Promise.withResolvers<number>();
-			const finalReadNumber = 4;
+			const finalReadNumber = 5;
 			let reads = 0;
 			const request = await prepareIssuance({
 				credentialClock() {
@@ -368,7 +368,7 @@ describe.each(["immediate", "deferred"] as const)(
 					vi.spyOn(adapter, "deleteMany").mockImplementation(async (query) => {
 						const result = await deleteMany(query);
 						if (
-							reads === 4 &&
+							reads === 5 &&
 							query.model === "oidc4vciDeferredLease" &&
 							query.where.some(({ field }) => field === "owner")
 						)
@@ -376,17 +376,22 @@ describe.each(["immediate", "deferred"] as const)(
 						return result;
 					});
 				} else {
-					const updateMany = adapter.updateMany.bind(adapter);
-					vi.spyOn(adapter, "updateMany").mockImplementation(async (query) => {
-						const result = await updateMany(query);
-						if (
-							reads === 4 &&
-							query.model === issuedCredentialModel &&
-							"quotaReservationExpiresAt" in query.update
-						)
-							delay();
-						return result;
-					});
+					const transaction = adapter.transaction.bind(adapter);
+					vi.spyOn(adapter, "transaction").mockImplementation((fn) =>
+						transaction((tx) => {
+							const updateMany = tx.updateMany.bind(tx);
+							vi.spyOn(tx, "updateMany").mockImplementation(async (query) => {
+								const result = await updateMany(query);
+								if (
+									query.model === issuedCredentialModel &&
+									query.update.status === PREPARED_STATUS
+								)
+									delay();
+								return result;
+							});
+							return fn(tx);
+						}),
+					);
 				}
 
 				vi.useFakeTimers({ toFake: ["Date", "performance"] });
@@ -415,6 +420,75 @@ describe.each(["immediate", "deferred"] as const)(
 				}
 			},
 		);
+
+		it("rechecks the clock after the last status transaction commits", async () => {
+			const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
+			let clock = deadline - 1_000;
+			const request = await prepareIssuance({
+				credentialClock: () => clock,
+				resolveCredentialExpiry: () => new Date(deadline),
+				maxValidCredentialsPerUser: 1,
+			});
+			const { adapter } = await request.issuer.auth.$context;
+			const transaction = adapter.transaction.bind(adapter);
+			const deleteMany = adapter.deleteMany.bind(adapter);
+			let delayed = false;
+			let cleanupFailed = false;
+			vi.spyOn(adapter, "transaction").mockImplementation(async (fn) => {
+				let committedStatus = false;
+				const result = await transaction((tx) => {
+					const updateMany = tx.updateMany.bind(tx);
+					vi.spyOn(tx, "updateMany").mockImplementation(async (query) => {
+						const updated = await updateMany(query);
+						if (
+							query.model === issuedCredentialModel &&
+							typeof query.update.status === "number" &&
+							query.update.status !== PROVISIONAL_STATUS &&
+							updated === 1
+						)
+							committedStatus = true;
+						return updated;
+					});
+					return fn(tx);
+				});
+				if (!delayed && committedStatus) {
+					delayed = true;
+					clock = deadline;
+					vi.advanceTimersByTime(1_100);
+				}
+				return result;
+			});
+			vi.spyOn(adapter, "deleteMany").mockImplementation((query) => {
+				if (
+					delayed &&
+					!cleanupFailed &&
+					query.model === issuedCredentialModel
+				) {
+					cleanupFailed = true;
+					throw new Error("test storage unavailable during cleanup");
+				}
+				return deleteMany(query);
+			});
+			vi.useFakeTimers({ toFake: ["Date", "performance"] });
+			try {
+				const late = await request.issue();
+				expect(delayed).toBe(true);
+				expect(late.status, await late.clone().text()).toBe(
+					mode === "immediate" ? 503 : 202,
+				);
+				expect(cleanupFailed).toBe(true);
+				expect(
+					await adapter.count({
+						model: issuedCredentialModel,
+						where: [{ field: "status", value: 0 }],
+					}),
+				).toBe(0);
+				clock = deadline - 1_000;
+				expect((await request.issue()).status).toBe(200);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
 
 		it("keeps a late credential unpublished when status cleanup fails", async () => {
 			const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
@@ -510,6 +584,47 @@ describe.each(["immediate", "deferred"] as const)(
 				}
 			});
 
+			it.each(["database", "cache"] as const)(
+				"retains a %s approval when the final status transaction rolls back",
+				async (storage) => {
+					const request = await prepareIssuance(
+						{},
+						storage === "cache" ? createSecondaryStorage() : undefined,
+					);
+					const { adapter, internalAdapter } =
+						await request.issuer.auth.$context;
+					const consume = vi.spyOn(internalAdapter, "consumeVerificationValue");
+					const transaction = adapter.transaction.bind(adapter);
+					const failed = vi.fn();
+					vi.spyOn(adapter, "transaction").mockImplementation((fn) =>
+						transaction((tx) => {
+							const updateMany = tx.updateMany.bind(tx);
+							vi.spyOn(tx, "updateMany").mockImplementation(async (query) => {
+								const updated = await updateMany(query);
+								if (
+									query.model === issuedCredentialModel &&
+									typeof query.update.status === "number" &&
+									query.update.status !== PROVISIONAL_STATUS &&
+									!failed.mock.calls.length
+								) {
+									failed();
+									throw new Error("test status transaction rolled back");
+								}
+								return updated;
+							});
+							return fn(tx);
+						}),
+					);
+
+					const refused = await request.issue();
+					expect(refused.status).toBe(500);
+					expect(failed).toHaveBeenCalledOnce();
+					expect(consume).not.toHaveBeenCalled();
+					const retry = await request.issue();
+					expect(retry.status, await retry.clone().text()).toBe(200);
+				},
+			);
+
 			it.each(["returns null", "throws"] as const)(
 				"returns a JSON server error and leaves the transaction when consume %s",
 				async (failure) => {
@@ -534,47 +649,29 @@ describe.each(["immediate", "deferred"] as const)(
 				},
 			);
 
-			it.each([
-				"transactional database",
-				"non-transactional database",
-				"cache-only verification",
-			] as const)(
-				"handles status write failure after consume with %s",
+			it.each(["database", "cache"] as const)(
+				"restores a %s approval when publication fails after consume",
 				async (storage) => {
 					const request = await prepareIssuance(
 						{},
-						storage === "cache-only verification"
-							? createSecondaryStorage()
-							: undefined,
+						storage === "cache" ? createSecondaryStorage() : undefined,
 					);
 					const { adapter, internalAdapter } =
 						await request.issuer.auth.$context;
-					if (storage === "non-transactional database") {
-						vi.spyOn(adapter, "transaction").mockImplementation((fn) =>
-							fn(adapter),
-						);
-					}
-					const consume =
-						internalAdapter.consumeVerificationValue.bind(internalAdapter);
+					const consume = vi.spyOn(internalAdapter, "consumeVerificationValue");
+					const write = adapter.updateMany.bind(adapter);
 					let failedWrite = false;
-					vi.spyOn(
-						internalAdapter,
-						"consumeVerificationValue",
-					).mockImplementationOnce(async (identifier) => {
-						const consumed = await consume(identifier);
-						expect(consumed).not.toBeNull();
-						const txAdapter = await getCurrentAdapter(adapter);
-						const updateMany = txAdapter.updateMany.bind(txAdapter);
-						vi.spyOn(txAdapter, "updateMany").mockImplementation(
-							async (query) => {
-								if (!failedWrite && query.model === issuedCredentialModel) {
-									failedWrite = true;
-									throw new Error("test status write failed");
-								}
-								return updateMany(query);
-							},
-						);
-						return consumed;
+					vi.spyOn(adapter, "updateMany").mockImplementation(async (query) => {
+						if (
+							!failedWrite &&
+							query.model === issuedCredentialModel &&
+							query.update.status === 0
+						) {
+							failedWrite = true;
+							expect(consume).toHaveBeenCalledOnce();
+							throw new Error("test publication failed");
+						}
+						return write(query);
 					});
 
 					const refused = await request.issue();
@@ -583,15 +680,8 @@ describe.each(["immediate", "deferred"] as const)(
 					expect(failedWrite).toBe(true);
 					expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
 					const retry = await request.issue();
-					if (storage === "transactional database") {
-						expect(retry.status).toBe(200);
-						expect(readCredential(await retry.json())).toBeTypeOf("string");
-					} else {
-						expect(retry.status).toBe(400);
-						expect(await retry.json()).toMatchObject({
-							error: "invalid_transaction_id",
-						});
-					}
+					expect(retry.status).toBe(200);
+					expect(readCredential(await retry.json())).toBeTypeOf("string");
 				},
 			);
 
@@ -763,7 +853,7 @@ describe.each(["immediate", "deferred"] as const)(
 );
 
 /** @see https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1.4 */
-it("rolls back a late immediate status write when a demotion would fail", async () => {
+it("rolls back a provisional status write when it crosses the signed deadline", async () => {
 	const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
 	let reads = 0;
 	const issuer = await createIssuer({
@@ -775,34 +865,24 @@ it("rolls back a late immediate status write when a demotion would fail", async 
 	});
 	const { tokens } = await issuer.issueAccessToken();
 	const { adapter } = await issuer.auth.$context;
-	const demote = vi.fn(() => {
-		throw new Error("test status demotion failed");
-	});
-	let promotions = 0;
-	const interceptStatusWrites = (
-		target: Pick<typeof adapter, "updateMany">,
-	) => {
-		const updateMany = target.updateMany.bind(target);
-		vi.spyOn(target, "updateMany").mockImplementation(async (query) => {
-			if (
-				query.model !== issuedCredentialModel ||
-				query.update.status === undefined
-			) {
-				return updateMany(query);
-			}
-			if (query.update.status !== 0) return demote();
-			const updated = await updateMany(query);
-			promotions++;
-			vi.advanceTimersByTime(10);
-			return updated;
-		});
-	};
-	interceptStatusWrites(adapter);
+	const publication = vi.spyOn(adapter, "updateMany");
+	const staged = vi.fn();
 	const transaction = adapter.transaction.bind(adapter);
 	vi.spyOn(adapter, "transaction").mockImplementation((callback) =>
-		transaction(async (txAdapter) => {
-			interceptStatusWrites(txAdapter);
-			return callback(txAdapter);
+		transaction((tx) => {
+			const updateMany = tx.updateMany.bind(tx);
+			vi.spyOn(tx, "updateMany").mockImplementation(async (query) => {
+				const updated = await updateMany(query);
+				if (
+					query.model === issuedCredentialModel &&
+					query.update.status === PREPARED_STATUS
+				) {
+					staged();
+					vi.advanceTimersByTime(10);
+				}
+				return updated;
+			});
+			return callback(tx);
 		}),
 	);
 	const issue = async () => {
@@ -818,12 +898,12 @@ it("rolls back a late immediate status write when a demotion would fail", async 
 	vi.useFakeTimers({ toFake: ["Date", "performance"] });
 	try {
 		const refused = await issue();
-		expect(promotions).toBe(1);
+		expect(staged).toHaveBeenCalledOnce();
 		expect(refused.status).toBe(503);
 		expect(refused.headers.get("retry-after")).toBe("1");
 		expect(await refused.json()).toMatchObject({ error: "server_error" });
 		expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
-		expect(demote).not.toHaveBeenCalled();
+		expect(publication).not.toHaveBeenCalled();
 		expect((await issue()).status).toBe(200);
 	} finally {
 		vi.useRealTimers();

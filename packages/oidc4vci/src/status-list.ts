@@ -18,6 +18,9 @@ import {
 export const ISSUED_CREDENTIAL_MODEL = "oidc4vciIssuedCredential";
 const ENTRY_PAGE_SIZE = 1000;
 export const PROVISIONAL_STATUS = -1;
+export const UNCLAIMED_STATUS = -2;
+export const PREPARED_STATUS = -3;
+export const QUOTA_RESERVATION_MS = 60_000;
 
 type StatusEntry = { statusListIndex: number; status: number };
 
@@ -105,17 +108,26 @@ export async function createStatusListEntry(
 	const { listId, size } = resolveStatusListOptions(options);
 	const create = async (statusListId: string, index: number) => {
 		try {
+			const createdAt = new Date();
 			return await ctx.context.adapter.create<
 				Record<string, unknown>,
-				{ id: string; statusListId: string; statusListIndex: number }
+				{
+					id: string;
+					statusListId: string;
+					statusListIndex: number;
+					quotaReservationExpiresAt: Date;
+				}
 			>({
 				model: ISSUED_CREDENTIAL_MODEL,
 				data: {
 					...data,
 					statusListId,
 					statusListIndex: index,
-					status: PROVISIONAL_STATUS,
-					createdAt: new Date(),
+					status: UNCLAIMED_STATUS,
+					createdAt,
+					quotaReservationExpiresAt: new Date(
+						createdAt.getTime() + QUOTA_RESERVATION_MS,
+					),
 				},
 			});
 		} catch (error) {

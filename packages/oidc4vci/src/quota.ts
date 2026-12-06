@@ -1,13 +1,22 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
+import type {
+	DBAdapter,
+	DBTransactionAdapter,
+} from "@better-auth/core/db/adapter";
+import { createHash } from "@better-auth/utils/hash";
 import { APIError, isAPIError } from "better-auth/api";
 import { DEFAULT_MAX_VALID_CREDENTIALS_PER_USER } from "./constants";
 import { throwOidc4vciCredentialError, withCredentialStorage } from "./error";
-import { ISSUED_CREDENTIAL_MODEL, PROVISIONAL_STATUS } from "./status-list";
+import {
+	ISSUED_CREDENTIAL_MODEL,
+	PREPARED_STATUS,
+	PROVISIONAL_STATUS,
+	UNCLAIMED_STATUS,
+} from "./status-list";
 import type { Oidc4vciOptions } from "./types";
 
-const QUOTA_RESERVATION_MS = 60_000;
 const QUOTA_MODEL = "oidc4vciCredentialQuota";
+const transactionChecks = new WeakMap<DBAdapter, Promise<boolean>>();
 const QUOTA_EXCEEDED =
 	"the user already holds the maximum number of valid credentials of this configuration";
 
@@ -24,6 +33,62 @@ function quotaWhere(scope: CredentialQuotaScope) {
 			value: scope.credentialConfigurationId,
 		},
 	];
+}
+
+async function quotaKey(scope: CredentialQuotaScope) {
+	return {
+		userId: scope.userId,
+		// Keep the physical column so existing stores can switch keys without a migration.
+		credentialConfigurationId: `sha256:${await createHash("SHA-256", "hex").digest(scope.credentialConfigurationId)}`,
+	};
+}
+
+async function supportsQuotaRollback(adapter: DBAdapter, userId: string) {
+	const probe = {
+		userId,
+		credentialConfigurationId: `probe:${crypto.randomUUID()}`,
+	};
+	const rollback = Symbol("credential quota rollback probe");
+	let callback: Promise<never> | undefined;
+	let rolledBack = false;
+	try {
+		await adapter.transaction((current) => {
+			callback = (async () => {
+				await Promise.resolve();
+				await current.create({
+					model: QUOTA_MODEL,
+					data: { ...probe, revision: crypto.randomUUID() },
+				});
+				await lockCredentialQuota(current, probe);
+				throw rollback;
+			})();
+			// Some drivers return before the asynchronous callback settles.
+			void callback.catch(() => {});
+			return callback;
+		});
+	} catch (error) {
+		if (error !== rollback) throw error;
+		rolledBack = true;
+	}
+	await callback?.catch((error: unknown) => {
+		if (error !== rollback) throw error;
+	});
+	const where = quotaWhere(probe);
+	if (await adapter.findOne({ model: QUOTA_MODEL, where })) {
+		await adapter.deleteMany({ model: QUOTA_MODEL, where });
+		return false;
+	}
+	return rolledBack;
+}
+
+export async function deleteUserCredentialQuotas(
+	adapter: DBTransactionAdapter,
+	userId: string,
+) {
+	await adapter.deleteMany({
+		model: QUOTA_MODEL,
+		where: [{ field: "userId", value: userId }],
+	});
 }
 
 export function credentialLifetimeSeconds(options: Oidc4vciOptions) {
@@ -67,20 +132,43 @@ export async function ensureCredentialQuota(
 		});
 	}
 
+	const key = await quotaKey(scope);
+	const rollbackSupported = await withCredentialStorage(async () => {
+		let check = transactionChecks.get(adapter);
+		if (!check) {
+			check = supportsQuotaRollback(adapter, scope.userId);
+			transactionChecks.set(adapter, check);
+		}
+		try {
+			return await check;
+		} catch (error) {
+			transactionChecks.delete(adapter);
+			throw error;
+		}
+	});
+	if (!rollbackSupported) {
+		throw new APIError("INTERNAL_SERVER_ERROR", {
+			error: "server_error",
+			error_description:
+				"credential quotas require an adapter that can rollback an asynchronous transaction callback",
+		});
+	}
+
 	await withCredentialStorage(async () => {
 		const find = () =>
-			adapter.findOne({ model: QUOTA_MODEL, where: quotaWhere(scope) });
+			adapter.findOne({ model: QUOTA_MODEL, where: quotaWhere(key) });
 		if (await find()) return;
 		try {
 			await adapter.create({
 				model: QUOTA_MODEL,
-				data: { ...scope, revision: crypto.randomUUID() },
+				data: { ...key, revision: crypto.randomUUID() },
 			});
 		} catch (error) {
 			// A concurrent issuer may have inserted the unique scope row.
 			if (!(await find())) throw error;
 		}
 	});
+	return key;
 }
 
 async function lockCredentialQuota(
@@ -138,6 +226,28 @@ export async function claimCredentialQuota(
 		now.getTime() - credentialLifetimeSeconds(options) * 1000,
 	);
 	const where = quotaWhere(scope);
+	// Fence expired owners before counting. Publication may atomically move a
+	// prepared row to valid, so reservations must be counted before valid rows.
+	await adapter.deleteMany({
+		model: ISSUED_CREDENTIAL_MODEL,
+		where: [
+			...where,
+			{ field: "status", operator: "lt", value: 0 },
+			{ field: "quotaReservationExpiresAt", operator: "lte", value: now },
+		],
+	});
+	const reserved = await adapter.count({
+		model: ISSUED_CREDENTIAL_MODEL,
+		where: [
+			...where,
+			{
+				field: "status",
+				operator: "in",
+				value: [PROVISIONAL_STATUS, PREPARED_STATUS],
+			},
+			{ field: "quotaReservationExpiresAt", operator: "gt", value: now },
+		],
+	});
 	const valid = await adapter.count({
 		model: ISSUED_CREDENTIAL_MODEL,
 		where: [
@@ -147,33 +257,18 @@ export async function claimCredentialQuota(
 		],
 	});
 	if (valid >= max) return "full";
-
-	const reserved = await adapter.count({
-		model: ISSUED_CREDENTIAL_MODEL,
-		where: [
-			...where,
-			{ field: "status", value: PROVISIONAL_STATUS },
-			{ field: "quotaReservationExpiresAt", operator: "gt", value: now },
-		],
-	});
-	if (valid + reserved >= max) return "reserved";
-
-	// Fence an expired owner before reusing its place, even if its clock lags.
-	await adapter.deleteMany({
-		model: ISSUED_CREDENTIAL_MODEL,
-		where: [
-			...where,
-			{ field: "status", value: PROVISIONAL_STATUS },
-			{ field: "quotaReservationExpiresAt", operator: "lte", value: now },
-		],
-	});
-	return "available";
+	return valid + reserved >= max ? "reserved" : "available";
 }
 
-export function ownedCredentialReservation(id: string) {
+export function liveCredentialReservation(
+	id: string,
+	status: number,
+	now = new Date(),
+) {
 	return [
 		{ field: "id", value: id },
-		{ field: "status", value: PROVISIONAL_STATUS },
+		{ field: "status", value: status },
+		{ field: "quotaReservationExpiresAt", operator: "gt", value: now },
 	] as const;
 }
 
@@ -181,21 +276,19 @@ export async function reserveCredentialQuota(
 	ctx: GenericEndpointContext,
 	options: Oidc4vciOptions,
 	scope: CredentialQuotaScope,
+	key: CredentialQuotaScope,
 	id: string,
 ) {
-	return withCredentialQuotaTransaction(ctx, scope, async (adapter) => {
+	return withCredentialQuotaTransaction(ctx, key, async (adapter) => {
 		const now = new Date();
 		const available = await claimCredentialQuota(adapter, options, scope, now);
 		if (available !== "available") return available;
 
-		const expiresAt = new Date(now.getTime() + QUOTA_RESERVATION_MS);
 		const updated = await adapter.updateMany({
 			model: ISSUED_CREDENTIAL_MODEL,
-			where: [...ownedCredentialReservation(id)],
-			update: { quotaReservationExpiresAt: expiresAt },
+			where: [...liveCredentialReservation(id, UNCLAIMED_STATUS, now)],
+			update: { status: PROVISIONAL_STATUS },
 		});
-		if (updated !== 1)
-			throw new Error("could not reserve the credential quota");
-		return expiresAt;
+		return updated === 1 ? "available" : "expired";
 	});
 }

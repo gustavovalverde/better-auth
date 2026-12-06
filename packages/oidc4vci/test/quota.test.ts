@@ -245,6 +245,42 @@ for (const { name, enabled } of quotaDatabases) {
 			}
 		});
 
+		it("accepts previously supported long configuration identifiers", async () => {
+			const configurationId = "identity_" + "x".repeat(300);
+			const { issuer } = await startIssuer(name, {
+				credentialConfigurations: [
+					{ id: configurationId, vct: "urn:example:long-id" },
+				],
+			});
+			const { tokens } = await issuer.issueAccessToken({
+				offer: { credential_configuration_id: configurationId },
+			});
+			const identifier =
+				tokens.authorization_details?.[0]?.credential_identifiers?.[0];
+			expect(identifier).toBeTypeOf("string");
+			const issued = await (
+				await prepareRequest(issuer, tokens.access_token, identifier)
+			)();
+			expect(issued.status, await issued.clone().text()).toBe(200);
+		});
+
+		it("removes the quota guard when Better Auth deletes the user", async () => {
+			const { issuer, adapter } = await startIssuer(name);
+			const { tokens, user } = await issuer.issueAccessToken();
+			const issued = await (
+				await prepareRequest(issuer, tokens.access_token)
+			)();
+			expect(issued.status).toBe(200);
+			const model = "oidc4vciCredentialQuota";
+			const where = [{ field: "userId", value: user.id }];
+			expect(await adapter.count({ model, where })).toBe(1);
+
+			const { internalAdapter } = await issuer.auth.$context;
+			await internalAdapter.deleteUser(user.id);
+			expect(await internalAdapter.findUserById(user.id)).toBeNull();
+			expect(await adapter.count({ model, where })).toBe(0);
+		});
+
 		it("counts existing valid credentials and guards status restoration", async () => {
 			const { issuer, adapter } = await startIssuer(name);
 			const { tokens, user, headers } = await issuer.issueAccessToken();
@@ -342,6 +378,59 @@ for (const { name, enabled } of quotaDatabases) {
 		});
 	});
 }
+
+it("rejects an adapter that commits writes from a rejected transaction callback", async () => {
+	const issuer = await createIssuer();
+	const { tokens } = await issuer.issueAccessToken();
+	const { adapter } = await issuer.auth.$context;
+	vi.spyOn(adapter, "transaction").mockImplementation((callback) =>
+		callback(adapter),
+	);
+
+	const refused = await (await prepareRequest(issuer, tokens.access_token))();
+	expect(refused.status).toBe(500);
+	expect(await refused.json()).toMatchObject({
+		error: "server_error",
+		error_description: expect.stringContaining("rollback"),
+	});
+	expect(await adapter.count({ model })).toBe(0);
+});
+
+it("gives a newly inserted provisional entry a maintenance deadline before claim", async () => {
+	const issuer = await createIssuer();
+	const { tokens } = await issuer.issueAccessToken();
+	const { adapter } = await issuer.auth.$context;
+	const inserted = Promise.withResolvers<void>();
+	const proceed = Promise.withResolvers<void>();
+	const create = adapter.create.bind(adapter);
+	vi.spyOn(adapter, "create").mockImplementation(async (query) => {
+		const entry = await create(query);
+		if (query.model === model) {
+			inserted.resolve();
+			await proceed.promise;
+		}
+		return entry;
+	});
+
+	const issuing = (await prepareRequest(issuer, tokens.access_token))();
+	try {
+		await Promise.race([inserted.promise, issuing]);
+		const row = await adapter.findOne<{
+			status: number;
+			quotaReservationExpiresAt?: Date;
+		}>({
+			model,
+			where: [],
+		});
+		expect(row?.status).toBeLessThan(0);
+		expect(row?.quotaReservationExpiresAt?.getTime()).toBeGreaterThan(
+			Date.now(),
+		);
+	} finally {
+		proceed.resolve();
+		await issuing;
+	}
+});
 
 it("reports an adapter whose transactions cannot serialize quota claims", async () => {
 	const issuer = await createIssuer({

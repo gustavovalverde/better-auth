@@ -2,4 +2,6 @@
 "@better-auth/oidc4vci": patch
 ---
 
-Enforce credential quotas across issuer instances, including concurrent issuance and credential restoration. Temporary reservations expire after a failed issuance, and wallets can retry the same credential identifier when another request holds the remaining quota. A delayed completion preserves its approval, including when deferred lease cleanup fails. Apply the updated plugin schema and enable transactions on the issuer's database adapter before upgrading.
+Enforce credential quotas across issuer instances, including concurrent issuance and credential restoration. The quota is active by default with a limit of 100 valid credentials per user and configuration. Temporary reservations expire after a failed issuance, and a delayed completion preserves its approval.
+
+Apply the updated plugin schema before upgrading. Issuance and restoration require a transactional adapter that rolls back asynchronous callbacks. Set `transaction: true` in the Drizzle adapter options and use an asynchronous driver. Drizzle's synchronous `drizzle-orm/bun-sqlite` driver is unsupported.

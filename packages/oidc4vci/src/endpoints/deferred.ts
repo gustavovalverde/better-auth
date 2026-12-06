@@ -342,25 +342,22 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 			};
 			let consumed: Verification | null = null;
 			let leaseReleased = false;
-			const releaseLease = () =>
-				withCredentialStorage(() =>
-					adapter.deleteMany({ model: LEASE_MODEL, where: owned }),
-				);
+			const releaseLease = async () => {
+				try {
+					await adapter.deleteMany({ model: LEASE_MODEL, where: owned });
+					leaseReleased = true;
+				} catch (error) {
+					ctx.context.logger.error(
+						"Could not release the deferred credential lease",
+						error,
+					);
+				}
+			};
 			const restoreApproval = async () => {
 				if (!consumed) return false;
 				if (!(await restoreConsumedVerification(ctx, consumed)))
 					invalidTransaction("invalid or expired transaction_id");
-				if (!cacheOnly && !leaseReleased) {
-					try {
-						await releaseLease();
-						leaseReleased = true;
-					} catch (error) {
-						ctx.context.logger.error(
-							"Could not release the deferred credential lease after restoring approval",
-							error,
-						);
-					}
-				}
+				consumed = null;
 				return true;
 			};
 			try {
@@ -378,84 +375,56 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 					binding: { jwk: value.jwk, extraCnf: value.extraCnf },
 					authorizationDetails,
 					credentialIdentifier: value.credentialIdentifier,
-					completeIssuance: async (isFresh, publishBy, prepare) => {
-						if (!isFresh()) return false;
-						if (cacheOnly) {
-							consumed = await consumeApproval();
-							if (!isFresh()) return false;
-							await prepare();
-							return true;
-						}
-						consumed = await runWithTransaction(
-							adapter,
-							async () => {
-								const txAdapter = await getCurrentAdapter(adapter);
+					prepareCompletion: cacheOnly
+						? undefined
+						: async (txAdapter, publishBy) => {
 								if (!isLive(verification))
 									invalidTransaction("invalid or expired transaction_id");
 								const expiresAt = new Date(verification.expiresAt);
-								// A failed cleanup must still let the next poll take over.
-								const completing = await withCredentialStorage(() =>
-									txAdapter.incrementOne<DeferredLease>({
-										model: LEASE_MODEL,
-										where: [
-											...owned,
-											{ field: "expiresAt", operator: "gt", value: new Date() },
-										],
-										increment: {},
-										set: {
-											takeoverAt: new Date(
-												Math.min(
-													leaseTakeoverAt(Date.now(), expiresAt),
-													publishBy.getTime(),
-												),
+								const completing = await txAdapter.incrementOne<DeferredLease>({
+									model: LEASE_MODEL,
+									where: [
+										...owned,
+										{ field: "expiresAt", operator: "gt", value: new Date() },
+									],
+									increment: {},
+									set: {
+										takeoverAt: new Date(
+											Math.min(
+												leaseTakeoverAt(Date.now(), expiresAt),
+												publishBy.getTime(),
 											),
-										},
-									}),
-								);
-								if (completing?.owner !== owner) {
-									await requireCurrentApproval();
-									const lease = await withCredentialStorage(() =>
-										findLease(txAdapter, verification.id),
-									);
-									if (lease?.owner === owner) {
-										throw new APIError("INTERNAL_SERVER_ERROR", {
-											error: "server_error",
-											error_description:
-												"could not complete the deferred transaction",
-										});
-									}
-									return null;
+										),
+									},
+								});
+								if (completing?.owner === owner) return true;
+								const lease = await findLease(txAdapter, verification.id);
+								if (lease?.owner === owner) {
+									throw new APIError("INTERNAL_SERVER_ERROR", {
+										error: "server_error",
+										error_description:
+											"could not complete the deferred transaction",
+									});
 								}
-								if (!isLive(verification))
-									invalidTransaction("invalid or expired transaction_id");
-								if (!isFresh()) return null;
-								const approval = await consumeApproval();
-								await prepare();
-								return approval;
+								return false;
 							},
-							{
-								onAfterCommitHookError(error) {
-									ctx.context.logger.error(
-										"Deferred credential verification after-commit hook failed",
-										error,
-									);
-								},
-							},
-						);
-						if (!consumed) return false;
-						try {
-							await releaseLease();
-							leaseReleased = true;
-						} catch (error) {
-							ctx.context.logger.error(
-								"Could not release the completed deferred credential lease",
-								error,
-							);
-						}
+					completeIssuance: async (isFresh) => {
+						if (!isFresh()) return false;
+						consumed = cacheOnly
+							? await consumeApproval()
+							: await runWithTransaction(adapter, consumeApproval, {
+									onAfterCommitHookError(error) {
+										ctx.context.logger.error(
+											"Deferred credential verification after-commit hook failed",
+											error,
+										);
+									},
+								});
+						if (!cacheOnly) await releaseLease();
 						return true;
 					},
 				}).catch(async (error: unknown) => {
-					if (!cacheOnly) await restoreApproval();
+					await restoreApproval();
 					throw error;
 				});
 				if (credential !== null && credential !== quotaPending)
@@ -465,7 +434,7 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 			} finally {
 				if (cacheOnly) {
 					inFlight.delete(identifier);
-				} else if (!consumed) {
+				} else if (!leaseReleased) {
 					await releaseLease();
 				}
 			}

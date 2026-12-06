@@ -1,5 +1,4 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { getCurrentAdapter } from "@better-auth/core/context";
 import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
 import { APIError, isAPIError } from "better-auth/api";
 import type { JwtOptions } from "better-auth/plugins/jwt";
@@ -12,11 +11,16 @@ import {
 	denyCredentialQuota,
 	ensureCredentialQuota,
 	isCredentialQuotaDenial,
-	ownedCredentialReservation,
+	liveCredentialReservation,
 	reserveCredentialQuota,
 	withCredentialQuotaTransaction,
 } from "./quota";
-import { createStatusListEntry, ISSUED_CREDENTIAL_MODEL } from "./status-list";
+import {
+	createStatusListEntry,
+	ISSUED_CREDENTIAL_MODEL,
+	PREPARED_STATUS,
+	PROVISIONAL_STATUS,
+} from "./status-list";
 import type {
 	CredentialConfiguration,
 	Oidc4vciCredentialFormat,
@@ -67,11 +71,11 @@ export async function issueCredential(
 		binding: HolderBinding;
 		authorizationDetails: Record<string, unknown>[];
 		credentialIdentifier?: string;
-		completeIssuance?: (
-			isFresh: () => boolean,
+		prepareCompletion?: (
+			adapter: DBTransactionAdapter,
 			publishBy: Date,
-			prepare: () => Promise<void>,
 		) => Promise<boolean>;
+		completeIssuance?: (isFresh: () => boolean) => Promise<boolean>;
 	},
 ): Promise<string | null | typeof quotaPending> {
 	const { cfg, user, binding } = input;
@@ -105,7 +109,7 @@ export async function issueCredential(
 	}
 
 	const scope = { userId: user.id, credentialConfigurationId: cfg.id };
-	await ensureCredentialQuota(ctx, scope);
+	const key = await ensureCredentialQuota(ctx, scope);
 	const format = cfg.format ?? "dc+sd-jwt";
 	const entry = await withCredentialStorage(() =>
 		createStatusListEntry(ctx, options, {
@@ -114,16 +118,21 @@ export async function issueCredential(
 			format,
 		}),
 	);
-	const owned = ownedCredentialReservation(entry.id);
+	const owned = [
+		{ field: "id", value: entry.id },
+		{ field: "status", operator: "lt" as const, value: 0 },
+	];
 	try {
 		const reservation = await reserveCredentialQuota(
 			ctx,
 			options,
 			scope,
+			key,
 			entry.id,
 		);
 		if (reservation === "full") denyCredentialQuota();
 		if (reservation === "reserved") throw quotaPending;
+		if (reservation === "expired") throw issuancePending;
 		const { now } = await readCredentialClock(options);
 		const iat = Math.floor(now / 1000);
 		let exp = iat + credentialLifetimeSeconds(options);
@@ -161,53 +170,52 @@ export async function issueCredential(
 				uri: getStatusListUri(ctx, options, entry.statusListId),
 			},
 		});
-		const { isFresh, remainingTime } = await assertFutureCredentialExpiry(
-			options,
-			exp,
-		);
+		const signingFreshness = await assertFutureCredentialExpiry(options, exp);
 		const publishBy = new Date(
-			Math.min(reservation.getTime(), Date.now() + remainingTime()),
+			Math.min(
+				entry.quotaReservationExpiresAt.getTime(),
+				Date.now() + signingFreshness.remainingTime(),
+			),
 		);
-		const liveReservation = () => [
-			...owned,
-			{
-				field: "quotaReservationExpiresAt",
-				operator: "gt" as const,
-				value: new Date(),
-			},
-		];
-		const prepare = async (adapter: DBTransactionAdapter) => {
-			if (!isFresh() || publishBy <= new Date()) throw issuancePending;
-			// Persist the signed credential's delivery deadline while its status is
-			// still provisional. A delayed commit can then safely be abandoned.
-			await adapter.updateMany({
+		await withCredentialQuotaTransaction(ctx, key, async (adapter) => {
+			if (!signingFreshness.isFresh() || publishBy <= new Date())
+				throw issuancePending;
+			if (
+				input.prepareCompletion &&
+				!(await input.prepareCompletion(adapter, publishBy))
+			) {
+				throw issuancePending;
+			}
+			const updated = await adapter.updateMany({
 				model: ISSUED_CREDENTIAL_MODEL,
-				where: liveReservation(),
-				update: { quotaReservationExpiresAt: publishBy },
+				where: [...liveCredentialReservation(entry.id, PROVISIONAL_STATUS)],
+				update: {
+					status: PREPARED_STATUS,
+					quotaReservationExpiresAt: publishBy,
+				},
 			});
-			if (!isFresh()) throw issuancePending;
-		};
-		if (input.completeIssuance) {
-			const completed = await input.completeIssuance(
-				isFresh,
-				publishBy,
-				async () => prepare(await getCurrentAdapter(ctx.context.adapter)),
-			);
-			if (!completed) throw issuancePending;
-		} else {
-			await withCredentialQuotaTransaction(ctx, scope, prepare);
+			if (updated !== 1 || !signingFreshness.isFresh()) throw issuancePending;
+		});
+
+		// The status transaction deliberately commits a provisional row. Only a
+		// fresh sample taken after that commit can authorize publication.
+		const freshness = await assertFutureCredentialExpiry(options, exp, true);
+		const isFresh = () =>
+			signingFreshness.isFresh() &&
+			freshness.isFresh() &&
+			new Date() < publishBy;
+		if (!isFresh()) throw issuancePending;
+		if (input.completeIssuance && !(await input.completeIssuance(isFresh))) {
+			throw issuancePending;
 		}
 		if (!isFresh()) throw issuancePending;
 
-		await withCredentialQuotaTransaction(ctx, scope, async (adapter) => {
-			if (!isFresh()) throw issuancePending;
-			const updated = await adapter.updateMany({
-				model: ISSUED_CREDENTIAL_MODEL,
-				where: liveReservation(),
-				update: { status: 0, quotaReservationExpiresAt: null },
-			});
-			if (updated !== 1 || !isFresh()) throw issuancePending;
+		const published = await ctx.context.adapter.updateMany({
+			model: ISSUED_CREDENTIAL_MODEL,
+			where: [...liveCredentialReservation(entry.id, PREPARED_STATUS)],
+			update: { status: 0, quotaReservationExpiresAt: null },
 		});
+		if (published !== 1) throw issuancePending;
 		return credential;
 	} catch (error) {
 		try {
@@ -279,10 +287,12 @@ function denyExpiredCredential(): never {
 async function assertFutureCredentialExpiry(
 	options: Oidc4vciOptions,
 	exp: number,
+	retryIfExpired = false,
 ) {
 	const { now, startedAt } = await readCredentialClock(options);
 	const deadline = exp * 1000;
 	if (now >= deadline) {
+		if (retryIfExpired) throw issuancePending;
 		denyExpiredCredential();
 	}
 	// The sample could have been taken at any point in the clock read.

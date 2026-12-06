@@ -17,6 +17,7 @@ import {
 	createPreAuthorizedCodeHandler,
 	PRE_AUTH_GRANT_TYPE,
 } from "./grant-handler";
+import { deleteUserCredentialQuotas } from "./quota";
 import { schema } from "./schema";
 import type { Oidc4vciOptions } from "./types";
 import {
@@ -74,9 +75,19 @@ export function oidc4vci(options: Oidc4vciOptions) {
 			// The pre-authorized_code grant requires oauth-provider. A metadata-only
 			// deployment (no oauth-provider) still serves the issuer well-known
 			// documents, so register the grant only when the provider is present.
-			if (!ctx.getPlugin("oauth-provider")) {
-				return;
-			}
+			const cleanup = {
+				options: {
+					databaseHooks: {
+						user: {
+							delete: {
+								after: (user: { id: string }) =>
+									deleteUserCredentialQuotas(ctx.adapter, user.id),
+							},
+						},
+					},
+				},
+			};
+			if (!ctx.getPlugin("oauth-provider")) return cleanup;
 			const disabledPaths = ctx.options.disabledPaths ?? [];
 			if (
 				!disabledPaths.includes(credential.path) ||
@@ -90,6 +101,7 @@ export function oidc4vci(options: Oidc4vciOptions) {
 					[PRE_AUTH_GRANT_TYPE]: createPreAuthorizedCodeHandler(),
 				},
 			});
+			return cleanup;
 		},
 		endpoints: {
 			/**

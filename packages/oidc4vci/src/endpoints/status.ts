@@ -13,11 +13,7 @@ import {
 	ensureCredentialQuota,
 	withCredentialQuotaTransaction,
 } from "../quota";
-import {
-	buildStatusListJwt,
-	ISSUED_CREDENTIAL_MODEL,
-	PROVISIONAL_STATUS,
-} from "../status-list";
+import { buildStatusListJwt, ISSUED_CREDENTIAL_MODEL } from "../status-list";
 import type { Oidc4vciOptions } from "../types";
 import { resolveStatusListOptions } from "../utils/resolvers";
 
@@ -78,7 +74,7 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 
 			const where = [
 				{ field: "id", value: credentialId },
-				{ field: "status", operator: "ne" as const, value: PROVISIONAL_STATUS },
+				{ field: "status", operator: "gte" as const, value: 0 },
 			];
 			type Adapter = typeof ctx.context.adapter;
 			const findCredential = (adapter: Pick<Adapter, "findOne">) =>
@@ -123,9 +119,9 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 					userId: credential.userId,
 					credentialConfigurationId: credential.credentialConfigurationId,
 				};
-				await ensureCredentialQuota(ctx, scope);
+				const key = await ensureCredentialQuota(ctx, scope);
 				const result = await withCredentialStorage(() =>
-					withCredentialQuotaTransaction(ctx, scope, async (adapter) => {
+					withCredentialQuotaTransaction(ctx, key, async (adapter) => {
 						const current = await findCredential(adapter);
 						if (!current) return "missing";
 						const now = new Date();

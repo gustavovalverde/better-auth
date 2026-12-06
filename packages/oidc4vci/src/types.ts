@@ -211,8 +211,9 @@ export type Oidc4vciOptions = {
 	/**
 	 * Read the issuer's current time in Unix milliseconds. One reading sets
 	 * the credential's `iat` and default `exp`. The plugin reads the clock
-	 * again before and after signing. The last reading also bounds the time
-	 * spent completing issuance, including status writes and lease release.
+	 * again before and after signing, and after the provisional status
+	 * transaction commits. The last reading also bounds the time spent
+	 * consuming a deferred approval and releasing its lease.
 	 * Each reading has a five-second timeout. A thrown error, rejection,
 	 * timeout, or non-finite result aborts issuance with `server_error`.
 	 *
@@ -240,8 +241,9 @@ export type Oidc4vciOptions = {
 	 * valid status or reaches `createdAt + credentialExpiresInSeconds`.
 	 * Restoring a credential within this window also needs a place. If the
 	 * user already holds the maximum, the request returns
-	 * `credential_request_denied`. Requires a transactional database adapter
-	 * that serializes concurrent writes to the same quota row.
+	 * `credential_request_denied`. Active by default. Requires a database
+	 * adapter that rolls back asynchronous transactions and serializes
+	 * concurrent writes to the same quota row.
 	 *
 	 * @default 100
 	 */

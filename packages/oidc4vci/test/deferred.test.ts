@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Oidc4vciOptions } from "../src";
 import { oidc4vci } from "../src";
 import { VERIFICATION_TYPES } from "../src/constants";
+import { PREPARED_STATUS } from "../src/status-list";
 import {
 	BASE_URL,
 	CONFIG_ID,
@@ -425,13 +426,9 @@ it.each(["database", "cache only"] as const)(
 	},
 );
 
-it.each([
-	["database", true],
-	["database and cache", true],
-	["database", false],
-] as const)(
-	"runs delete hooks once per completion and respects a veto using %s (transaction: %s)",
-	async (storage, transactional) => {
+it.each(["database", "database and cache"] as const)(
+	"runs delete hooks once per completion and respects a veto using %s",
+	async (storage) => {
 		const before = vi.fn(async (_value: unknown) => false);
 		const after = vi.fn(async (_value: unknown) => {});
 		const vetoUpdate = vi.fn(async () => false);
@@ -454,9 +451,6 @@ it.each([
 				},
 			},
 		);
-		if (!transactional) {
-			vi.spyOn(adapter, "transaction").mockImplementation((fn) => fn(adapter));
-		}
 		const verifications = await adapter.findMany<{ id: string; value: string }>(
 			{
 				model: "verification",
@@ -668,8 +662,11 @@ it("retains the approved record when the lease release fails after a clock delay
 	vi.useFakeTimers({ toFake: ["Date", "performance"] });
 	try {
 		const refused = await poll();
-		expect(refused.status).toBe(500);
-		expect(await refused.json()).toMatchObject({ error: "server_error" });
+		expect(refused.status).toBe(202);
+		expect(await refused.json()).toMatchObject({
+			transaction_id,
+			error: "issuance_pending",
+		});
 		expect(release).toHaveBeenCalledWith(
 			expect.objectContaining({
 				model: "oidc4vciDeferredLease",
@@ -724,7 +721,7 @@ it.each(["clock read", "status write"] as const)(
 							const updated = await updateMany(query);
 							if (
 								query.model === "oidc4vciIssuedCredential" &&
-								query.update.status === 0
+								query.update.status === PREPARED_STATUS
 							) {
 								statusWrite(query);
 								vi.advanceTimersByTime(10);
@@ -755,7 +752,7 @@ it.each(["clock read", "status write"] as const)(
 				expect(statusWrite).toHaveBeenCalledWith(
 					expect.objectContaining({
 						model: "oidc4vciIssuedCredential",
-						update: expect.objectContaining({ status: 0 }),
+						update: expect.objectContaining({ status: PREPARED_STATUS }),
 					}),
 				);
 			}
