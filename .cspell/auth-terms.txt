@@ -42,4 +42,9 @@ jkt
 reissuance
 TOCTOU
 SSOOIDC
+WSCD
+dcql
 fapi
+haip
+jarm
+sdjwt
