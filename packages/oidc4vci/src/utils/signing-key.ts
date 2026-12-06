@@ -1,26 +1,7 @@
-import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
-import type { AsyncLocalStorage } from "@better-auth/core/async_hooks";
-import type {
-	AuthEndpointContext,
-	RequestStateWeakMap,
-} from "@better-auth/core/context";
-import {
-	getCurrentAdapter,
-	getCurrentAuthContextAsyncLocalStorage,
-	getRequestStateAsyncLocalStorage,
-	runWithAdapter,
-} from "@better-auth/core/context";
-import { env } from "@better-auth/core/env";
-import { BetterAuthError } from "@better-auth/core/error";
-import { isLoopbackHost } from "@better-auth/core/utils/host";
-import {
-	getBaseURL,
-	getOrigin,
-	isDynamicBaseURLConfig,
-	resolveBaseURL,
-} from "better-auth";
-import { APIError, router } from "better-auth/api";
-import { createCookieGetter, getCookies } from "better-auth/cookies";
+import type { GenericEndpointContext } from "@better-auth/core";
+import { getCurrentAdapter } from "@better-auth/core/context";
+import { getLocalJwksSource } from "@better-auth/oauth-provider/internal";
+import { APIError } from "better-auth/api";
 import { symmetricDecrypt } from "better-auth/crypto";
 import type { JWKOptions, JwtOptions } from "better-auth/plugins/jwt";
 import { createJwk } from "better-auth/plugins/jwt";
@@ -203,164 +184,15 @@ export async function resolveLocalSigningKey(
 	};
 }
 
-const dispatchJwks = Symbol("OID4VCI JWKS dispatch");
-
-type JwksAuthContext = AuthContext & {
-	[dispatchJwks]?: (request: Request) => Promise<JSONWebKeySet | undefined>;
-};
-
-export function registerJwksAuthContext(auth: JwksAuthContext) {
-	// Beta.12 keeps the original options in the HTTP handler's closure.
-	// Init sees normalized options before plugin option contributions are merged.
-	const routerOptions = {
-		...auth.options,
-		plugins: auth.options.plugins?.slice(),
-	};
-	// A resolved root URL survives a static-to-dynamic change in an earlier init.
-	const dynamic =
-		!auth.baseURL && isDynamicBaseURLConfig(routerOptions.baseURL);
-	auth[dispatchJwks] = async (request) => {
-		const { signal } = request;
-		const endpointScope: AsyncLocalStorage<AuthEndpointContext | undefined> =
-			await getCurrentAuthContextAsyncLocalStorage();
-		const requestScope: AsyncLocalStorage<RequestStateWeakMap | undefined> =
-			await getRequestStateAsyncLocalStorage();
-		return endpointScope.run(undefined, () =>
-			requestScope.run(undefined, async () => {
-				const resolved = await resolveJwksAuthContext(auth, request, dynamic);
-				signal.throwIfAborted();
-				const { handler } = router(resolved, routerOptions);
-				return runWithAdapter(resolved.adapter, async () => {
-					const { body, status } = await handler(request);
-					if (!body) return;
-					if (signal.aborted || status !== 200) {
-						void body.cancel(signal.reason).catch(() => {});
-						return;
-					}
-					const { readable, writable } = new TransformStream<Uint8Array>();
-					void body.pipeTo(writable, { signal }).catch(() => {});
-					return new Response(readable).json();
-				});
-			}),
-		);
-	};
-}
-
-async function resolveJwksAuthContext(
-	auth: AuthContext,
-	request: Request,
-	dynamic: boolean,
-): Promise<AuthContext> {
-	// Mirror the HTTP Request path in Better Auth beta.12's
-	// src/auth/base.ts and src/context/helpers.ts, which keep the resolver private.
-	const basePath = auth.options.basePath || "/api/auth";
-	const baseURLConfig = auth.options.baseURL;
-	const descriptors = Object.getOwnPropertyDescriptors(auth);
-	const resolved: AuthContext = Object.create(Object.getPrototypeOf(auth), {
-		...descriptors,
-		rateLimit: {
-			value: { ...auth.rateLimit, enabled: false },
-			enumerable: descriptors.rateLimit?.enumerable ?? true,
-			configurable: descriptors.rateLimit?.configurable ?? true,
-			writable: descriptors.rateLimit?.writable ?? true,
-		},
-	});
-	resolved.session = null;
-	resolved.newSession = null;
-	if (dynamic || !baseURLConfig) {
-		const baseURL = resolveBaseURL(
-			baseURLConfig,
-			basePath,
-			request,
-			undefined,
-			auth.options.advanced?.trustedProxyHeaders,
-		);
-		if (!baseURL) {
-			throw new BetterAuthError(
-				dynamic
-					? "Could not resolve base URL from request. Check your allowedHosts config."
-					: "Could not get base URL from request. Please provide a valid base URL.",
-			);
-		}
-		resolved.baseURL = baseURL;
-		resolved.options = {
-			...auth.options,
-			baseURL: getOrigin(baseURL) || undefined,
-		};
-	}
-
-	const trustOptions = dynamic
-		? { ...resolved.options, baseURL: baseURLConfig }
-		: resolved.options;
-	const origins: (string | null | undefined)[] = [];
-	if (isDynamicBaseURLConfig(trustOptions.baseURL)) {
-		const { allowedHosts, fallback, protocol } = trustOptions.baseURL;
-		for (const host of allowedHosts) {
-			if (host.includes("://")) {
-				origins.push(host);
-				continue;
-			}
-			if (!protocol || protocol === "https" || protocol === "auto") {
-				origins.push(`https://${host}`);
-			}
-			if (protocol === "http" || protocol === "auto" || isLoopbackHost(host)) {
-				origins.push(`http://${host}`);
-			}
-		}
-		if (fallback) {
-			try {
-				origins.push(new URL(fallback).origin);
-			} catch {}
-		}
-	} else {
-		const baseURL = getBaseURL(
-			typeof trustOptions.baseURL === "string"
-				? trustOptions.baseURL
-				: undefined,
-			trustOptions.basePath,
-			request,
-		);
-		if (baseURL) origins.push(new URL(baseURL).origin);
-	}
-	if (Array.isArray(trustOptions.trustedOrigins)) {
-		origins.push(...trustOptions.trustedOrigins);
-	}
-	if (typeof trustOptions.trustedOrigins === "function") {
-		origins.push(...(await trustOptions.trustedOrigins(request)));
-	}
-	const envTrustedOrigins = env.BETTER_AUTH_TRUSTED_ORIGINS;
-	if (envTrustedOrigins) origins.push(...envTrustedOrigins.split(","));
-	resolved.trustedOrigins = origins.filter((origin): origin is string =>
-		Boolean(origin),
-	);
-
-	const providers = resolved.options.account?.accountLinking?.trustedProviders;
-	const trustedProviders =
-		typeof providers === "function" ? await providers(request) : providers;
-	resolved.trustedProviders = trustedProviders?.filter(Boolean) ?? [];
-	if (dynamic && auth.options.advanced?.crossSubDomainCookies?.enabled) {
-		resolved.authCookies = getCookies(resolved.options);
-		resolved.createAuthCookie = createCookieGetter(resolved.options);
-	}
-	return resolved;
-}
-
 async function readPublishedJwks(
 	ctx: GenericEndpointContext,
 	options: Oidc4vciOptions,
 	signal: AbortSignal,
 ): Promise<JSONWebKeySet | undefined> {
-	const jwt = ctx.context.getPlugin("jwt")!;
-	if (jwt.options?.jwks?.remoteUrl) {
+	if (ctx.context.getPlugin("jwt")?.options?.jwks?.remoteUrl) {
 		return options.resolvePublishedJwks?.(ctx, signal);
 	}
-
-	const baseURL = ctx.context.baseURL.replace(/\/+$/, "");
-	const request = new Request(`${baseURL}${jwt.endpoints.getJwks.path}`, {
-		signal,
-	});
-	const auth: JwksAuthContext = ctx.context;
-	return auth[dispatchJwks]?.(request);
+	return getLocalJwksSource(ctx.context, ctx.request)?.jwksFetch();
 }
 
 export async function resolvePublishedVerificationKey(

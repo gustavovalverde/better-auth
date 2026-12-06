@@ -211,20 +211,16 @@ const pq = {
 	vct: "urn:example:pq",
 	signingAlgorithm: "ML-DSA-65",
 };
-let hidePublishedKeys = false;
-let hiddenJwksReads = 0;
+let publicJwksReads = 0;
 const local = await createIssuer(
 	[classical, pq],
 	{ jwks: { keyPairConfigs: [{ alg: "ML-DSA-65" }] } },
 	{},
 	[
 		{
-			id: "filter-published-keys",
+			id: "observe-public-jwks",
 			async onRequest(request) {
-				if (hidePublishedKeys && request.url === `${authURL}/jwks`) {
-					hiddenJwksReads++;
-					return { response: Response.json({ keys: [] }) };
-				}
+				if (request.url === `${authURL}/jwks`) publicJwksReads++;
 			},
 		},
 	],
@@ -260,23 +256,14 @@ await jwtVerify(await status.text(), localJwks, {
 const localContext = await local.auth.$context;
 const issuedModel = { model: "oidc4vciIssuedCredential" };
 assert.equal(await localContext.adapter.count(issuedModel), 2);
-hidePublishedKeys = true;
-assert.deepEqual(await (await local.fetch(`${authURL}/jwks`)).json(), {
-	keys: [],
-});
+assert.equal((await local.fetch(`${authURL}/jwks`)).status, 200);
 assert.equal((await local.fetch(`${authURL}/jwks`)).status, 429);
-const unavailable = await requestCredential(local, classical.id);
-assert.equal(unavailable.status, 500);
-assert.equal(
-	(await unavailable.json()).message,
-	"credential signing key is not available in the published JWKS",
-);
-assert.equal(
-	hiddenJwksReads,
-	2,
-	"internal lookups still run publication hooks",
-);
-assert.equal(await localContext.adapter.count(issuedModel), 2);
+await jwtVerify(await issue(local, classical.id), localJwks, {
+	algorithms: ["EdDSA"],
+	issuer: baseURL,
+});
+assert.equal(publicJwksReads, 2);
+assert.equal(await localContext.adapter.count(issuedModel), 3);
 
 const metadataOnly = betterAuth({
 	baseURL,
@@ -404,5 +391,5 @@ await jwtVerify(
 );
 
 console.log(
-	"Loaded 4 packed plugins and verified 4 credentials, including one deferred credential, 1 status list, and 2 default JWTs. Checked the clock, issuance context, publisher hooks, verification delete veto, public JWKS quota, the resolver signal, and metadata-only algorithm discovery.",
+	"Loaded 4 packed plugins and verified 5 credentials, including one deferred credential, 1 status list, and 2 default JWTs. Checked the clock, issuance context, verification delete veto, HTTP JWKS hook and rate-limit isolation, the resolver signal, and metadata-only algorithm discovery.",
 );

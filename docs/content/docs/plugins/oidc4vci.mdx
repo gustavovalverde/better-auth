@@ -7,6 +7,12 @@ description: Configure the quota, clock, and expiry for SD-JWT credentials.
 
 The `@better-auth/oidc4vci` plugin issues SD-JWT verifiable credentials. Use the plugin with the [OAuth Provider](/docs/plugins/oauth-provider) and [JWT](/docs/plugins/jwt) plugins.
 
+## Signing key publication
+
+Before issuing a credential or signing a status list locally, the plugin checks that the selected signing key is in the JWT plugin's key set. It reads the key set in process, passing the current request to a custom JWT key adapter. The check bypasses HTTP routing, including JWKS route hooks and rate limits. Keep the public JWKS URL reachable and serve the same keys to verifiers.
+
+If you set the JWT plugin's `jwks.remoteUrl`, pass the route's JWKS builder as `resolvePublishedJwks`. The plugin checks the key against the set returned by that callback. Lookups time out after five seconds. Pass the callback's optional signal to cancellable work, such as a fetch used by the builder.
+
 ## Credential clock
 
 `credentialClock` <span className="opacity-70">`() => number | Promise<number>`</span>

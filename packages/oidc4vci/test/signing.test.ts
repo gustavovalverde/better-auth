@@ -1,9 +1,4 @@
-import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
-import {
-	defineRequestState,
-	hasRequestState,
-	tryGetCurrentAuthEndpointContext,
-} from "@better-auth/core/context";
+import type { GenericEndpointContext } from "@better-auth/core";
 import { createAuthMiddleware } from "better-auth/api";
 import type { JWKOptions, Jwk, JwtOptions } from "better-auth/plugins/jwt";
 import { generateExportedKeyPair, jwt } from "better-auth/plugins/jwt";
@@ -25,7 +20,6 @@ import {
 	AUTH_BASE_URL,
 	BASE_URL,
 	CONFIG_ID,
-	CREDENTIAL_URL,
 	createIssuer,
 	createJwtProof,
 	readCredential,
@@ -326,28 +320,28 @@ it("refuses an undeclared non-primary local signing algorithm at init", async ()
 	);
 });
 
-it("refuses a local signing key returned only in the credential request context", async () => {
-	const key = await generateExportedKeyPair();
-	const row = {
-		id: "credential-key",
-		alg: "EdDSA" as const,
-		publicKey: JSON.stringify(key.publicWebKey),
-		privateKey: JSON.stringify(key.privateWebKey),
-		createdAt: new Date(),
-	};
+it("refuses a signing key removed from the JWT key set before signing", async () => {
+	const { adapter, rows } = await createEncryptedKeyring();
 	const issuer = await createIssuer({
 		disableOAuthJwt: true,
 		jwt: {
+			adapter,
 			disableSettingJwtHeader: true,
 			jwt: { issuer: BASE_URL },
 			jwks: { disablePrivateKeyEncryption: true, jwksPath: "/issuer-keys" },
-			adapter: {
-				getJwks: async ({ path, request }) => {
-					if (path === "/oidc4vci/credential") return [row];
-					expect(path).toBe("/issuer-keys");
-					expect(request?.method).toBe("GET");
-					return [{ ...row, id: "published-key" }];
-				},
+		},
+		oidc4vci: {
+			async resolveCredentialHeaders({ kid }) {
+				const selected = rows.shift();
+				expect(selected?.id).toBe(kid);
+				const { publicWebKey, privateWebKey } = await generateExportedKeyPair();
+				await adapter.createJwk({
+					alg: "EdDSA",
+					publicKey: JSON.stringify(publicWebKey),
+					privateKey: JSON.stringify(privateWebKey),
+					createdAt: new Date(),
+				});
+				return {};
 			},
 		},
 	});
@@ -360,9 +354,12 @@ it("refuses a local signing key returned only in the credential request context"
 	const published = await issuer.customFetchImpl(
 		`${AUTH_BASE_URL}/issuer-keys`,
 	);
-	expect((await published.json()).keys.map(({ kid }: JWK) => kid)).toEqual([
-		"published-key",
-	]);
+	expect(published.status).toBe(200);
+	expect(await published.json()).toMatchObject({
+		keys: [{ kid: rows[0]!.id }],
+	});
+	const { adapter: db } = await issuer.auth.$context;
+	expect(await db.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
 });
 
 it("refuses to provision a signing key beyond the JWKS row limit", async () => {
@@ -403,45 +400,21 @@ it("refuses to provision a signing key beyond the JWKS row limit", async () => {
 	expect(keys).toEqual([expect.objectContaining(publicWebKey)]);
 });
 
-it("refuses credentials when the built-in JWKS route is disabled", async () => {
-	const issuer = await createIssuer({
-		disabledPaths: ["/jwks"],
-		disableOAuthJwt: true,
-	});
-	const jwks = await issuer.customFetchImpl(`${AUTH_BASE_URL}/jwks`);
-	expect(jwks.status).toBe(404);
-	const res = await requestCredential(issuer, CONFIG_ID);
-	expect(res.status).toBe(500);
-	expect(await res.json()).toMatchObject({
-		message: "credential signing key is not available in the published JWKS",
-	});
-});
+it("uses each auth instance's own JWT key set", async () => {
+	const first = await createIssuer();
+	const second = await createIssuer();
 
-/** @see https://www.rfc-editor.org/rfc/rfc7517.html#section-5 */
-it("refuses a credential key hidden by the public JWKS route", async () => {
-	const issuer = await createIssuer({
-		disableOAuthJwt: true,
-		plugins: [
-			{
-				id: "filter-published-keys",
-				async onRequest(request) {
-					if (request.url === `${AUTH_BASE_URL}/jwks`) {
-						return { response: Response.json({ keys: [] }) };
-					}
-				},
-			},
-		],
-	});
-	const jwks = await issuer.customFetchImpl(`${AUTH_BASE_URL}/jwks`);
-	expect(await jwks.json()).toEqual({ keys: [] });
+	const firstCredential = await issue(first, CONFIG_ID);
+	const secondCredential = await issue(second, CONFIG_ID);
+	const firstJwks = createLocalJWKSet(await first.auth.api.getJwks());
+	const secondJwks = createLocalJWKSet(await second.auth.api.getJwks());
 
-	const res = await requestCredential(issuer, CONFIG_ID);
-	expect(res.status).toBe(500);
-	expect(await res.json()).toMatchObject({
-		message: "credential signing key is not available in the published JWKS",
+	await jwtVerify(firstCredential, firstJwks);
+	await jwtVerify(secondCredential, secondJwks);
+	await jwtVerify(await issue(first, CONFIG_ID), firstJwks);
+	await expect(jwtVerify(secondCredential, firstJwks)).rejects.toMatchObject({
+		code: "ERR_JWKS_NO_MATCHING_KEY",
 	});
-	const { adapter } = await issuer.auth.$context;
-	expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
 });
 
 it("keeps the public JWKS quota separate from signing lookups", async () => {
@@ -468,127 +441,31 @@ it("keeps the public JWKS quota separate from signing lookups", async () => {
 	await jwtVerify(await status.text(), verify, { typ: "statuslist+jwt" });
 });
 
-async function verifyStatusListPublication(
-	fetch: (url: string) => Promise<Response>,
-) {
-	const jwks = await fetch(`${AUTH_BASE_URL}/jwks`);
-	expect(jwks.status).toBe(200);
-	const statusList = await fetch(`${AUTH_BASE_URL}/oidc4vci/status-list`);
-	expect(statusList.status).toBe(200);
-	await jwtVerify(
-		await statusList.text(),
-		createLocalJWKSet(await jwks.json()),
-		{
-			typ: "statuslist+jwt",
-		},
-	);
-}
-
-it("signs a status list when the root rate limit property is read-only", async () => {
-	const { auth, customFetchImpl } = await createIssuer({
-		rateLimit: { enabled: true },
-		plugins: [
-			{
-				id: "lock-rate-limit",
-				init(ctx) {
-					Object.defineProperty(ctx, "rateLimit", {
-						value: ctx.rateLimit,
-						writable: false,
-						configurable: false,
-					});
-				},
-			},
-		],
+it("uses the JWT key set when an earlier init changes the plugin list", async () => {
+	const addedMiddleware = vi.fn(() => {
+		throw new Error("middleware added in init is not part of the HTTP router");
 	});
-
-	await verifyStatusListPublication(customFetchImpl);
-	expect((await auth.$context).rateLimit.enabled).toBe(true);
-});
-
-it("preserves root publication settings when a later plugin wraps getPlugin", async () => {
-	const publicationMode = Symbol("publication mode");
-	const observed: unknown[] = [];
-	const { customFetchImpl } = await createIssuer({
-		plugins: [
-			{
-				id: "decorate-publication",
-				init(ctx) {
-					Object.defineProperty(ctx, publicationMode, { value: "current" });
-					const getPlugin = ctx.getPlugin;
-					ctx.getPlugin = (id) => getPlugin(id);
-				},
-				async onRequest(request, ctx) {
-					if (request.url === `${AUTH_BASE_URL}/jwks`) {
-						observed.push(Reflect.get(ctx, publicationMode));
-					}
-				},
-			},
-		],
-	});
-
-	await verifyStatusListPublication(customFetchImpl);
-	expect(observed).toEqual(["current", "current"]);
-});
-
-it("omits router middleware contributed only through plugin init options", async () => {
-	const middleware = vi.fn();
-	const onRequest = vi.fn();
-	const { customFetchImpl } = await createIssuer({
-		plugins: [
-			{
-				id: "configure-publication",
-				init() {
-					return {
-						options: {
-							plugins: [
-								{
-									id: "publication-metrics",
-									middlewares: [
-										{
-											path: "/jwks",
-											middleware: createAuthMiddleware(async () => {
-												middleware();
-											}),
-										},
-									],
-									async onRequest(request) {
-										if (request.url === `${AUTH_BASE_URL}/jwks`) onRequest();
-									},
-								},
-							],
-						},
-					};
-				},
-			},
-		],
-	});
-
-	await verifyStatusListPublication(customFetchImpl);
-	expect(middleware).not.toHaveBeenCalled();
-	expect(onRequest).toHaveBeenCalledTimes(2);
-});
-
-it("keeps the static handler branch when an earlier init sets a dynamic URL", async () => {
-	const dynamicConfig = {
-		allowedHosts: ["localhost:3000"],
-		fallback: BASE_URL,
-	};
-	const observed = vi.fn();
 	const { customFetchImpl } = await getTestInstance({
 		baseURL: BASE_URL,
 		plugins: [
+			jwt(),
 			{
-				id: "change-publication-url",
+				id: "change-plugin-list",
 				init(ctx) {
-					ctx.options.baseURL = dynamicConfig;
-				},
-				async onRequest(request, ctx) {
-					if (request.url === `${AUTH_BASE_URL}/jwks`) {
-						observed(ctx.baseURL, ctx.options.baseURL, ctx.trustedOrigins);
-					}
+					ctx.options.plugins = [
+						...(ctx.options.plugins ?? []),
+						{
+							id: "init-only-middleware",
+							middlewares: [
+								{
+									path: "/jwks",
+									middleware: createAuthMiddleware(addedMiddleware),
+								},
+							],
+						},
+					];
 				},
 			},
-			jwt(),
 			oidc4vci({
 				credentialConfigurations: [
 					{ id: CONFIG_ID, vct: "urn:example:kyc:v1" },
@@ -597,190 +474,21 @@ it("keeps the static handler branch when an earlier init sets a dynamic URL", as
 		],
 	});
 
-	await verifyStatusListPublication(customFetchImpl);
-	expect(observed).toHaveBeenCalledTimes(2);
-	expect(observed).toHaveBeenNthCalledWith(
-		1,
-		AUTH_BASE_URL,
-		dynamicConfig,
-		expect.arrayContaining(["https://localhost:3000"]),
+	const jwks = await customFetchImpl(`${AUTH_BASE_URL}/jwks`);
+	expect(jwks.status).toBe(200);
+	const statusList = await customFetchImpl(
+		`${AUTH_BASE_URL}/oidc4vci/status-list`,
 	);
-	expect(observed.mock.calls[1]).toEqual(observed.mock.calls[0]);
-});
-
-it.each([
-	{ name: "static", baseURL: BASE_URL },
-	{
-		name: "dynamic",
-		baseURL: {
-			allowedHosts: ["localhost:3000", "*.example.com"],
-			fallback: BASE_URL,
+	expect(statusList.status).toBe(200);
+	await jwtVerify(
+		await statusList.text(),
+		createLocalJWKSet(await jwks.json()),
+		{
+			typ: "statuslist+jwt",
 		},
-	},
-])(
-	"matches the public JWKS hook context with a $name base URL",
-	async ({ baseURL }) => {
-		const credentialState = defineRequestState(() => "anonymous");
-		const observe = vi.fn();
-		const observeCredential = vi.fn();
-		const jwksContexts: AuthContext[] = [];
-		const jwksURL = `${AUTH_BASE_URL}/jwks`;
-		const publicationKey = Symbol("publication key");
-		const prototype = { issuer: "example" };
-		const pluginOptions = { publication: "enabled" };
-		const storage = new Map<string, string>();
-		const issuer = await createIssuer({
-			baseURL,
-			disableOAuthJwt: true,
-			trustedOrigins(request) {
-				if (request?.url === CREDENTIAL_URL) {
-					return ["https://credential.example"];
-				}
-				return [
-					"https://public.example",
-					typeof this.baseURL === "string"
-						? "https://static.example"
-						: "https://dynamic.example",
-				];
-			},
-			account: {
-				accountLinking: {
-					trustedProviders: (request) =>
-						request?.url === CREDENTIAL_URL ? ["github"] : ["google"],
-				},
-			},
-			secondaryStorage: {
-				get: (key) => storage.get(key) ?? null,
-				set: (key, value) => {
-					storage.set(key, value);
-				},
-				delete: (key) => {
-					storage.delete(key);
-				},
-				getAndDelete: (key) => {
-					const value = storage.get(key) ?? null;
-					storage.delete(key);
-					return value;
-				},
-				increment: (key) => {
-					const count = Number(storage.get(key) ?? 0) + 1;
-					storage.set(key, String(count));
-					return count;
-				},
-			},
-			plugins: [
-				{
-					id: "observe-jwks-context",
-					options: pluginOptions,
-					init(ctx) {
-						Object.setPrototypeOf(ctx, prototype);
-						Object.defineProperties(ctx, {
-							[publicationKey]: { value: "symbol", enumerable: true },
-							publicationMode: { value: "current" },
-						});
-					},
-					async onRequest(request, ctx) {
-						if (request.url === jwksURL) {
-							jwksContexts.push(ctx);
-							observe({
-								method: request.method,
-								headers: [...request.headers],
-								endpoint: tryGetCurrentAuthEndpointContext()?.path,
-								requestState: await hasRequestState(),
-								session: ctx.session,
-								trustedOrigins: ctx.trustedOrigins,
-								trustedProviders: ctx.trustedProviders,
-							});
-						}
-					},
-					hooks: {
-						before: [
-							{
-								matcher: (ctx) => ctx.path === "/oidc4vci/credential",
-								handler: createAuthMiddleware(async () => {
-									await credentialState.set("credential");
-								}),
-							},
-							{
-								matcher: (ctx) => ctx.path === "/jwks",
-								handler: createAuthMiddleware(async () => {
-									observe(await credentialState.get());
-								}),
-							},
-						],
-						after: [
-							{
-								matcher: (ctx) => ctx.path === "/oidc4vci/credential",
-								handler: createAuthMiddleware(async (ctx) => {
-									observeCredential({
-										endpoint: tryGetCurrentAuthEndpointContext()?.path,
-										requestState: await credentialState.get(),
-										trustedOrigins: ctx.context.trustedOrigins,
-										trustedProviders: ctx.context.trustedProviders,
-									});
-								}),
-							},
-						],
-					},
-				},
-			],
-		});
-		const root = await issuer.auth.$context;
-		const jwks = await issuer.customFetchImpl(jwksURL);
-		expect(jwks.status).toBe(200);
-		const credential = await issue(issuer, CONFIG_ID);
-		await jwtVerify(credential, createLocalJWKSet(await jwks.json()));
-		expect(jwksContexts).toHaveLength(2);
-		for (const ctx of jwksContexts) {
-			expect(Object.getPrototypeOf(ctx)).toBe(prototype);
-			expect(Object.getOwnPropertyDescriptor(ctx, publicationKey)).toEqual({
-				value: "symbol",
-				enumerable: true,
-				configurable: false,
-				writable: false,
-			});
-			expect(Object.getOwnPropertyDescriptor(ctx, "publicationMode")).toEqual({
-				value: "current",
-				enumerable: false,
-				configurable: false,
-				writable: false,
-			});
-			expect(ctx.baseURL).toBe(AUTH_BASE_URL);
-			expect(ctx.options.baseURL).toBe(BASE_URL);
-			expect(
-				ctx.options.plugins?.find(({ id }) => id === "observe-jwks-context")
-					?.options,
-			).toBe(pluginOptions);
-			expect(ctx.adapter).toBe(root.adapter);
-			expect(ctx.secondaryStorage).toBeDefined();
-			expect(ctx.secondaryStorage).toBe(root.secondaryStorage);
-			expect(ctx.logger).toBe(root.logger);
-		}
-		expect(observe.mock.calls).toHaveLength(4);
-		expect(observe.mock.calls.slice(0, 2)).toEqual(observe.mock.calls.slice(2));
-		expect(observe).toHaveBeenNthCalledWith(1, {
-			method: "GET",
-			headers: [],
-			endpoint: undefined,
-			requestState: false,
-			session: null,
-			trustedOrigins: expect.arrayContaining([
-				"https://public.example",
-				typeof baseURL === "string"
-					? "https://static.example"
-					: "https://dynamic.example",
-			]),
-			trustedProviders: ["google"],
-		});
-		expect(observe).toHaveBeenNthCalledWith(2, "anonymous");
-		expect(observeCredential).toHaveBeenCalledExactlyOnceWith({
-			endpoint: "/oidc4vci/credential",
-			requestState: "credential",
-			trustedOrigins: expect.arrayContaining(["https://credential.example"]),
-			trustedProviders: ["github"],
-		});
-	},
-);
+	);
+	expect(addedMiddleware).not.toHaveBeenCalled();
+});
 
 /** @see https://www.rfc-editor.org/rfc/rfc7515.html#section-5.2 */
 it("rejects credentials and status lists signed with a mismatched private key", async () => {
@@ -818,97 +526,6 @@ it("rejects credentials and status lists signed with a mismatched private key", 
 	expect(statusList.status).toBe(500);
 	expect(statusList.headers.get("cache-control")).toBeNull();
 });
-
-it("aborts the built-in JWKS request when its publication hook stalls", async () => {
-	const blocked = Promise.withResolvers<void>();
-	const onJwks = vi.fn((signal: AbortSignal) => {
-		signal.addEventListener("abort", () => blocked.resolve(), { once: true });
-		return blocked.promise;
-	});
-	const issuer = await createIssuer({
-		disableOAuthJwt: true,
-		plugins: [
-			{
-				id: "stalled-jwks",
-				async onRequest(request) {
-					if (request.url === `${AUTH_BASE_URL}/jwks`) {
-						await onJwks(request.signal);
-						return { response: Response.json({ keys: [] }) };
-					}
-				},
-			},
-		],
-	});
-	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-	try {
-		const response = requestCredential(issuer, CONFIG_ID);
-		await vi.waitFor(() => expect(onJwks).toHaveBeenCalledOnce());
-		const signal = onJwks.mock.calls[0]![0];
-		expect(signal.aborted).toBe(false);
-		await vi.advanceTimersByTimeAsync(5_000);
-		expect((await response).status).toBe(500);
-		expect(signal.aborted).toBe(true);
-	} finally {
-		blocked.resolve();
-		vi.useRealTimers();
-	}
-});
-
-it.each(["while reading", "before headers"])(
-	"cancels the built-in JWKS body when the lookup times out %s",
-	async (phase) => {
-		const jwksRequest = Promise.withResolvers<Request>();
-		const releaseHeaders = Promise.withResolvers<void>();
-		const cancel = vi.fn();
-		const stream = new ReadableStream<Uint8Array>({
-			start(controller) {
-				controller.enqueue(new TextEncoder().encode('{"keys":'));
-			},
-			cancel,
-		});
-		const issuer = await createIssuer({
-			disableOAuthJwt: true,
-			plugins: [
-				{
-					id: "stream-jwks",
-					async onRequest(request) {
-						if (request.url === `${AUTH_BASE_URL}/jwks`) {
-							jwksRequest.resolve(request);
-							if (phase === "before headers") await releaseHeaders.promise;
-							return { response: new Response(stream) };
-						}
-					},
-				},
-			],
-		});
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		try {
-			const response = issuer.customFetchImpl(
-				`${AUTH_BASE_URL}/oidc4vci/status-list`,
-			);
-			const request = await jwksRequest.promise;
-			if (phase === "while reading") {
-				await vi.waitFor(() => expect(stream.locked).toBe(true));
-			}
-			await vi.advanceTimersByTimeAsync(5_000);
-			const res = await response;
-			expect(res.status).toBe(500);
-			expect(await res.json()).toMatchObject({
-				message:
-					"credential signing key is not available in the published JWKS",
-			});
-			expect(request.signal.aborted).toBe(true);
-			releaseHeaders.resolve();
-			await vi.waitFor(() => {
-				expect(cancel).toHaveBeenCalledExactlyOnceWith(request.signal.reason);
-				expect(stream.locked).toBe(false);
-			});
-		} finally {
-			releaseHeaders.resolve();
-			vi.useRealTimers();
-		}
-	},
-);
 
 it("times out a stalled JWKS lookup and removes the status entry", async () => {
 	const key = await generateExportedKeyPair();

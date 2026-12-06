@@ -20,10 +20,7 @@ import {
 import { deleteUserCredentialQuotas } from "./quota";
 import { schema } from "./schema";
 import type { Oidc4vciOptions } from "./types";
-import {
-	registerJwksAuthContext,
-	validateSigningKeyOptions,
-} from "./utils/signing-key";
+import { validateSigningKeyOptions } from "./utils/signing-key";
 
 declare module "@better-auth/core" {
 	interface BetterAuthPluginRegistry<AuthOptions, Options> {
@@ -71,7 +68,6 @@ export function oidc4vci(options: Oidc4vciOptions) {
 		schema,
 		options,
 		init(ctx) {
-			registerJwksAuthContext(ctx);
 			// The pre-authorized_code grant requires oauth-provider. A metadata-only
 			// deployment (no oauth-provider) still serves the issuer well-known
 			// documents, so register the grant only when the provider is present.
