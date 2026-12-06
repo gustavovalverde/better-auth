@@ -490,6 +490,58 @@ describe.each(["immediate", "deferred"] as const)(
 			}
 		});
 
+		it.each(mode === "deferred" ? ["database", "cache"] : ["database"])(
+			"retries a %s authorization after the publication commit crosses expiry",
+			async (storage) => {
+				const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
+				let clock = deadline - 1_000;
+				const request = await prepareIssuance(
+					{
+						credentialClock: () => clock,
+						resolveCredentialExpiry: () => new Date(deadline),
+						maxValidCredentialsPerUser: 1,
+					},
+					storage === "cache" ? createSecondaryStorage() : undefined,
+				);
+				const { adapter } = await request.issuer.auth.$context;
+				const transaction = adapter.transaction.bind(adapter);
+				const delayed = vi.fn();
+				vi.spyOn(adapter, "transaction").mockImplementation(
+					async (callback) => {
+						let published = false;
+						const result = await transaction((tx) => {
+							const update = tx.updateMany.bind(tx);
+							vi.spyOn(tx, "updateMany").mockImplementation(async (query) => {
+								const count = await update(query);
+								if (
+									query.model === issuedCredentialModel &&
+									query.update.status === 0 &&
+									count === 1
+								)
+									published = true;
+								return count;
+							});
+							return callback(tx);
+						});
+						if (published && !delayed.mock.calls.length) {
+							delayed();
+							clock = deadline;
+						}
+						return result;
+					},
+				);
+				const late = await request.issue();
+				expect(delayed).toHaveBeenCalledOnce();
+				expect(late.status, await late.clone().text()).toBe(
+					mode === "immediate" ? 503 : 202,
+				);
+				expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+				clock = deadline - 1_000;
+				const retry = await request.issue();
+				expect(retry.status, await retry.clone().text()).toBe(200);
+			},
+		);
+
 		it("keeps a late credential unpublished when status cleanup fails", async () => {
 			const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
 			let reads = 0;
@@ -649,43 +701,7 @@ describe.each(["immediate", "deferred"] as const)(
 				},
 			);
 
-			it.each(["database", "cache"] as const)(
-				"restores a %s approval when publication fails after consume",
-				async (storage) => {
-					const request = await prepareIssuance(
-						{},
-						storage === "cache" ? createSecondaryStorage() : undefined,
-					);
-					const { adapter, internalAdapter } =
-						await request.issuer.auth.$context;
-					const consume = vi.spyOn(internalAdapter, "consumeVerificationValue");
-					const write = adapter.updateMany.bind(adapter);
-					let failedWrite = false;
-					vi.spyOn(adapter, "updateMany").mockImplementation(async (query) => {
-						if (
-							!failedWrite &&
-							query.model === issuedCredentialModel &&
-							query.update.status === 0
-						) {
-							failedWrite = true;
-							expect(consume).toHaveBeenCalledOnce();
-							throw new Error("test publication failed");
-						}
-						return write(query);
-					});
-
-					const refused = await request.issue();
-					expect(refused.status).toBe(500);
-					expect(await refused.json()).toMatchObject({ error: "server_error" });
-					expect(failedWrite).toBe(true);
-					expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
-					const retry = await request.issue();
-					expect(retry.status).toBe(200);
-					expect(readCredential(await retry.json())).toBeTypeOf("string");
-				},
-			);
-
-			it("restores the original cache-only transaction after a slow consume", async () => {
+			it("evicts a cache approval after publication and fences overlapping polls", async () => {
 				const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
 				let reads = 0;
 				const request = await prepareIssuance(
@@ -723,6 +739,12 @@ describe.each(["immediate", "deferred"] as const)(
 					await Promise.race([committed.promise, poll]);
 					expect(snapshot!).not.toBeNull();
 					expect(
+						await adapter.count({
+							model: issuedCredentialModel,
+							where: [{ field: "status", value: 0 }],
+						}),
+					).toBe(1);
+					expect(
 						await internalAdapter.findVerificationValue(identifier!),
 					).toBeNull();
 
@@ -738,17 +760,14 @@ describe.each(["immediate", "deferred"] as const)(
 					vi.advanceTimersByTime(10);
 					release.resolve();
 					const response = await poll;
-					expect(response.status).toBe(202);
-					expect(await response.json()).toEqual(pending);
+					expect(response.status).toBe(200);
+					expect(readCredential(await response.json())).toBeTypeOf("string");
 					expect(restore).not.toHaveBeenCalled();
-					const restored = await internalAdapter.findVerificationValue(
-						identifier!,
-					);
-					expect(restored?.value).toBe(snapshot!.value);
-					expect(new Date(restored!.expiresAt)).toEqual(snapshot!.expiresAt);
-					expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
-					expect((await request.issue()).status).toBe(200);
-					expect(await adapter.count({ model: issuedCredentialModel })).toBe(1);
+					const replay = await request.issue();
+					expect(replay.status).toBe(400);
+					expect(await replay.json()).toMatchObject({
+						error: "invalid_transaction_id",
+					});
 				} finally {
 					release.resolve();
 					vi.useRealTimers();

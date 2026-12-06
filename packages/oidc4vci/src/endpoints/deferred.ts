@@ -1,8 +1,4 @@
-import type { GenericEndpointContext } from "@better-auth/core";
-import {
-	getCurrentAdapter,
-	runWithTransaction,
-} from "@better-auth/core/context";
+import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
 import { APIError, createAuthEndpoint } from "better-auth/api";
 import type { Verification } from "better-auth/types";
 import type { JWK } from "jose";
@@ -18,13 +14,14 @@ import type { Oidc4vciOptions } from "../types";
 import { verifyCredentialAuthorization } from "../utils/credential-request";
 import { requireCredentialAccessToken } from "../utils/proof";
 import { resolveDeferredEndpoint } from "../utils/resolvers";
-import { hashIssuerToken, restoreConsumedVerification } from "../utils/token";
+import type { IssuanceApproval } from "../utils/token";
+import { findIssuanceApproval, hashIssuerToken } from "../utils/token";
 import { buildIssuerMetadataResult, getOpenid4vciIssuer } from "./metadata";
 
 const LEASE_MS = 60_000;
 const LEASE_MODEL = "oidc4vciDeferredLease";
 
-type LeaseAdapter = Awaited<ReturnType<typeof getCurrentAdapter>>;
+type LeaseAdapter = DBTransactionAdapter;
 type DeferredLease = {
 	id: string;
 	owner: string;
@@ -37,6 +34,7 @@ type DeferredValue = {
 	clientId?: string;
 	credentialConfigurationId?: unknown;
 	credentialIdentifier?: string;
+	consumeCredentialIdentifier?: boolean;
 	jwk?: JWK;
 	extraCnf?: Record<string, unknown>;
 };
@@ -51,30 +49,6 @@ function isLive(
 	return (
 		!!verification && new Date(verification.expiresAt).getTime() > Date.now()
 	);
-}
-
-async function findDeferredTransaction(
-	ctx: GenericEndpointContext,
-	identifier: string,
-) {
-	const { adapter, internalAdapter, options, secondaryStorage } = ctx.context;
-	const verification = await internalAdapter.findVerificationValue(identifier);
-	if (
-		!verification ||
-		!secondaryStorage ||
-		!options.verification?.storeInDatabase
-	) {
-		return verification;
-	}
-	// The cached copy locates the stored identifier. The database is authoritative.
-	const currentAdapter = await getCurrentAdapter(adapter);
-	const [stored] = await currentAdapter.findMany<Verification>({
-		model: "verification",
-		where: [{ field: "identifier", value: verification.identifier }],
-		sortBy: { field: "createdAt", direction: "desc" },
-		limit: 1,
-	});
-	return stored ?? null;
 }
 
 function findLease(adapter: LeaseAdapter, verificationId: string) {
@@ -206,8 +180,7 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 			} = ctx.context;
 			const cacheOnly =
 				!authOptions.verification?.storeInDatabase && secondaryStorage;
-			const lookup = () =>
-				withCredentialStorage(() => findDeferredTransaction(ctx, identifier));
+			const lookup = () => findIssuanceApproval(ctx, identifier);
 			const verification =
 				(cacheOnly ? inFlight.get(identifier) : undefined) ??
 				(await lookup()) ??
@@ -322,25 +295,7 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				await requireCurrentApproval();
 				return pending(true);
 			}
-			const consumeApproval = async () => {
-				const consumed = await withCredentialStorage(() =>
-					internalAdapter.consumeVerificationValue(identifier),
-				);
-				if (!consumed) {
-					await requireCurrentApproval();
-					throw new APIError("INTERNAL_SERVER_ERROR", {
-						error: "server_error",
-						error_description: "could not consume the deferred transaction",
-					});
-				}
-				if (
-					consumed.id !== verification.id ||
-					consumed.value !== verification.value
-				)
-					invalidTransaction();
-				return consumed;
-			};
-			let consumed: Verification | null = null;
+
 			let leaseReleased = false;
 			const releaseLease = async () => {
 				try {
@@ -353,13 +308,7 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 					);
 				}
 			};
-			const restoreApproval = async () => {
-				if (!consumed) return false;
-				if (!(await restoreConsumedVerification(ctx, consumed)))
-					invalidTransaction("invalid or expired transaction_id");
-				consumed = null;
-				return true;
-			};
+
 			try {
 				if (!cacheOnly) await requireCurrentApproval();
 				const user = await withCredentialStorage(() =>
@@ -369,6 +318,25 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 					throw new APIError("BAD_REQUEST", { message: "user not found" });
 				}
 
+				const approvals: IssuanceApproval[] = [
+					{ identifier, record: verification, reject: invalidTransaction },
+				];
+				if (value.consumeCredentialIdentifier && value.credentialIdentifier) {
+					const key = await hashIssuerToken(
+						ctx,
+						value.credentialIdentifier,
+						"credential_identifier",
+					);
+					const record = await findIssuanceApproval(ctx, key);
+					if (!isLive(record))
+						invalidTransaction("invalid or expired credential identifier");
+					approvals.push({
+						identifier: key,
+						record,
+						reject: () =>
+							invalidTransaction("invalid or expired credential identifier"),
+					});
+				}
 				const credential = await issueCredential(ctx, options, {
 					cfg,
 					user,
@@ -408,28 +376,12 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 								}
 								return false;
 							},
-					completeIssuance: async (isFresh) => {
-						if (!isFresh()) return false;
-						consumed = cacheOnly
-							? await consumeApproval()
-							: await runWithTransaction(adapter, consumeApproval, {
-									onAfterCommitHookError(error) {
-										ctx.context.logger.error(
-											"Deferred credential verification after-commit hook failed",
-											error,
-										);
-									},
-								});
-						if (!cacheOnly) await releaseLease();
-						return true;
-					},
-				}).catch(async (error: unknown) => {
-					await restoreApproval();
-					throw error;
+					approvals,
+					afterPublication: cacheOnly ? undefined : releaseLease,
 				});
 				if (credential !== null && credential !== quotaPending)
 					return ctx.json({ credentials: [{ credential }] });
-				if (!(await restoreApproval())) await requireCurrentApproval();
+				await requireCurrentApproval();
 				return pending(true);
 			} finally {
 				if (cacheOnly) {

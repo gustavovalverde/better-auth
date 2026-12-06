@@ -1,4 +1,8 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import {
+	getCurrentAdapter,
+	runWithTransaction,
+} from "@better-auth/core/context";
 import type {
 	DBAdapter,
 	DBTransactionAdapter,
@@ -51,34 +55,39 @@ async function supportsQuotaRollback(adapter: DBAdapter, userId: string) {
 	const rollback = Symbol("credential quota rollback probe");
 	let callback: Promise<never> | undefined;
 	let rolledBack = false;
+	let leaked = false;
 	try {
-		await adapter.transaction((current) => {
-			callback = (async () => {
-				await Promise.resolve();
-				await current.create({
-					model: QUOTA_MODEL,
-					data: { ...probe, revision: crypto.randomUUID() },
-				});
-				await lockCredentialQuota(current, probe);
-				throw rollback;
-			})();
-			// Some drivers return before the asynchronous callback settles.
-			void callback.catch(() => {});
-			return callback;
+		try {
+			await adapter.transaction((current) => {
+				callback = (async () => {
+					await Promise.resolve();
+					await current.create({
+						model: QUOTA_MODEL,
+						data: { ...probe, revision: crypto.randomUUID() },
+					});
+					await lockCredentialQuota(current, probe);
+					throw rollback;
+				})();
+				// Some drivers return before the asynchronous callback settles.
+				void callback.catch(() => {});
+				return callback;
+			});
+		} catch (error) {
+			if (error !== rollback) throw error;
+			rolledBack = true;
+		}
+		await callback?.catch((error: unknown) => {
+			if (error !== rollback) throw error;
 		});
-	} catch (error) {
-		if (error !== rollback) throw error;
-		rolledBack = true;
+	} finally {
+		await callback?.catch(() => {});
+		const where = quotaWhere(probe);
+		if (await adapter.findOne({ model: QUOTA_MODEL, where })) {
+			leaked = true;
+			await adapter.deleteMany({ model: QUOTA_MODEL, where });
+		}
 	}
-	await callback?.catch((error: unknown) => {
-		if (error !== rollback) throw error;
-	});
-	const where = quotaWhere(probe);
-	if (await adapter.findOne({ model: QUOTA_MODEL, where })) {
-		await adapter.deleteMany({ model: QUOTA_MODEL, where });
-		return false;
-	}
-	return rolledBack;
+	return rolledBack && !leaked;
 }
 
 export async function deleteUserCredentialQuotas(
@@ -193,10 +202,29 @@ export async function withCredentialQuotaTransaction<T>(
 	const { adapter } = ctx.context;
 	for (let attempt = 0; ; attempt++) {
 		try {
-			return await adapter.transaction(async (current) => {
-				await lockCredentialQuota(current, scope);
-				return operation(current);
-			});
+			return await runWithTransaction(
+				adapter,
+				async () => {
+					const current = await getCurrentAdapter(adapter);
+					if (current === adapter) {
+						throw new APIError("INTERNAL_SERVER_ERROR", {
+							error: "server_error",
+							error_description:
+								"credential issuance requires a shared database transaction",
+						});
+					}
+					await lockCredentialQuota(current, scope);
+					return operation(current);
+				},
+				{
+					onAfterCommitHookError(error) {
+						ctx.context.logger.error(
+							"Credential publication after-commit hook failed",
+							error,
+						);
+					},
+				},
+			);
 		} catch (error) {
 			// SQLite writers on separate connections can receive BUSY without waiting.
 			if (

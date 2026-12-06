@@ -11,7 +11,7 @@ import {
 } from "../error";
 import type { HolderBinding } from "../issuance";
 import { issueCredential, quotaPending } from "../issuance";
-import { credentialQuotaRetryError, isCredentialQuotaDenial } from "../quota";
+import { credentialQuotaRetryError } from "../quota";
 import type { CredentialConfiguration, Oidc4vciOptions } from "../types";
 import { verifyCredentialAuthorization } from "../utils/credential-request";
 import { requireCredentialAccessToken } from "../utils/proof";
@@ -19,7 +19,8 @@ import {
 	resolveCredentialEndpoint,
 	resolveCredentialIssuer,
 } from "../utils/resolvers";
-import { hashIssuerToken, restoreConsumedVerification } from "../utils/token";
+import type { IssuanceApproval } from "../utils/token";
+import { findIssuanceApproval, hashIssuerToken } from "../utils/token";
 import { buildIssuerMetadataResult, getOpenid4vciIssuer } from "./metadata";
 
 const JWT_PROOF_TYP = "openid4vci-proof+jwt";
@@ -254,7 +255,7 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				tokenPayload as Record<string, unknown>,
 			);
 			let cfg: CredentialConfiguration | undefined;
-			let credentialIdentifierRecord: string | undefined;
+			let approval: IssuanceApproval | undefined;
 
 			if (typeof credentialIdentifier === "string" && credentialIdentifier) {
 				const identifier = await hashIssuerToken(
@@ -262,9 +263,7 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 					credentialIdentifier,
 					"credential_identifier",
 				);
-				const verification = await withCredentialStorage(() =>
-					ctx.context.internalAdapter.findVerificationValue(identifier),
-				);
+				const verification = await findIssuanceApproval(ctx, identifier);
 				const value = verification
 					? parseJson<CredentialIdentifierValue>(verification.value)
 					: null;
@@ -284,7 +283,15 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				cfg = options.credentialConfigurations.find(
 					(c) => c.id === value.credentialConfigurationId,
 				);
-				credentialIdentifierRecord = identifier;
+				approval = {
+					identifier,
+					record: verification,
+					reject: () =>
+						throwOidc4vciCredentialError(
+							"unknown_credential_identifier",
+							"credential_identifier is not recognized",
+						),
+				};
 			} else if (
 				typeof requestedConfigurationId === "string" &&
 				requestedConfigurationId
@@ -363,19 +370,6 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 					"invalid or expired c_nonce",
 				);
 			}
-			const consumedIdentifier = credentialIdentifierRecord
-				? await withCredentialStorage(() =>
-						ctx.context.internalAdapter.consumeVerificationValue(
-							credentialIdentifierRecord,
-						),
-					)
-				: null;
-			if (credentialIdentifierRecord && !consumedIdentifier) {
-				throwOidc4vciCredentialError(
-					"unknown_credential_identifier",
-					"credential_identifier is not recognized",
-				);
-			}
 
 			const requestedIdentifier =
 				typeof credentialIdentifier === "string"
@@ -400,6 +394,7 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 								clientId,
 								credentialConfigurationId: cfg.id,
 								credentialIdentifier: requestedIdentifier,
+								consumeCredentialIdentifier: !!approval,
 								jwk: binding.jwk,
 								extraCnf: binding.extraCnf,
 							}),
@@ -433,31 +428,17 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				return defer(3600);
 			}
 
-			const restoreIdentifier = async () => {
-				if (
-					consumedIdentifier &&
-					!(await restoreConsumedVerification(ctx, consumedIdentifier))
-				) {
-					throwOidc4vciCredentialError(
-						"unknown_credential_identifier",
-						"credential_identifier is not recognized",
-					);
-				}
-			};
 			const credential = await issueCredential(ctx, options, {
 				cfg,
 				user,
 				binding,
 				authorizationDetails,
 				credentialIdentifier: requestedIdentifier,
-			}).catch(async (error: unknown) => {
-				if (isCredentialQuotaDenial(error)) await restoreIdentifier();
-				throw error;
+				approvals: approval ? [approval] : undefined,
 			});
 			if (credential === null || credential === quotaPending) {
 				if (credential === null && typeof shouldDefer === "function")
 					return defer(1);
-				await restoreIdentifier();
 				if (credential === quotaPending) throw credentialQuotaRetryError();
 				throw new APIError(
 					"SERVICE_UNAVAILABLE",

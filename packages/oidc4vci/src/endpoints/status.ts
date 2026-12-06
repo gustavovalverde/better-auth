@@ -114,7 +114,10 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 						revokedAt: nextStatus === 0 ? null : new Date(),
 					},
 				});
-			if (nextStatus === 0) {
+			const quotaExpiresAt =
+				credential.createdAt.getTime() +
+				credentialLifetimeSeconds(options) * 1000;
+			if (nextStatus === 0 && quotaExpiresAt > Date.now()) {
 				const scope = {
 					userId: credential.userId,
 					credentialConfigurationId: credential.credentialConfigurationId,
@@ -125,12 +128,7 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 						const current = await findCredential(adapter);
 						if (!current) return "missing";
 						const now = new Date();
-						if (
-							current.status !== 0 &&
-							current.createdAt.getTime() +
-								credentialLifetimeSeconds(options) * 1000 >
-								now.getTime()
-						) {
+						if (current.status !== 0 && quotaExpiresAt > now.getTime()) {
 							const availability = await claimCredentialQuota(
 								adapter,
 								options,

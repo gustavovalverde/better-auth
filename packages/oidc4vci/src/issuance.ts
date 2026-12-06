@@ -44,6 +44,12 @@ import {
 	resolveLocalSigningKey,
 	resolvePublishedVerificationKey,
 } from "./utils/signing-key";
+import type { IssuanceApproval } from "./utils/token";
+import {
+	commitIssuanceApprovals,
+	evictPublishedCacheApprovals,
+	restorePublicationApprovals,
+} from "./utils/token";
 
 export type HolderBinding = {
 	jwk: JWK;
@@ -76,7 +82,8 @@ export async function issueCredential(
 			adapter: DBTransactionAdapter,
 			publishBy: Date,
 		) => Promise<boolean>;
-		completeIssuance?: (isFresh: () => boolean) => Promise<boolean>;
+		approvals?: IssuanceApproval[];
+		afterPublication?: () => Promise<void>;
 	},
 ): Promise<string | null | typeof quotaPending> {
 	const { cfg, user, binding } = input;
@@ -201,17 +208,38 @@ export async function issueCredential(
 			freshness.isFresh() &&
 			new Date() < publishBy;
 		if (!isFresh()) throw issuancePending;
-		if (input.completeIssuance && !(await input.completeIssuance(isFresh))) {
-			throw issuancePending;
+		const approvals = input.approvals ?? [];
+		const consumed = await withCredentialQuotaTransaction(
+			ctx,
+			key,
+			async (adapter) => {
+				if (!isFresh()) throw issuancePending;
+				const published = await adapter.updateMany({
+					model: ISSUED_CREDENTIAL_MODEL,
+					where: [...liveCredentialReservation(entry.id, PREPARED_STATUS)],
+					update: { status: 0, quotaReservationExpiresAt: null },
+				});
+				if (published !== 1 || !isFresh()) throw issuancePending;
+				const records = await commitIssuanceApprovals(ctx, adapter, approvals);
+				if (!isFresh()) throw issuancePending;
+				return records;
+			},
+		);
+		await input.afterPublication?.();
+		try {
+			await assertFutureCredentialExpiry(options, exp, true);
+			if (!isFresh()) throw issuancePending;
+		} catch (error) {
+			await withCredentialQuotaTransaction(ctx, key, async (adapter) => {
+				await adapter.deleteMany({
+					model: ISSUED_CREDENTIAL_MODEL,
+					where: [{ field: "id", value: entry.id }],
+				});
+				await restorePublicationApprovals(ctx, adapter, approvals, consumed);
+			});
+			throw error;
 		}
-		if (!isFresh()) throw issuancePending;
-
-		const published = await ctx.context.adapter.updateMany({
-			model: ISSUED_CREDENTIAL_MODEL,
-			where: [...liveCredentialReservation(entry.id, PREPARED_STATUS)],
-			update: { status: 0, quotaReservationExpiresAt: null },
-		});
-		if (published !== 1) throw issuancePending;
+		await evictPublishedCacheApprovals(ctx, approvals);
 		return credential;
 	} catch (error) {
 		try {

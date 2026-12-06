@@ -379,6 +379,56 @@ for (const { name, enabled } of quotaDatabases) {
 	});
 }
 
+it("cleans up a rollback probe whose lock write fails", async () => {
+	const issuer = await createIssuer();
+	const { tokens } = await issuer.issueAccessToken();
+	const { adapter } = await issuer.auth.$context;
+	const guard = "oidc4vciCredentialQuota";
+	vi.spyOn(adapter, "transaction").mockImplementation((callback) =>
+		callback(adapter),
+	);
+	const update = adapter.updateMany.bind(adapter);
+	vi.spyOn(adapter, "updateMany")
+		.mockImplementationOnce(async (query) => {
+			expect(query.model).toBe(guard);
+			throw new Error("test probe lock failure");
+		})
+		.mockImplementation(update);
+	const response = await (await prepareRequest(issuer, tokens.access_token))();
+	expect(response.status).toBe(500);
+	expect(await adapter.count({ model: guard })).toBe(0);
+});
+
+it("restores a credential outside its quota window without checking the guard", async () => {
+	const { issuer, adapter } = await startIssuer("SQLite", {
+		credentialExpiresInSeconds: 30,
+	});
+	const { user, headers } = await issuer.issueAccessToken();
+	const expired = await adapter.create<Record<string, unknown>, { id: string }>(
+		{
+			model,
+			data: {
+				userId: user.id,
+				credentialConfigurationId: CONFIG_ID,
+				format: "dc+sd-jwt",
+				statusListId: "default",
+				statusListIndex: 0,
+				status: 1,
+				createdAt: new Date(Date.now() - 31_000),
+			},
+		},
+	);
+	const transaction = vi.spyOn(adapter, "transaction");
+	await expect(
+		issuer.auth.api.updateCredentialStatus({
+			headers,
+			body: { credential_id: expired.id, status: 0 },
+		}),
+	).resolves.toMatchObject({ status: 0 });
+	expect(transaction).not.toHaveBeenCalled();
+	expect(await adapter.count({ model: "oidc4vciCredentialQuota" })).toBe(0);
+});
+
 it("rejects an adapter that commits writes from a rejected transaction callback", async () => {
 	const issuer = await createIssuer();
 	const { tokens } = await issuer.issueAccessToken();

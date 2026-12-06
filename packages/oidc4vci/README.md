@@ -69,7 +69,7 @@ The issuer keeps `iat`, `exp`, and `nbf` in the signed JWT payload whenever they
 
 ## Deferred issuance
 
-The wallet can poll with the same `transaction_id` after signing or the provisional status transaction fails, as long as the transaction and access token are still valid. The issuer reads the clock after the status transaction commits. It consumes the approval and publishes valid status only when the credential is fresh. If polls overlap, only one receives a credential.
+The wallet can poll with the same `transaction_id` after a failure before publication, as long as the transaction and access token are still valid. With database-backed verification, one transaction publishes valid status and consumes the approval and any credential identifier. With cache-only verification, publication records approval use before the issuer evicts the cache value. The issuer reads the clock after the publication commits. Cache eviction or HTTP delivery can still outlast the signed expiry.
 
 ## Credential quota
 
