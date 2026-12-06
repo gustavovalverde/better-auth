@@ -183,28 +183,24 @@ describe("oidc4vci - status list entries", () => {
 				jwt: {
 					disableSettingJwtHeader: true,
 					jwt: { issuer: BASE_URL },
-					adapter: {
-						getJwks: async () => [
-							{
-								id: "external-1",
-								alg: "EdDSA",
-								publicKey: JSON.stringify(
-									await exportJWK(selectedKey.publicKey),
-								),
-								privateKey: "signer-slot-1",
-								createdAt: new Date(),
-							},
-						],
-					},
 				},
 				oidc4vci: { credentialSigner },
+			});
+			const { adapter } = await issuer.auth.$context;
+			await adapter.create({
+				model: "jwks",
+				data: {
+					alg: "EdDSA",
+					publicKey: JSON.stringify(await exportJWK(selectedKey.publicKey)),
+					privateKey: "signer-slot-1",
+					createdAt: new Date(),
+				},
 			});
 			const request = await prepareRequest(issuer);
 			const res = await request.send();
 			expect(res.status).toBe(500);
 			expect(credentialSigner).toHaveBeenCalledTimes(1);
 
-			const { adapter } = await issuer.auth.$context;
 			const records = await adapter.findMany({
 				model: "oidc4vciIssuedCredential",
 				where: [{ field: "userId", value: request.user.id }],

@@ -23,6 +23,7 @@ import {
 } from "./utils/resolvers";
 import { buildDisclosureFrame, issueSdJwtCredential } from "./utils/sd-jwt";
 import {
+	assertPublishedSigningKey,
 	resolveExternalSigningKey,
 	resolveLocalSigningKey,
 } from "./utils/signing-key";
@@ -186,16 +187,22 @@ async function signCredential(
 	);
 	const { credentialSigner } = options;
 	const signingKey = credentialSigner
-		? await resolveExternalSigningKey(ctx, jwtOptions, signingAlgorithm)
+		? await resolveExternalSigningKey(
+				ctx,
+				jwtOptions,
+				options,
+				signingAlgorithm,
+			)
 		: await resolveLocalSigningKey(ctx, jwtOptions, signingAlgorithm);
 	const { kid, alg, publicJwk } = signingKey;
 	const additionalHeaders = await options.resolveCredentialHeaders?.({
 		kid,
 		alg,
-		publicJwk,
+		publicJwk: structuredClone(publicJwk),
 		format,
 		credentialConfigurationId: cfg.id,
 	});
+	await assertPublishedSigningKey(ctx, signingKey, Boolean(credentialSigner));
 	return issueSdJwtCredential({
 		payload,
 		signingKey,

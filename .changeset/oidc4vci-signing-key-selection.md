@@ -4,4 +4,4 @@
 
 Pin credential issuance to the signing algorithm advertised for each configuration and use the same key for the protected headers and signature, including during rotation. Set `statusList.signingAlgorithm` to configure the status-list signature independently.
 
-With `credentialSigner`, issuance requires an active key for the configured algorithm and verifies the external signature against its public JWK. The adapter's `privateKey` field can hold an opaque key handle.
+Issuance requires the selected key to appear in the issuer's published JWKS. Register non-primary local signing algorithms in `jwt.jwks.keyPairConfigs`. For `credentialSigner`, OID4VCI reads public key metadata only. Use `getCredentialSigningKeys` for a separate public key store and set `jwks.remoteUrl` when using a custom JWT key adapter.

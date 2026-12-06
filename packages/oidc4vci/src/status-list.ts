@@ -10,7 +10,10 @@ import {
 	resolveSigningAlgorithm,
 	resolveStatusListOptions,
 } from "./utils/resolvers";
-import { resolveLocalSigningKey } from "./utils/signing-key";
+import {
+	assertPublishedSigningKey,
+	resolveLocalSigningKey,
+} from "./utils/signing-key";
 
 const ISSUED_CREDENTIAL_MODEL = "oidc4vciIssuedCredential";
 const ENTRY_PAGE_SIZE = 1000;
@@ -237,18 +240,20 @@ export async function buildStatusListJwt(
 		return token;
 	}
 
-	const { alg, kid, privateKey, publicJwk } = await resolveLocalSigningKey(
+	const signingKey = await resolveLocalSigningKey(
 		ctx,
 		jwtOptions,
 		resolveSigningAlgorithm(signingAlgorithm, jwtOptions),
 	);
+	const { alg, kid, privateKey, publicJwk } = signingKey;
 	const additionalHeaders = await options.resolveCredentialHeaders?.({
 		alg,
 		kid,
-		publicJwk,
+		publicJwk: structuredClone(publicJwk),
 		format: typ,
 		credentialConfigurationId: "__status_list__",
 	});
+	await assertPublishedSigningKey(ctx, signingKey);
 	return new SignJWT(payload)
 		.setProtectedHeader({ ...additionalHeaders, alg, kid, typ })
 		.sign(privateKey);

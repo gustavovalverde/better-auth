@@ -166,10 +166,19 @@ const pq = {
 	vct: "urn:example:pq",
 	signingAlgorithm: "ML-DSA-65",
 };
-const local = await createIssuer([classical, pq]);
-const localJwt = await issue(local, classical.id);
+const local = await createIssuer([classical, pq], {
+	jwks: { keyPairConfigs: [{ alg: "ML-DSA-65" }] },
+});
 const pqJwt = await issue(local, pq.id);
+const { token } = await local.auth.api.signJWT({
+	body: { payload: { sub: "user" } },
+});
+const localJwt = await issue(local, classical.id);
 const localJwks = createLocalJWKSet(await local.auth.api.getJwks());
+await jwtVerify(token, localJwks, {
+	algorithms: ["EdDSA"],
+	issuer: baseURL,
+});
 await jwtVerify(localJwt, localJwks, {
 	algorithms: ["EdDSA"],
 	issuer: baseURL,
@@ -193,18 +202,19 @@ const externalRow = {
 	privateKey: "opaque-handle",
 	createdAt: new Date(),
 };
-const external = await createIssuer(
-	[classical],
-	{ adapter: { getJwks: async () => [externalRow] } },
-	async (data) => {
-		const signature = await crypto.subtle.sign(
-			"Ed25519",
-			externalKey.privateKey,
-			new TextEncoder().encode(data),
-		);
-		return base64url.encode(new Uint8Array(signature));
-	},
-);
+const external = await createIssuer([classical], {}, async (data) => {
+	const signature = await crypto.subtle.sign(
+		"Ed25519",
+		externalKey.privateKey,
+		new TextEncoder().encode(data),
+	);
+	return base64url.encode(new Uint8Array(signature));
+});
+await (await external.auth.$context).adapter.create({
+	model: "jwks",
+	data: externalRow,
+	forceAllowId: true,
+});
 const { protectedHeader } = await jwtVerify(
 	await issue(external, classical.id),
 	externalKey.publicKey,
@@ -212,5 +222,5 @@ const { protectedHeader } = await jwtVerify(
 );
 assert.equal(protectedHeader.kid, externalRow.id);
 console.log(
-	"Loaded 4 packed plugins and verified 3 credentials and 1 status list.",
+	"Loaded 4 packed plugins and verified 3 credentials, 1 status list, and 1 default JWT.",
 );

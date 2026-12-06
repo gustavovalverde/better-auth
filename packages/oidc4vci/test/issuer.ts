@@ -35,6 +35,7 @@ export type TestAuth = {
 		| "getCredentialIssuerMetadata"
 		| "getJwks"
 		| "signUpEmail"
+		| "signJWT"
 		| "updateCredentialStatus",
 		(input?: any) => Promise<any>
 	>;
@@ -121,11 +122,15 @@ export async function createIssuer(overrides?: {
 	jwt?: JwtOptions;
 	oidc4vci?: Partial<Oidc4vciOptions>;
 	plugins?: BetterAuthOptions["plugins"];
+	defaultFindManyLimit?: number;
 	/** Pairwise access-token subjects, for wallets created with `pairwise`. */
 	pairwise?: boolean;
 }) {
 	const authOptions = {
 		baseURL: BASE_URL,
+		advanced: {
+			database: { defaultFindManyLimit: overrides?.defaultFindManyLimit },
+		},
 		plugins: [
 			jwt(overrides?.jwt ?? { jwt: { issuer: BASE_URL } }),
 			oauthProvider({

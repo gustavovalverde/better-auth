@@ -24,6 +24,11 @@ export type JwkRecord = {
 	expiresAt?: Date | null;
 };
 
+/** Public key metadata used to select an active external credential key. */
+export type CredentialSigningKey = Omit<JwkRecord, "privateKey" | "alg"> & {
+	alg?: Oidc4vciSigningAlgorithm | null;
+};
+
 export type Oidc4vciCredentialFormat =
 	| "dc+sd-jwt"
 	| "vc+sd-jwt"
@@ -321,11 +326,18 @@ export type Oidc4vciOptions = {
 	 *
 	 * Receives the compact `header.payload` string and must return the base64url-encoded
 	 * signature produced by the key named in the protected header.
-	 * Issuance verifies the signature against the selected public JWK. The
-	 * adapter's `privateKey` field may contain an opaque key handle.
+	 * Issuance verifies the signature against the selected public JWK.
 	 * Provision an active key for each configured algorithm before issuing.
 	 */
 	credentialSigner?: (data: string) => Awaitable<string>;
+	/**
+	 * Read public key metadata for `credentialSigner`. Defaults to a
+	 * public-column projection of the `jwks` table. Keys must also be
+	 * present in the issuer's published JWKS.
+	 */
+	getCredentialSigningKeys?: (
+		ctx: GenericEndpointContext,
+	) => Awaitable<readonly CredentialSigningKey[]>;
 	/**
 	 * Resolve additional protected headers for SD-JWT VCs and locally signed
 	 * status list JWTs. The callback receives the public JWK of the selected key.

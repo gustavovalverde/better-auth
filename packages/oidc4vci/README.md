@@ -2,19 +2,25 @@
 
 Set `signingAlgorithm` on a credential configuration to choose the algorithm for the issuer's signature. A configuration that omits it uses the JWT plugin's primary algorithm. Each SD-JWT VC configuration advertises its one algorithm in `credential_signing_alg_values_supported`.
 
-For local signing, configure additional classical algorithms in the JWT plugin's `jwks.keyPairConfigs` to enable key creation on first use. Setting `signingAlgorithm: "ML-DSA-65"` on the credential configuration or status list also enables local generation for that algorithm. When a key expires, issuance selects or mints another key for the same algorithm. Keep retired public keys available for as long as credentials they signed can still be presented.
+For local signing, list every non-primary algorithm in the JWT plugin's `jwks.keyPairConfigs`. OID4VCI checks this configuration at startup. When the JWT plugin uses a custom `adapter.getJwks`, non-primary local credential signing also requires a custom `jwt.sign` for ordinary JWTs. With the built-in key store, set `advanced.database.defaultFindManyLimit` high enough to publish active and retired signing keys. Keep retired public keys available for as long as credentials they signed can still be presented.
 
-If an external service holds your private key, configure `credentialSigner` and provide an active public JWK for each configured algorithm through the JWT plugin's `adapter.getJwks`. The adapter's `privateKey` field can hold an opaque handle. If no active key matches, issuance fails before calling the signer. Use the protected header's `kid` to choose the external key when signing the supplied `header.payload` string. Return the base64url-encoded signature. Issuance verifies it against the selected public JWK.
+If an external service holds your private key, configure `credentialSigner`. OID4VCI reads public metadata from the `jwks` table by default. You can supply that metadata from another store with `getCredentialSigningKeys`, which accepts ML-DSA-65 keys. For a custom JWT `adapter.getJwks`, configure `jwks.remoteUrl` to point to the public JWKS. Issuance requires an active key published in that JWKS or the built-in JWKS and verifies the returned signature against its public key. Use the protected header's `kid` to choose the external key, sign the supplied `header.payload` string, and return the base64url-encoded signature.
 
 The following plugin options use RS256 with a 3072-bit key for the default credential configuration and ML-DSA-65 for an opt-in configuration. Use them with the OAuth provider plugin and your issuer's credential settings. ML-DSA-65 requires issuer and verifier runtimes with ML-DSA Web Crypto support. Its public key is an [AKP JWK](https://www.rfc-editor.org/rfc/rfc9964.html#section-3).
 
 ```ts
 import { oidc4vci } from "@better-auth/oidc4vci"
-import { jwt } from "better-auth/plugins/jwt"
+import { jwt, type JWKOptions } from "better-auth/plugins/jwt"
+
+// Beta.12 accepts ML-DSA-65 at runtime. Its JWT config type predates that support.
+const keyPairConfigs: Array<JWKOptions | { alg: "ML-DSA-65" }> = [
+  { alg: "ML-DSA-65" },
+]
 
 const jwtPlugin = jwt({
   jwks: {
     keyPairConfig: { alg: "RS256", modulusLength: 3072 },
+    keyPairConfigs: keyPairConfigs as JWKOptions[],
   },
 })
 
