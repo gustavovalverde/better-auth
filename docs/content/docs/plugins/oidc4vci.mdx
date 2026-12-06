@@ -1,0 +1,18 @@
+---
+icon: pluginsJWT
+sidebarTitle: "OIDC4VCI"
+title: OpenID for Verifiable Credential Issuance
+description: Configure the clock and expiry for SD-JWT credentials.
+---
+
+The `@better-auth/oidc4vci` plugin issues SD-JWT verifiable credentials. Use the plugin with the [OAuth Provider](/docs/plugins/oauth-provider) and [JWT](/docs/plugins/jwt) plugins.
+
+## Credential clock
+
+`credentialClock` <span className="opacity-70">`() => number | Promise<number>`</span>
+
+The plugin defaults to `Date.now()`. If your database determines when evidence expires, set `credentialClock` to a server-side callback that reads the current time from that database. Return a finite Unix timestamp in milliseconds. Use a time source you control because its readings determine whether the issuer can release a credential.
+
+One reading sets the credential's `iat` in whole seconds and determines the default `exp` using `credentialExpiresInSeconds`. If you set `resolveCredentialExpiry`, the credential uses the earlier of the default expiry and the returned deadline, rounded down to whole seconds.
+
+The issuer reads the clock again before and after signing. For deferred issuance it also checks after consuming the transaction. If the effective expiry has been reached, issuance returns `credential_request_denied` and removes the provisional status entry. If the clock throws, rejects, or returns a non-finite value, issuance aborts and removes the provisional status entry.

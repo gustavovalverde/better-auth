@@ -20,6 +20,7 @@
     "organization",
     "---OAuth & OIDC Providers---",
     "oauth-provider",
+    "oidc4vci",
     "mcp",
     "device-authorization",
     "ciba",

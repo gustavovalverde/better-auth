@@ -96,7 +96,7 @@ export async function issueCredential(
 		format,
 	});
 	try {
-		const iat = Math.floor(Date.now() / 1000);
+		const iat = Math.floor((await readCredentialClock(options)) / 1000);
 		let exp = iat + credentialLifetimeSeconds(options);
 		if (options.resolveCredentialExpiry) {
 			const expiry = await options.resolveCredentialExpiry({
@@ -114,7 +114,7 @@ export async function issueCredential(
 			}
 			exp = Math.min(exp, Math.floor(expiry.getTime() / 1000));
 		}
-		assertFutureCredentialExpiry(exp);
+		await assertFutureCredentialExpiry(options, exp);
 		const credential = await signCredential(ctx, options, {
 			cfg,
 			jwtOptions: jwtPlugin.options,
@@ -129,10 +129,10 @@ export async function issueCredential(
 				uri: getStatusListUri(ctx, options, entry.statusListId),
 			},
 		});
-		assertFutureCredentialExpiry(exp);
+		await assertFutureCredentialExpiry(options, exp);
 		if (input.completeIssuance) {
 			await input.completeIssuance();
-			assertFutureCredentialExpiry(exp);
+			await assertFutureCredentialExpiry(options, exp);
 		}
 		return credential;
 	} catch (error) {
@@ -181,8 +181,23 @@ function credentialLifetimeSeconds(options: Oidc4vciOptions) {
 	return options.credentialExpiresInSeconds ?? 31536000;
 }
 
-function assertFutureCredentialExpiry(exp: number) {
-	if (exp * 1000 <= Date.now()) {
+async function readCredentialClock(options: Oidc4vciOptions) {
+	const now = options.credentialClock
+		? await options.credentialClock()
+		: Date.now();
+	if (!Number.isFinite(now)) {
+		throw new APIError("INTERNAL_SERVER_ERROR", {
+			message: "credentialClock must return finite Unix milliseconds",
+		});
+	}
+	return now;
+}
+
+async function assertFutureCredentialExpiry(
+	options: Oidc4vciOptions,
+	exp: number,
+) {
+	if (exp * 1000 <= (await readCredentialClock(options))) {
 		throwOidc4vciCredentialError(
 			"credential_request_denied",
 			"credential expiry must be in the future",
@@ -252,7 +267,7 @@ async function signCredential(
 		options,
 		signingKey,
 	);
-	assertFutureCredentialExpiry(input.exp);
+	await assertFutureCredentialExpiry(options, input.exp);
 	return issueSdJwtCredential({
 		payload,
 		signingKey,

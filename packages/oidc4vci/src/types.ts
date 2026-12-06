@@ -212,6 +212,15 @@ export type Oidc4vciOptions = {
 	 */
 	credentialExpiresInSeconds?: number;
 	/**
+	 * Read the issuer's current time in Unix milliseconds. One reading sets
+	 * the credential's `iat` and default `exp`. The plugin reads the clock
+	 * again before and after signing and after completing deferred issuance.
+	 * A failed clock reading aborts issuance.
+	 *
+	 * @default Date.now
+	 */
+	credentialClock?: () => Awaitable<number>;
+	/**
 	 * Revalidate the claim evidence and resolve the latest time a credential
 	 * may remain valid. Called after allocating the status entry and before
 	 * signing an immediate or deferred credential. The signed expiry is the

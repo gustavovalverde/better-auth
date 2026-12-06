@@ -269,6 +269,8 @@ const externalRow = {
 	publicKey: JSON.stringify(externalPublicJwk),
 	createdAt: new Date(),
 };
+const credentialIat = Math.floor(Date.now() / 1000) - 120;
+const evidenceExpiry = credentialIat + 60;
 async function resolvePublishedJwks({ adapter }) {
 	const rows = await adapter.findMany({
 		model: "jwks",
@@ -289,6 +291,8 @@ const external = await createIssuer(
 	[classical],
 	{ jwks: { remoteUrl: `${baseURL}/keys`, keyPairConfig: { alg: "EdDSA" } } },
 	{
+		credentialClock: async () => credentialIat * 1000,
+		resolveCredentialExpiry: () => new Date(evidenceExpiry * 1000),
 		getCredentialSigningKeys: () => [externalRow],
 		resolvePublishedJwks: ({ context }, signal) => {
 			assert.ok(signal instanceof AbortSignal);
@@ -305,12 +309,18 @@ const external = await createIssuer(
 		},
 	},
 );
-const { protectedHeader } = await jwtVerify(
+const externalCredential = await jwtVerify(
 	await issue(external, classical.id),
 	externalKey.publicKey,
-	{ algorithms: ["EdDSA"], issuer: baseURL },
+	{
+		algorithms: ["EdDSA"],
+		issuer: baseURL,
+		currentDate: new Date(credentialIat * 1000),
+	},
 );
-assert.equal(protectedHeader.kid, externalRow.id);
+assert.equal(externalCredential.protectedHeader.kid, externalRow.id);
+assert.equal(externalCredential.payload.iat, credentialIat);
+assert.equal(externalCredential.payload.exp, evidenceExpiry);
 const externalContext = await external.auth.$context;
 assert.equal(await externalContext.adapter.count({ model: "jwks" }), 0);
 const { token: ordinaryToken } = await external.auth.api.signJWT({
@@ -323,5 +333,5 @@ const ordinaryJwt = await jwtVerify(
 );
 assert.notEqual(ordinaryJwt.protectedHeader.kid, externalRow.id);
 console.log(
-	"Loaded 4 packed plugins and verified 3 credentials, 1 status list, and 2 default JWTs, including one after external issuance. Checked publisher hooks, public JWKS quota, the resolver signal, and metadata-only algorithm discovery.",
+	"Loaded 4 packed plugins and verified 3 credentials, 1 status list, and 2 default JWTs, including one after external issuance. Checked the credential clock, publisher hooks, public JWKS quota, the resolver signal, and metadata-only algorithm discovery.",
 );

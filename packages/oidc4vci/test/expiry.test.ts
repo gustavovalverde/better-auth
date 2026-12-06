@@ -12,6 +12,11 @@ import {
 } from "./issuer";
 
 const lifetimeSeconds = 300;
+const issuedCredentialModel = "oidc4vciIssuedCredential";
+const expiryError = {
+	error: "credential_request_denied",
+	error_description: "credential expiry must be in the future",
+};
 
 describe.each(["immediate", "deferred"] as const)(
 	"%s credential expiry",
@@ -73,7 +78,9 @@ describe.each(["immediate", "deferred"] as const)(
 					resolveCredentialExpiry,
 				});
 				expect(resolveCredentialExpiry).not.toHaveBeenCalled();
+				const beforeIssuance = Math.floor(Date.now() / 1000);
 				const response = await request.issue();
+				const afterIssuance = Math.floor(Date.now() / 1000);
 				expect(response.status).toBe(200);
 				const credential = readCredential(await response.json());
 				const { payload } = await jwtVerify(
@@ -81,6 +88,8 @@ describe.each(["immediate", "deferred"] as const)(
 					createLocalJWKSet(await request.issuer.auth.api.getJwks()),
 					{ issuer: BASE_URL },
 				);
+				expect(payload.iat).toBeGreaterThanOrEqual(beforeIssuance);
+				expect(payload.iat).toBeLessThanOrEqual(afterIssuance);
 				const defaultExpiry = payload.iat! + lifetimeSeconds;
 				const { status_list } = payload.status as {
 					status_list: { idx: number };
@@ -102,6 +111,147 @@ describe.each(["immediate", "deferred"] as const)(
 				);
 			},
 		);
+
+		it.each([
+			{ direction: "behind", offset: -120, asyncClock: true },
+			{ direction: "ahead", offset: 120, asyncClock: false },
+		])(
+			"uses a credential clock $direction of the application clock",
+			async ({ offset, asyncClock }) => {
+				const iat = Math.floor(Date.now() / 1000) + offset;
+				const now = iat * 1000 + 789;
+				const deadline = new Date(now + 60_000);
+				const resolveCredentialExpiry = vi.fn(() => deadline);
+				const readClock = vi.fn(() => now + 1_000).mockReturnValueOnce(now);
+				const request = await prepareIssuance({
+					credentialClock: asyncClock ? async () => readClock() : readClock,
+					resolveCredentialExpiry,
+				});
+				expect(readClock).not.toHaveBeenCalled();
+
+				const response = await request.issue();
+				expect(response.status).toBe(200);
+				const credential = readCredential(await response.json());
+				const { payload } = await jwtVerify(
+					credential.split("~")[0]!,
+					createLocalJWKSet(await request.issuer.auth.api.getJwks()),
+					{ issuer: BASE_URL, currentDate: new Date(now) },
+				);
+				expect(payload.iat).toBe(iat);
+				expect(payload.exp).toBe(iat + 60);
+				expect(resolveCredentialExpiry).toHaveBeenCalledWith(
+					expect.objectContaining({
+						defaultExpiresAt: new Date((iat + lifetimeSeconds) * 1000),
+					}),
+				);
+			},
+		);
+
+		it("refuses evidence that expires on the credential clock first", async () => {
+			const deadline = new Date(Date.now() + 60_000);
+			const resolveCredentialHeaders = vi.fn(() => ({}));
+			const request = await prepareIssuance({
+				credentialClock: () => deadline.getTime(),
+				resolveCredentialExpiry: () => deadline,
+				resolveCredentialHeaders,
+			});
+
+			const response = await request.issue();
+			expect(response.status).toBe(400);
+			expect(await response.json()).toMatchObject(expiryError);
+			expect(resolveCredentialHeaders).not.toHaveBeenCalled();
+			const { adapter } = await request.issuer.auth.$context;
+			expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+		});
+
+		it.each(["before", "after"] as const)(
+			"checks the credential clock again %s signing",
+			async (when) => {
+				const deadline = new Date(Date.now() + 60_000);
+				let now = deadline.getTime() - 10_000;
+				let credentialSignatures = 0;
+				const request = await prepareIssuance({
+					credentialClock: () => now,
+					resolveCredentialExpiry: () => deadline,
+					resolveCredentialHeaders() {
+						const sign = crypto.subtle.sign.bind(crypto.subtle);
+						vi.spyOn(crypto.subtle, "sign").mockImplementation(
+							async (...args) => {
+								const signature = await sign(...args);
+								credentialSignatures++;
+								now = deadline.getTime();
+								return signature;
+							},
+						);
+						if (when === "before") now = deadline.getTime();
+						return {};
+					},
+				});
+
+				const response = await request.issue();
+				expect(response.status).toBe(400);
+				expect(await response.json()).toMatchObject(expiryError);
+				expect(credentialSignatures).toBe(when === "before" ? 0 : 1);
+				const { adapter } = await request.issuer.auth.$context;
+				expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+			},
+		);
+
+		it.each(["rejects", "returns NaN"] as const)(
+			"cleans up when the credential clock %s",
+			async (failure) => {
+				const credentialClock =
+					vi.fn<NonNullable<Oidc4vciOptions["credentialClock"]>>();
+				const request = await prepareIssuance({ credentialClock });
+				const { adapter } = await request.issuer.auth.$context;
+				let allocatedCount: number | undefined;
+				credentialClock.mockImplementation(async () => {
+					allocatedCount = await adapter.count({
+						model: issuedCredentialModel,
+					});
+					if (failure === "rejects") throw new Error("test clock unavailable");
+					return Number.NaN;
+				});
+
+				const response = await request.issue();
+				expect(response.status).toBe(500);
+				expect(credentialClock).toHaveBeenCalledOnce();
+				expect(allocatedCount).toBe(1);
+				expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+			},
+		);
+
+		if (mode === "deferred") {
+			it("checks the credential clock again after consuming the transaction", async () => {
+				const deadline = new Date(Date.now() + 60_000);
+				let now = deadline.getTime() - 10_000;
+				const request = await prepareIssuance({
+					credentialClock: () => now,
+					resolveCredentialExpiry: () => deadline,
+				});
+				const { adapter, internalAdapter } = await request.issuer.auth.$context;
+				const consume =
+					internalAdapter.consumeVerificationValue.bind(internalAdapter);
+				vi.spyOn(
+					internalAdapter,
+					"consumeVerificationValue",
+				).mockImplementation(async (identifier) => {
+					const consumed = await consume(identifier);
+					now = deadline.getTime();
+					return consumed;
+				});
+
+				const response = await request.issue();
+				expect(response.status).toBe(400);
+				expect(await response.json()).toMatchObject(expiryError);
+				expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+				const replay = await request.issue();
+				expect(replay.status).toBe(400);
+				expect(await replay.json()).toMatchObject({
+					error: "invalid_transaction_id",
+				});
+			});
+		}
 
 		it("refuses expired evidence without recording an issued credential", async () => {
 			const request = await prepareIssuance({
