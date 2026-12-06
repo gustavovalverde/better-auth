@@ -41,7 +41,8 @@ describe.each(["immediate", "deferred"] as const)(
 					credentialExpiresInSeconds: lifetimeSeconds,
 					...options,
 					credentialClock: options.credentialClock
-						? () => (issuing ? options.credentialClock!() : Date.now())
+						? (adapter) =>
+								issuing ? options.credentialClock!(adapter) : Date.now()
 						: undefined,
 					resolveClaims: (input) => {
 						issuing = true;
@@ -306,8 +307,8 @@ describe.each(["immediate", "deferred"] as const)(
 					vi.fn<NonNullable<Oidc4vciOptions["credentialClock"]>>();
 				let allocate = true;
 				const request = await prepareIssuance({
-					credentialClock: () => {
-						if (!allocate) return credentialClock();
+					credentialClock: (adapter) => {
+						if (!allocate) return credentialClock(adapter);
 						allocate = false;
 						return Date.now();
 					},

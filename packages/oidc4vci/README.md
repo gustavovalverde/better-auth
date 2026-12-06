@@ -63,17 +63,19 @@ To revalidate the evidence used for the claims, import `credentialIssuanceContex
 
 The issuer calls `resolveCredentialExpiry` after allocating the status entry and before signing, including when completing a deferred request. The callback also receives the entry's `statusListId` and `statusListIndex`. If the evidence has been revoked, return a date at or before the current time. The endpoint returns `credential_request_denied` and removes the unsigned status entry.
 
-Set `credentialClock` to a shared database time source when you run multiple issuer instances. It supplies approval expiry checks, quota checks, and credential timing. If a clock reading or a storage delay leaves freshness uncertain, a deferred poll can retry the same transaction. An immediate request returns a transaction to poll when `deferredIssuance.shouldDefer` is configured. Otherwise, it returns HTTP 503 with `Retry-After`. A wallet can retry with the same credential identifier and a fresh nonce and proof while the identifier and access token remain valid.
+When you run multiple issuer instances, set `credentialClock` to read database time through the adapter it receives. It supplies approval expiry checks, quota checks, and credential timing. If a clock reading or a storage delay leaves freshness uncertain, a deferred poll can retry the same transaction. An immediate request returns a transaction to poll when `deferredIssuance.shouldDefer` is configured. Otherwise, it returns HTTP 503 with `Retry-After`. A wallet can retry with the same credential identifier and a fresh nonce and proof while the identifier and access token remain valid.
 
-The issuer keeps protected claims such as `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, and `vct` in the signed JWT payload whenever they are present. Requested claims and selective disclosure settings only affect user claims.
+The issuer keeps protected claims such as `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, and `vct` in the signed JWT payload whenever they are present. An offer selects top-level claims, and the issuer checks mandatory claims in the final payload. An empty selection uses the configuration’s `sdJwt.disclosures`.
 
 ## Pre-authorized grants
+
+Credentials require an access token minted by the pre-authorized code grant. Remove `scope` from credential configurations.
 
 Redeeming a pre-authorized code stores the token exchange and its credential approval together. If storage fails before the transaction commits, the wallet can redeem the same code again. The issuer saves the configuration and approved claim selection from the grant's authorization details. A request by configuration ID or credential identifier spends that same approval upon publication.
 
 A deferred poll uses the access token from the originating grant. Publication consumes the deferred transaction and grant approval alongside the status write. A failure before commit lets the wallet retry while those approvals and the access token remain valid.
 
-The issuer stores codes, grant approvals, and deferred transactions in `oidc4vciApproval` even when you configure secondary storage. Apply the plugin schema and complete or discard pending deferred transactions before upgrading. Reissue outstanding offers and redeem new grants after the upgrade.
+The issuer stores codes, grant approvals, and deferred transactions in `oidc4vciApproval` even when you configure secondary storage. The offer URI uses an encrypted copy of the code in `oidc4vciOffer`. Redemption clears that copy atomically. Retrieving the URI after redemption returns HTTP 410. Complete or discard pending deferred transactions before applying the schema update. Reissue outstanding offers and redeem new grants after the upgrade.
 
 ## Credential quota
 

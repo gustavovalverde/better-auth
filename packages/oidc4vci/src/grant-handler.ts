@@ -24,6 +24,7 @@ import {
 } from "./quota";
 import type { Oidc4vciOptions } from "./types";
 import { resolveRequestedClaims } from "./utils/claims";
+import { hashCredentialAccessToken } from "./utils/token";
 
 const PRE_AUTH_GRANT_TYPE =
 	"urn:ietf:params:oauth:grant-type:pre-authorized_code";
@@ -39,7 +40,8 @@ type PreAuthorizedCodeValue = {
 	credentialConfigurationId: string;
 	issuerState?: string;
 	txCodeHash?: string;
-	authorizationDetails?: unknown;
+	offerId: string;
+	claims: { path: string[]; mandatory?: boolean }[];
 	credentialAudience?: string;
 };
 
@@ -53,7 +55,11 @@ function invalidGrant(description: string): never {
 function parseCodeValue(raw: string): PreAuthorizedCodeValue | null {
 	try {
 		const value = JSON.parse(raw) as PreAuthorizedCodeValue;
-		return value?.type === VERIFICATION_TYPES.PRE_AUTH_CODE ? value : null;
+		return value?.type === VERIFICATION_TYPES.PRE_AUTH_CODE &&
+			typeof value.offerId === "string" &&
+			Array.isArray(value.claims)
+			? value
+			: null;
 	} catch {
 		return null;
 	}
@@ -199,26 +205,20 @@ export function createPreAuthorizedCodeHandler(
 
 		const credentialIdentifier = generateRandomString(32, "a-z", "A-Z", "0-9");
 
-		const authorizationDetails: OAuthAuthorizationDetail[] = [
-			{
-				type: "openid_credential",
-				credential_configuration_id: value.credentialConfigurationId,
-				credential_identifiers: [credentialIdentifier],
-				claims: Array.isArray(value.authorizationDetails)
-					? value.authorizationDetails[0]?.claims
-					: undefined,
-			},
-		];
-		const approval: CredentialApprovalValue = {
+		const detail = {
+			type: "openid_credential",
+			credential_configuration_id: value.credentialConfigurationId,
+			credential_identifiers: [credentialIdentifier],
+			claims: value.claims,
+		} satisfies OAuthAuthorizationDetail;
+		const approval = {
 			type: VERIFICATION_TYPES.CREDENTIAL_IDENTIFIER,
 			userId: user.id,
 			clientId: client.clientId,
-			credentialConfigurationId: value.credentialConfigurationId,
-			requestedClaims: resolveRequestedClaims(authorizationDetails, {
-				credentialConfigurationId: value.credentialConfigurationId,
-			}),
+			credentialConfigurationId: detail.credential_configuration_id,
+			requestedClaims: resolveRequestedClaims(detail.claims),
 			issuerState: value.issuerState,
-		};
+		} satisfies Omit<CredentialApprovalValue, "tokenHash">;
 		const approvalIdentifier = await provider.hashToken(
 			credentialIdentifier,
 			"credential_identifier",
@@ -230,8 +230,15 @@ export function createPreAuthorizedCodeHandler(
 			reject: () => invalidGrant("invalid pre-authorized code"),
 		};
 		return withCredentialTransaction(ctx, async (adapter) => {
-			const { now } = await readCredentialClock(options);
+			const { now } = await readCredentialClock(options, adapter);
 			await commitIssuanceApprovals(adapter, [codeApproval], new Date(now));
+			const cleared = await adapter.updateMany({
+				model: "oidc4vciOffer",
+				where: [{ field: "id", value: value.offerId }],
+				update: { preAuthorizedCodeEncrypted: "" },
+			});
+			if (cleared !== 1)
+				invalidGrant("pre-authorized code has no active offer");
 			// The provider writes token records directly through the context adapter.
 			const transactionalProvider = getOAuthProviderApi(
 				{
@@ -253,7 +260,7 @@ export function createPreAuthorizedCodeHandler(
 				user,
 				resources,
 				confirmation,
-				authorizationDetails,
+				authorizationDetails: [detail],
 				accessTokenClaims: {
 					credential_configuration_id: value.credentialConfigurationId,
 					issuer_state: value.issuerState,
@@ -262,7 +269,10 @@ export function createPreAuthorizedCodeHandler(
 			await createIssuanceApproval(
 				adapter,
 				approvalIdentifier,
-				approval,
+				{
+					...approval,
+					tokenHash: await hashCredentialAccessToken(tokens.access_token),
+				},
 				new Date((Math.floor(now / 1000) + tokens.expires_in) * 1000),
 			);
 			return tokens;

@@ -4,6 +4,7 @@ import type {
 	StoreTokenType,
 } from "@better-auth/oauth-provider";
 import { getOAuthProviderApi } from "@better-auth/oauth-provider";
+import { createHash } from "@better-auth/utils/hash";
 import { APIError } from "better-auth/api";
 
 /**
@@ -28,4 +29,8 @@ export async function hashIssuerToken(
 	type: StoreTokenType,
 ) {
 	return getProviderApi(ctx).hashToken(token, type);
+}
+
+export function hashCredentialAccessToken(token: string) {
+	return createHash("SHA-256", "hex").digest(token);
 }

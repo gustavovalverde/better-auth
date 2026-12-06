@@ -11,7 +11,7 @@ import {
 import * as z from "zod";
 import { APPROVAL_MODEL, createIssuanceApproval } from "../approval";
 import { readCredentialClock } from "../clock";
-import { VERIFICATION_TYPES } from "../constants";
+import { DEFAULT_SD_DISCLOSURES, VERIFICATION_TYPES } from "../constants";
 import {
 	requireCredentialTransactions,
 	withCredentialTransaction,
@@ -59,6 +59,12 @@ export function createCredentialOfferEndpoint(options: Oidc4vciOptions) {
 			metadata: { noStore: true },
 		},
 		async (ctx) => {
+			if (ctx.body.claims?.some(({ path }) => path.length !== 1)) {
+				throw new APIError("BAD_REQUEST", {
+					error: "invalid_request",
+					error_description: "credential offer claims must use top-level paths",
+				});
+			}
 			const session = ctx.context.session;
 			const cfg = options.credentialConfigurations.find(
 				(c) => c.id === ctx.body.credential_configuration_id,
@@ -111,15 +117,11 @@ export function createCredentialOfferEndpoint(options: Oidc4vciOptions) {
 			const txCodeHash = ctx.body.tx_code
 				? await hashIssuerToken(ctx, ctx.body.tx_code, "tx_code")
 				: undefined;
-			const authorizationDetails = ctx.body.claims?.length
-				? [
-						{
-							type: "openid_credential",
-							credential_configuration_id: cfg.id,
-							claims: ctx.body.claims,
-						},
-					]
-				: undefined;
+			const claims = ctx.body.claims?.length
+				? ctx.body.claims
+				: (cfg.sdJwt?.disclosures ?? DEFAULT_SD_DISCLOSURES).map((name) => ({
+						path: [name],
+					}));
 
 			const encrypted = await symmetricEncrypt({
 				key: ctx.context.secret,
@@ -135,31 +137,10 @@ export function createCredentialOfferEndpoint(options: Oidc4vciOptions) {
 
 			await requireCredentialTransactions(ctx, userId);
 			const offer = await withCredentialTransaction(ctx, async (adapter) => {
-				const now = new Date((await readCredentialClock(options)).now);
+				const now = new Date((await readCredentialClock(options, adapter)).now);
 				const expiresAt = new Date(now.getTime() + expiresInSeconds * 1000);
 
-				await createIssuanceApproval(
-					adapter,
-					identifier,
-					{
-						type: VERIFICATION_TYPES.PRE_AUTH_CODE,
-						clientId,
-						userId,
-						credentialConfigurationId: cfg.id,
-						issuerState: ctx.body.issuer_state,
-						txCodeHash,
-						authorizationDetails,
-						credentialAudience:
-							options.credentialAudience ??
-							resolveCredentialEndpoint(ctx, options),
-					},
-					expiresAt,
-				);
-				await adapter.deleteMany({
-					model: APPROVAL_MODEL,
-					where: [{ field: "expiresAt", operator: "lte", value: now }],
-				});
-				return adapter.create({
+				const stored = await adapter.create({
 					model: "oidc4vciOffer",
 					data: {
 						walletClientId: clientId,
@@ -174,6 +155,29 @@ export function createCredentialOfferEndpoint(options: Oidc4vciOptions) {
 						createdAt: now,
 					},
 				});
+				await createIssuanceApproval(
+					adapter,
+					identifier,
+					{
+						type: VERIFICATION_TYPES.PRE_AUTH_CODE,
+						clientId,
+						userId,
+						credentialConfigurationId: cfg.id,
+						issuerState: ctx.body.issuer_state,
+						txCodeHash,
+						offerId: stored.id,
+						claims,
+						credentialAudience:
+							options.credentialAudience ??
+							resolveCredentialEndpoint(ctx, options),
+					},
+					expiresAt,
+				);
+				await adapter.deleteMany({
+					model: APPROVAL_MODEL,
+					where: [{ field: "expiresAt", operator: "lte", value: now }],
+				});
+				return stored;
 			});
 
 			const issuerIdentifier = resolveCredentialIssuer(ctx, options);
@@ -240,10 +244,15 @@ export function createGetCredentialOfferEndpoint(options: Oidc4vciOptions) {
 					model: "oidc4vciOffer",
 					where: [{ field: "id", value: ctx.query.offer_id }],
 				});
-				const { now } = await readCredentialClock(options);
-				if (!stored || stored.expiresAt.getTime() <= now) {
-					throw new APIError("NOT_FOUND");
+				if (!stored) throw new APIError("NOT_FOUND");
+				if (!stored.preAuthorizedCodeEncrypted) {
+					throw new APIError("GONE", {
+						error: "invalid_request",
+						error_description: "credential offer already redeemed",
+					});
 				}
+				const { now } = await readCredentialClock(options, adapter);
+				if (stored.expiresAt.getTime() <= now) throw new APIError("NOT_FOUND");
 				return stored;
 			});
 

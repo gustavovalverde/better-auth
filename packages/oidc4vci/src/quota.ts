@@ -237,7 +237,7 @@ async function lockCredentialQuota(
 	if (updated !== 1) throw new Error("could not lock the credential quota");
 }
 
-async function retrySQLiteBusy<T>(operation: () => Promise<T>) {
+export async function retrySQLiteBusy<T>(operation: () => Promise<T>) {
 	for (let attempt = 0; ; attempt++) {
 		try {
 			return await operation();

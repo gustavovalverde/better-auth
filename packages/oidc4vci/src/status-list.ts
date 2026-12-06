@@ -110,7 +110,9 @@ export async function createStatusListEntry(
 	const { listId, size } = resolveStatusListOptions(options);
 	const create = async (statusListId: string, index: number) => {
 		try {
-			const createdAt = new Date((await readCredentialClock(options)).now);
+			const createdAt = new Date(
+				(await readCredentialClock(options, ctx.context.adapter)).now,
+			);
 			return await ctx.context.adapter.create<
 				Record<string, unknown>,
 				{

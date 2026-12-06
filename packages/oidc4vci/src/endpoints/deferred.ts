@@ -149,7 +149,9 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 			) =>
 				withCredentialStorage(() =>
 					withCredentialQuotaTransaction(ctx, key, async (current) => {
-						const now = new Date((await readCredentialClock(options)).now);
+						const now = new Date(
+							(await readCredentialClock(options, current)).now,
+						);
 						const currentRecord = await lookup(current);
 						if (
 							!isLiveApproval(currentRecord, now) ||

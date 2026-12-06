@@ -21,6 +21,7 @@ import {
 	liveCredentialReservation,
 	remainingCredentialQuota,
 	reserveCredentialQuota,
+	retrySQLiteBusy,
 	withCredentialQuotaTransaction,
 } from "./quota";
 import {
@@ -36,7 +37,11 @@ import type {
 	RequestedClaim,
 	ResolveClaimsResult,
 } from "./types";
-import { filterClaimsForRequest, resolveClaimsForUser } from "./utils/claims";
+import {
+	filterClaimsForRequest,
+	missingRequiredClaims,
+	resolveClaimsForUser,
+} from "./utils/claims";
 import {
 	getStatusListUri,
 	requireSigningJwtPlugin,
@@ -65,7 +70,7 @@ export const quotaPending = Symbol("credential quota reserved");
  * credential carries no `sub`: SD-JWT VC makes it optional and needs no
  * binding between `sub` and `cnf`, and any identifier in it would let the
  * verifiers it reaches link the holder. `resolveClaims` may return an
- * issuer-assigned `sub` when a deployment needs one.
+ * issuer-assigned `sub` when the grant selects it.
  */
 export async function issueCredential(
 	ctx: GenericEndpointContext,
@@ -74,7 +79,7 @@ export async function issueCredential(
 		cfg: CredentialConfiguration;
 		user: User;
 		binding: HolderBinding;
-		requestedClaims: RequestedClaim[] | null;
+		requestedClaims: RequestedClaim[];
 		credentialIdentifier?: string;
 		prepareCompletion?: (
 			adapter: DBTransactionAdapter,
@@ -107,26 +112,19 @@ export async function issueCredential(
 		});
 	}
 	const signedNotBefore = nbf === undefined ? null : new Date(nbf * 1000);
-	const { claims, missingMandatory } = filterClaimsForRequest(
-		resolvedClaims,
-		requestedClaims,
-	);
-	if (missingMandatory.length) {
-		throwOidc4vciCredentialError(
-			"credential_request_denied",
-			`missing required claims: ${missingMandatory.join(", ")}`,
-		);
-	}
+	const claims = filterClaimsForRequest(resolvedClaims, requestedClaims);
 
 	const scope = { userId: user.id, credentialConfigurationId: cfg.id };
 	const key = await ensureCredentialQuota(ctx, scope);
 	const format = cfg.format ?? "dc+sd-jwt";
 	const entry = await withCredentialStorage(() =>
-		createStatusListEntry(ctx, options, {
-			userId: user.id,
-			credentialConfigurationId: cfg.id,
-			format,
-		}),
+		retrySQLiteBusy(() =>
+			createStatusListEntry(ctx, options, {
+				userId: user.id,
+				credentialConfigurationId: cfg.id,
+				format,
+			}),
+		),
 	);
 	const owned = [
 		{ field: "id", value: entry.id },
@@ -137,7 +135,7 @@ export async function issueCredential(
 			ctx,
 			key,
 			async (adapter) => {
-				const { now } = await readCredentialClock(options);
+				const { now } = await readCredentialClock(options, adapter);
 				const sampled = new Date(now);
 				for (const { record, reject } of approvals) {
 					if (!isLiveApproval(record, sampled)) reject();
@@ -184,7 +182,7 @@ export async function issueCredential(
 			);
 		}
 		const signedExpiresAt = new Date(exp * 1000);
-		await assertFutureCredentialExpiry(options, exp);
+		await assertFutureCredentialExpiry(options, ctx.context.adapter, exp);
 		const credential = await signCredential(ctx, options, {
 			cfg,
 			jwtOptions: jwtPlugin.options,
@@ -200,7 +198,11 @@ export async function issueCredential(
 				uri: getStatusListUri(ctx, options, entry.statusListId),
 			},
 		});
-		const signingFreshness = await assertFutureCredentialExpiry(options, exp);
+		const signingFreshness = await assertFutureCredentialExpiry(
+			options,
+			ctx.context.adapter,
+			exp,
+		);
 		const publishBy = new Date(
 			Math.min(
 				entry.quotaReservationExpiresAt.getTime(),
@@ -208,7 +210,7 @@ export async function issueCredential(
 			),
 		);
 		await withCredentialQuotaTransaction(ctx, key, async (adapter) => {
-			const now = new Date((await readCredentialClock(options)).now);
+			const now = new Date((await readCredentialClock(options, adapter)).now);
 			if (!signingFreshness.isFresh() || publishBy <= now)
 				throw issuancePending;
 			if (
@@ -235,6 +237,7 @@ export async function issueCredential(
 			async (adapter) => {
 				const freshness = await assertFutureCredentialExpiry(
 					options,
+					adapter,
 					exp,
 					true,
 				);
@@ -274,7 +277,12 @@ export async function issueCredential(
 			},
 		);
 		try {
-			await assertFutureCredentialExpiry(options, exp, true);
+			await assertFutureCredentialExpiry(
+				options,
+				ctx.context.adapter,
+				exp,
+				true,
+			);
 			if (!isFresh()) throw issuancePending;
 		} catch (error) {
 			await withCredentialQuotaTransaction(ctx, key, async (adapter) => {
@@ -324,10 +332,11 @@ function denyExpiredCredential(): never {
 
 async function assertFutureCredentialExpiry(
 	options: Oidc4vciOptions,
+	adapter: DBTransactionAdapter,
 	exp: number,
 	retryIfExpired = false,
 ) {
-	const { now, startedAt } = await readCredentialClock(options);
+	const { now, startedAt } = await readCredentialClock(options, adapter);
 	const deadline = exp * 1000;
 	if (now >= deadline) {
 		if (retryIfExpired) throw issuancePending;
@@ -350,7 +359,7 @@ async function signCredential(
 		format: Oidc4vciCredentialFormat;
 		claims: ResolveClaimsResult;
 		binding: HolderBinding;
-		requestedClaims: RequestedClaim[] | null;
+		requestedClaims: RequestedClaim[];
 		iat: number;
 		exp: number;
 		nbf?: number;
@@ -376,6 +385,13 @@ async function signCredential(
 		},
 	};
 
+	const missing = missingRequiredClaims(payload, requestedClaims);
+	if (missing.length) {
+		throwOidc4vciCredentialError(
+			"credential_request_denied",
+			`missing required claims: ${missing.join(", ")}`,
+		);
+	}
 	const disclosureFrame = buildDisclosureFrame(cfg, payload, requestedClaims);
 	// SD-JWT signs raw input using the issuer's keyring. jwt.sign signs
 	// complete JWTs and may be configured separately for OAuth tokens.
@@ -405,7 +421,7 @@ async function signCredential(
 		options,
 		signingKey,
 	);
-	await assertFutureCredentialExpiry(options, input.exp);
+	await assertFutureCredentialExpiry(options, ctx.context.adapter, input.exp);
 	return issueSdJwtCredential({
 		payload,
 		signingKey,

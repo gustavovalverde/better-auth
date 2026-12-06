@@ -82,7 +82,7 @@ it("rejects a token whose configuration claim disagrees with its approval", asyn
 		}),
 		oidc4vci: {
 			credentialConfigurations: [
-				{ id: CONFIG_ID, vct: "urn:example:approved", scope: "openid" },
+				{ id: CONFIG_ID, vct: "urn:example:approved" },
 			],
 		},
 	});
@@ -138,8 +138,12 @@ it("reads the issuance clock inside the reservation and publication transactions
 	const reads: boolean[] = [];
 	const issuer = await createIssuer({
 		oidc4vci: {
-			credentialClock: async () => {
-				if (adapter) reads.push((await getCurrentAdapter(adapter)) !== adapter);
+			credentialClock: async (...connections: unknown[]) => {
+				if (adapter) {
+					const active = await getCurrentAdapter(adapter);
+					expect(connections[0]).toBe(active);
+					reads.push(active !== adapter);
+				}
 				return now;
 			},
 		},

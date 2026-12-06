@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
 import type { JWSAlgorithms } from "better-auth/plugins/jwt";
 import type { Session, User } from "better-auth/types";
 import type { JSONWebKeySet, JWK } from "jose";
@@ -53,7 +54,7 @@ export type ResolveClaimsInput = {
 	user: User;
 	credentialConfigurationId: string;
 	credentialIdentifier?: string;
-	requestedClaims?: RequestedClaim[] | null;
+	requestedClaims: RequestedClaim[];
 };
 
 export type ResolveClaimsResult = Record<string | symbol, unknown>;
@@ -154,14 +155,12 @@ export type Oidc4vciOptions = {
 		 * JWT plugin's primary key algorithm (EdDSA when unset).
 		 */
 		signingAlgorithm?: Oidc4vciSigningAlgorithm;
-		/** OAuth scope that requests this configuration (OID4VCI 1.0 §12.2.4). */
-		scope?: string;
 		sdJwt?: {
 			/**
 			 * Top-level claims to make selectively disclosable. `iat`, `exp`,
 			 * and `nbf` are kept in the signed JWT payload when present.
 			 * Defaults to ["name", "email", "email_verified"] when omitted.
-			 * Set to [] to disable selective disclosure.
+			 * Set to [] to omit user claims when the offer leaves its selection empty.
 			 */
 			disclosures?: string[];
 			/**
@@ -173,7 +172,7 @@ export type Oidc4vciOptions = {
 		};
 	}[];
 	/**
-	 * Resolve claim values to include in the issued SD-JWT VC.
+	 * Resolve claim values for the grant’s approved selection.
 	 *
 	 * When omitted, defaults to the user profile (name, email, email_verified).
 	 */
@@ -212,11 +211,12 @@ export type Oidc4vciOptions = {
 	 * Time authority for issuance approvals, quota, and signed validity. Return
 	 * the current Unix time in milliseconds. Use a shared database clock when
 	 * issuer instances share a database. The issuer samples it inside the
-	 * transactions that check expiry and update quota.
+	 * transactions that check expiry and update quota. Read through the
+	 * supplied adapter to use the active connection when one is held.
 	 *
 	 * @default Date.now
 	 */
-	credentialClock?: () => Awaitable<number>;
+	credentialClock?: (adapter: DBTransactionAdapter) => Awaitable<number>;
 	/**
 	 * Revalidate the claim evidence and resolve the latest time a credential
 	 * may remain valid. Called after allocating the status entry and before

@@ -286,47 +286,50 @@ it.each(["returns null", "throws"] as const)(
 	},
 );
 
-it("grants one initial lease when both issuers try to create it", async () => {
-	const finishSigning = Promise.withResolvers<void>();
-	const resolveCredentialHeaders = vi.fn(async () => {
-		await finishSigning.promise;
-		return {};
-	});
-	const { adapter, poll, pollSecond, transaction_id } = await startDeferred({
-		resolveCredentialHeaders,
-	});
-
-	const polls = [poll(), pollSecond()];
-	try {
-		const pending = await Promise.race(polls);
-		expect(pending.status, await pending.clone().text()).toBe(202);
-		expect(await pending.clone().json()).toMatchObject({
-			transaction_id,
-			error: "issuance_pending",
+it.each(Array.from({ length: 50 }, (_, index) => index + 1))(
+	"completes two concurrent SQLite polls without a storage error (run %i)",
+	async () => {
+		const finishSigning = Promise.withResolvers<void>();
+		const resolveCredentialHeaders = vi.fn(async () => {
+			await finishSigning.promise;
+			return {};
 		});
-		expect(
-			await adapter.count({
-				model: "oidc4vciApproval",
-				where: [{ field: "leaseOwner", operator: "ne", value: null }],
-			}),
-		).toBe(1);
+		const { adapter, poll, pollSecond, transaction_id } = await startDeferred({
+			resolveCredentialHeaders,
+		});
 
-		finishSigning.resolve();
-		const issued = (await Promise.all(polls)).find((res) => res !== pending)!;
-		expect(issued.status).toBe(200);
-		expect(readCredential(await issued.json())).toBeTypeOf("string");
-		expect(resolveCredentialHeaders).toHaveBeenCalledOnce();
-		expect(
-			await adapter.count({
-				model: "oidc4vciApproval",
-				where: [{ field: "leaseOwner", operator: "ne", value: null }],
-			}),
-		).toBe(0);
-	} finally {
-		finishSigning.resolve();
-		await Promise.allSettled(polls);
-	}
-});
+		const polls = [poll(), pollSecond()];
+		try {
+			const pending = await Promise.race(polls);
+			expect(pending.status, await pending.clone().text()).toBe(202);
+			expect(await pending.clone().json()).toMatchObject({
+				transaction_id,
+				error: "issuance_pending",
+			});
+			expect(
+				await adapter.count({
+					model: "oidc4vciApproval",
+					where: [{ field: "leaseOwner", operator: "ne", value: null }],
+				}),
+			).toBe(1);
+
+			finishSigning.resolve();
+			const issued = (await Promise.all(polls)).find((res) => res !== pending)!;
+			expect(issued.status).toBe(200);
+			expect(readCredential(await issued.json())).toBeTypeOf("string");
+			expect(resolveCredentialHeaders).toHaveBeenCalledOnce();
+			expect(
+				await adapter.count({
+					model: "oidc4vciApproval",
+					where: [{ field: "leaseOwner", operator: "ne", value: null }],
+				}),
+			).toBe(0);
+		} finally {
+			finishSigning.resolve();
+			await Promise.allSettled(polls);
+		}
+	},
+);
 
 it.each(["database", "database and cache"] as const)(
 	"recovers an expired lease at quota one using %s and fences the old owner",

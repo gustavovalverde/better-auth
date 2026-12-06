@@ -1,9 +1,13 @@
+import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
 import { APIError } from "better-auth/api";
 import type { Oidc4vciOptions } from "./types";
 
 const CREDENTIAL_CLOCK_TIMEOUT_MS = 5_000;
 
-export async function readCredentialClock(options: Oidc4vciOptions) {
+export async function readCredentialClock(
+	options: Oidc4vciOptions,
+	adapter: DBTransactionAdapter,
+) {
 	const startedAt = performance.now();
 	if (!options.credentialClock) {
 		return { now: Date.now(), startedAt };
@@ -17,7 +21,10 @@ export async function readCredentialClock(options: Oidc4vciOptions) {
 				CREDENTIAL_CLOCK_TIMEOUT_MS,
 			);
 		});
-		const now = await Promise.race([options.credentialClock(), deadline]);
+		const now = await Promise.race([
+			options.credentialClock(adapter),
+			deadline,
+		]);
 		if (
 			!Number.isFinite(now) ||
 			!Number.isFinite(new Date(now).getTime()) ||

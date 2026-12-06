@@ -354,7 +354,9 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				});
 				await withCredentialStorage(() =>
 					withCredentialQuotaTransaction(ctx, key, async (adapter) => {
-						const now = new Date((await readCredentialClock(options)).now);
+						const now = new Date(
+							(await readCredentialClock(options, adapter)).now,
+						);
 						const current = await adapter.findOne<ApprovalRecord>({
 							model: APPROVAL_MODEL,
 							where: [{ field: "id", value: approval.record.id }],

@@ -80,7 +80,7 @@ describe("oidc4vci - pre-authorized code grant", async () => {
 			});
 			const { headers } = await fixture.signInWithTestUser();
 			const clientId = await fixture.createWalletClient(headers);
-			const { code } = await fixture.createOffer(headers, {
+			const { code, offer } = await fixture.createOffer(headers, {
 				client_id: clientId,
 				credential_configuration_id: CONFIG_ID,
 			});
@@ -112,6 +112,9 @@ describe("oidc4vci - pre-authorized code grant", async () => {
 			);
 			expect((await fixture.redeem({ code, clientId })).status).toBe(500);
 			expect(failed).toHaveBeenCalledOnce();
+			expect(
+				(await fixture.customFetchImpl(offer.credential_offer_uri)).status,
+			).toBe(200);
 			const retry = await fixture.redeem({ code, clientId });
 			expect(retry.status, await retry.clone().text()).toBe(200);
 			expect(await adapter.count({ model: "oauthAccessToken" })).toBe(1);

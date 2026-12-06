@@ -86,7 +86,6 @@ function buildCredentialConfigurations(
 						],
 					}
 				: {}),
-			...(cfg.scope ? { scope: cfg.scope } : {}),
 			cryptographic_binding_methods_supported: ["jwk"],
 			proof_types_supported: Object.fromEntries(
 				proofTypes.map((proofType) => [

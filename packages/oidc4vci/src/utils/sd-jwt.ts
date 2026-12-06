@@ -1,11 +1,7 @@
 import { SDJwtVcInstance } from "@sd-jwt/sd-jwt-vc";
 import { APIError } from "better-auth/api";
 import { base64url, compactVerify } from "jose";
-import {
-	DEFAULT_SD_DISCLOSURES,
-	PROTECTED_CREDENTIAL_CLAIMS,
-	SD_HASH_ALG,
-} from "../constants";
+import { PROTECTED_CREDENTIAL_CLAIMS, SD_HASH_ALG } from "../constants";
 import type { RequestedClaim, SdJwtDisclosureFrame } from "../types";
 
 /**
@@ -37,21 +33,13 @@ function randomSalt(length: number) {
 }
 
 export function buildDisclosureFrame(
-	config: {
-		sdJwt?: { disclosures?: string[]; decoyCount?: number };
-	},
-	payload?: Record<string, unknown>,
-	requestedClaims?: RequestedClaim[] | null,
+	config: { sdJwt?: { decoyCount?: number } },
+	payload: Record<string, unknown>,
+	requestedClaims: RequestedClaim[],
 ): SdJwtDisclosureFrame | undefined {
-	const configured = config.sdJwt?.disclosures;
-	const requestedDisclosures = requestedClaims
-		? requestedClaims
-				.filter((claim) => !claim.mandatory)
-				.map((claim) => claim.name)
-		: null;
-	const disclosures = requestedDisclosures ??
-		configured ?? [...DEFAULT_SD_DISCLOSURES];
-	if (!Array.isArray(disclosures)) return undefined;
+	const disclosures = requestedClaims
+		.filter((claim) => !claim.mandatory)
+		.map((claim) => claim.name);
 	const filtered = disclosures.filter((claim) => {
 		if (typeof claim !== "string" || PROTECTED_CREDENTIAL_CLAIMS.has(claim))
 			return false;

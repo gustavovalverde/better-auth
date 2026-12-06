@@ -9,11 +9,15 @@ import {
 } from "./openid4vc-helpers";
 
 describe("oidc4vci - issuer metadata and offers", async () => {
+	// JavaScript applications may still supply the former metadata setting.
+	const legacyConfiguration = {
+		id: CONFIG_ID,
+		vct: "urn:example:kyc:v1",
+		scope: "kyc",
+	};
 	const issuer = await createIssuer({
 		oidc4vci: {
-			credentialConfigurations: [
-				{ id: CONFIG_ID, vct: "urn:example:kyc:v1", scope: "kyc" },
-			],
+			credentialConfigurations: [legacyConfiguration],
 			proofValidators: {
 				attestation: async () => {
 					throw new Error("not used");
@@ -39,7 +43,7 @@ describe("oidc4vci - issuer metadata and offers", async () => {
 		expect(metadata.nonce_endpoint).toBe(`${AUTH_BASE_URL}/oidc4vci/nonce`);
 		const cfg = metadata.credential_configurations_supported[CONFIG_ID];
 		expect(cfg.format).toBe("dc+sd-jwt");
-		expect(cfg.scope).toBe("kyc");
+		expect(cfg).not.toHaveProperty("scope");
 		expect(cfg.cryptographic_binding_methods_supported).toEqual(["jwk"]);
 		expect(Object.keys(cfg.proof_types_supported)).toEqual([
 			"jwt",

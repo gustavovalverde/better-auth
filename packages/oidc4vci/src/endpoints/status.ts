@@ -120,7 +120,9 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 				});
 			const needsQuota = await withCredentialStorage(() =>
 				withCredentialTransaction(ctx, async (adapter) => {
-					const now = new Date((await readCredentialClock(options)).now);
+					const now = new Date(
+						(await readCredentialClock(options, adapter)).now,
+					);
 					if (
 						nextStatus === 0 &&
 						storedCredentialExpiry(credential, options) > now
@@ -138,7 +140,9 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 				const key = await ensureCredentialQuota(ctx, scope);
 				const result = await withCredentialStorage(() =>
 					withCredentialQuotaTransaction(ctx, key, async (adapter) => {
-						const now = new Date((await readCredentialClock(options)).now);
+						const now = new Date(
+							(await readCredentialClock(options, adapter)).now,
+						);
 						const current = await findCredential(adapter);
 						if (!current) return "missing";
 						const expires = storedCredentialExpiry(current, options);

@@ -21,9 +21,32 @@ If you set the JWT plugin's `jwks.remoteUrl`, pass the route's JWKS builder as `
 
 ## Credential clock
 
-`credentialClock` <span className="opacity-70">`() => number | Promise<number>`</span>
+`credentialClock` <span className="opacity-70">`(adapter: DBTransactionAdapter) => number | Promise<number>`</span>
 
 The plugin defaults to `Date.now()`. When issuer instances share a database, set `credentialClock` to a callback that reads time from that database. Return a finite Unix timestamp in milliseconds. The issuer samples this clock inside the transactions that check approval expiry, reserve and publish credentials, and restore status.
+
+Read time through the supplied adapter so the query uses the transaction's connection. For example, expose a PostgreSQL clock view through your Better Auth schema as `databaseClock`, with a string `id` and a date `sampledAt`. Map that view in your ORM when it requires an explicit schema.
+
+```sql
+CREATE VIEW "databaseClock" AS
+SELECT 'clock'::text AS id, clock_timestamp() AS "sampledAt";
+```
+
+```ts
+import type { Oidc4vciOptions } from "@better-auth/oidc4vci";
+
+const credentialClock: NonNullable<Oidc4vciOptions["credentialClock"]> =
+  async (adapter) => {
+    const row = await adapter.findOne<{ sampledAt: Date }>({
+      model: "databaseClock",
+      where: [{ field: "id", value: "clock" }],
+    });
+    if (!row) throw new Error("Database clock is unavailable");
+    return row.sampledAt.getTime();
+  };
+```
+
+Pass `credentialClock` to `oidc4vci()`. The callback also receives an adapter between transactions, such as for the final clock check after publication.
 
 One reading sets the credential's `iat` in whole seconds and determines the default `exp` using `credentialExpiresInSeconds`. If you set `resolveCredentialExpiry`, the credential uses the earlier of the default expiry and the returned deadline, rounded down to whole seconds.
 
@@ -41,13 +64,15 @@ Each clock reading has a five-second timeout. If the callback throws, rejects, t
 
 ## Selective disclosures
 
-The issuer keeps `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, and `vct` in the signed JWT payload whenever they are present. Requests for particular claims filter user claims. The issuer also keeps these protected claims out of selective disclosures.
+The issuer keeps `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, and `vct` in the signed JWT payload whenever they are present. An offer can select top-level claims using one-segment paths. If the selection is empty or omitted, the issuer uses the configuration’s `sdJwt.disclosures`, which defaults to `name`, `email`, and `email_verified`. The issuer excludes other user claims and checks for mandatory claims after adding the protected claims.
 
 ## Pre-authorized grants
 
+Credentials require an access token minted by the pre-authorized code grant. Tokens obtained through the OAuth authorization-code flow receive HTTP 403 with `insufficient_scope` at the credential endpoint. Remove `scope` from credential configurations.
+
 The issuer consumes the pre-authorized code in the transaction that creates the token exchange and its credential approval. A storage failure before commit lets the wallet redeem the same code again. The issuer saves the configuration and approved claim selection from the grant's authorization details. The wallet can request the approved credential using its configuration ID or credential identifier. Either form spends the same approval when the credential is published.
 
-Codes, grant approvals, and deferred transactions use the database table `oidc4vciApproval`. Secondary storage can still hold other Better Auth state.
+Codes, grant approvals, and deferred transactions use the database table `oidc4vciApproval`. Secondary storage can still hold other Better Auth state. `oidc4vciOffer` holds an encrypted copy of the code for offer-URI retrieval. Redemption clears that copy in the token exchange transaction. A later request to the offer URI returns HTTP 410 with `credential offer already redeemed`.
 
 Complete or discard pending deferred transactions before upgrading. Apply the updated schema, then reissue outstanding offers and redeem new grants.
 

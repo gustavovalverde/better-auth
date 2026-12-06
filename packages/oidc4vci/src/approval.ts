@@ -19,7 +19,8 @@ export type CredentialApprovalValue = {
 	userId: string;
 	clientId: string;
 	credentialConfigurationId: string;
-	requestedClaims: RequestedClaim[] | null;
+	requestedClaims: RequestedClaim[];
+	tokenHash: string;
 	issuerState?: string;
 };
 

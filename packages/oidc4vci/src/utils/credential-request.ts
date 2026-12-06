@@ -1,9 +1,10 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { parseAccessTokenAuthorization } from "@better-auth/core/oauth2";
 import type { CredentialApprovalValue } from "../approval";
 import { findIssuanceApproval, parseApproval } from "../approval";
 import { VERIFICATION_TYPES } from "../constants";
 import { throwBearerTokenError, withCredentialStorage } from "../error";
-import { hashIssuerToken } from "./token";
+import { hashCredentialAccessToken, hashIssuerToken } from "./token";
 
 export function rejectCredentialConfiguration(): never {
 	throwBearerTokenError({
@@ -11,6 +12,15 @@ export function rejectCredentialConfiguration(): never {
 		error: "insufficient_scope",
 		errorDescription:
 			"access token not authorized for requested credential configuration",
+	});
+}
+
+function requirePreAuthorizedGrant(): never {
+	throwBearerTokenError({
+		status: "FORBIDDEN",
+		error: "insufficient_scope",
+		errorDescription:
+			"credential issuance requires a pre-authorized code grant",
 	});
 }
 
@@ -31,11 +41,12 @@ export async function requireCredentialApproval(
 	const handles = detail?.credential_identifiers;
 	const handle =
 		Array.isArray(handles) && handles.length === 1 ? handles[0] : null;
+	if (details.length !== 1 || typeof handle !== "string") {
+		requirePreAuthorizedGrant();
+	}
 	if (
-		details.length !== 1 ||
-		typeof handle !== "string" ||
 		detail.credential_configuration_id !==
-			tokenPayload.credential_configuration_id
+		tokenPayload.credential_configuration_id
 	) {
 		rejectCredentialConfiguration();
 	}
@@ -50,6 +61,16 @@ export async function requireCredentialApproval(
 	const value = parseApproval<CredentialApprovalValue>(record);
 	if (!record || value?.type !== VERIFICATION_TYPES.CREDENTIAL_IDENTIFIER)
 		reject();
+	const authorization = parseAccessTokenAuthorization(
+		ctx.headers?.get("authorization"),
+	);
+	if (
+		!authorization ||
+		value.tokenHash !== (await hashCredentialAccessToken(authorization.token))
+	) {
+		requirePreAuthorizedGrant();
+	}
+	if (!Array.isArray(value.requestedClaims)) reject();
 	if (
 		value.userId !== userId ||
 		value.clientId !== clientId ||

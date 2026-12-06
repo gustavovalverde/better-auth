@@ -310,12 +310,12 @@ it.each([false, true])(
 	},
 );
 
-it("limits a pre-authorized grant to its approved configuration even when another shares its scope", async () => {
+it("limits a pre-authorized grant to its approved configuration", async () => {
 	const issuer = await createIssuer({
 		oidc4vci: {
 			credentialConfigurations: [
-				{ id: CONFIG_ID, vct: "urn:example:approved", scope: "openid" },
-				{ id: "other", vct: "urn:example:other", scope: "openid" },
+				{ id: CONFIG_ID, vct: "urn:example:approved" },
+				{ id: "other", vct: "urn:example:other" },
 			],
 		},
 	});
