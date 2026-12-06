@@ -146,22 +146,20 @@ export async function issueCredential(
 			},
 		});
 		const isFresh = await assertFutureCredentialExpiry(options, exp);
-		const setStatus = async (previous: number, status: number) => {
+		const finalize = async () => {
+			await assertCredentialQuota(ctx, options, { userId: user.id, cfg });
 			const adapter = await getCurrentAdapter(ctx.context.adapter);
-			return withCredentialStorage(() =>
+			const updated = await withCredentialStorage(() =>
 				adapter.updateMany({
 					model: "oidc4vciIssuedCredential",
 					where: [
 						{ field: "id", value: entry.id },
-						{ field: "status", value: previous },
+						{ field: "status", value: PROVISIONAL_STATUS },
 					],
-					update: { status },
+					update: { status: 0 },
 				}),
 			);
-		};
-		const finalize = async () => {
-			await assertCredentialQuota(ctx, options, { userId: user.id, cfg });
-			if ((await setStatus(PROVISIONAL_STATUS, 0)) !== 1) {
+			if (updated !== 1) {
 				throw new APIError("INTERNAL_SERVER_ERROR", {
 					error: "server_error",
 					error_description: "could not finalize the credential status entry",
@@ -172,17 +170,9 @@ export async function issueCredential(
 			if (!(await input.completeIssuance(isFresh, finalize)))
 				throw issuancePending;
 		} else {
-			const { adapter, logger } = ctx.context;
+			const { adapter } = ctx.context;
 			if (adapter.options?.adapterConfig.transaction === false) {
 				await finalize();
-				if (!isFresh()) {
-					try {
-						await setStatus(0, PROVISIONAL_STATUS);
-					} catch (error) {
-						logger.error("Could not demote the undelivered credential", error);
-					}
-					throw issuancePending;
-				}
 			} else {
 				await runWithTransaction(adapter, async () => {
 					await finalize();
@@ -190,6 +180,7 @@ export async function issueCredential(
 				});
 			}
 		}
+		if (!isFresh()) throw issuancePending;
 		return credential;
 	} catch (error) {
 		await withCredentialStorage(() =>
@@ -197,7 +188,9 @@ export async function issueCredential(
 				model: "oidc4vciIssuedCredential",
 				where: [
 					{ field: "id", value: entry.id },
-					{ field: "status", value: PROVISIONAL_STATUS },
+					...(error === issuancePending
+						? []
+						: [{ field: "status", value: PROVISIONAL_STATUS }]),
 				],
 			}),
 		);
@@ -296,7 +289,9 @@ async function assertFutureCredentialExpiry(
 		denyExpiredCredential();
 	}
 	// The sample could have been taken at any point in the clock read.
-	const isFresh = () => now + (performance.now() - startedAt) < deadline;
+	const isFresh = () =>
+		now + (performance.now() - startedAt) < deadline &&
+		(options.credentialClock !== undefined || Date.now() < deadline);
 	if (!isFresh()) {
 		throw issuancePending;
 	}

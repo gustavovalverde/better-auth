@@ -335,6 +335,87 @@ describe.each(["immediate", "deferred"] as const)(
 			}
 		});
 
+		/** @see https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1.4 */
+		it.each(
+			mode === "deferred"
+				? (["commit", "lease release", "cache status write"] as const)
+				: (["commit"] as const),
+		)(
+			"keeps issuance retryable when the %s crosses the credential deadline",
+			async (stage) => {
+				const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
+				let reads = 0;
+				const request = await prepareIssuance(
+					{
+						credentialClock: () =>
+							++reads === 4 ? deadline - 2 : deadline - 10_000,
+						resolveCredentialExpiry: () => new Date(deadline),
+						maxValidCredentialsPerUser: 1,
+					},
+					stage === "cache status write" ? createSecondaryStorage() : undefined,
+				);
+				const { adapter } = await request.issuer.auth.$context;
+				const delay = vi.fn(() => vi.advanceTimersByTime(10));
+				if (stage === "commit") {
+					const transaction = adapter.transaction.bind(adapter);
+					vi.spyOn(adapter, "transaction").mockImplementation(async (fn) => {
+						const result = await transaction(fn);
+						if (reads === 4) delay();
+						return result;
+					});
+				} else if (stage === "lease release") {
+					const deleteMany = adapter.deleteMany.bind(adapter);
+					vi.spyOn(adapter, "deleteMany").mockImplementation(async (query) => {
+						const result = await deleteMany(query);
+						if (
+							reads === 4 &&
+							query.model === "oidc4vciDeferredLease" &&
+							query.where.some(({ field }) => field === "owner")
+						)
+							delay();
+						return result;
+					});
+				} else {
+					const updateMany = adapter.updateMany.bind(adapter);
+					vi.spyOn(adapter, "updateMany").mockImplementation(async (query) => {
+						const result = await updateMany(query);
+						if (
+							reads === 4 &&
+							query.model === issuedCredentialModel &&
+							query.update.status === 0
+						)
+							delay();
+						return result;
+					});
+				}
+
+				vi.useFakeTimers({ toFake: ["performance"] });
+				try {
+					const refused = await request.issue();
+					expect(delay).toHaveBeenCalledOnce();
+					if (mode === "deferred") {
+						expect(refused.status).toBe(202);
+						expect(await refused.json()).toEqual({
+							transaction_id: request.transactionId,
+							interval: 1,
+							error: "issuance_pending",
+						});
+					} else {
+						expect(refused.status).toBe(503);
+						expect(refused.headers.get("retry-after")).toBe("1");
+					}
+					expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+					const retry = await request.issue();
+					expect(retry.status).toBe(200);
+					expect(readCredential(await retry.json())).toBeTypeOf("string");
+					if (mode === "deferred")
+						expect((await request.issue()).status).toBe(400);
+				} finally {
+					vi.useRealTimers();
+				}
+			},
+		);
+
 		if (mode === "deferred") {
 			it.each(["returns null", "throws"] as const)(
 				"returns a JSON server error and leaves the transaction when consume %s",
@@ -650,3 +731,63 @@ it("rolls back a late immediate status write when a demotion would fail", async 
 		vi.useRealTimers();
 	}
 });
+
+/** @see https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-8.2 */
+it.each(["database", "cache"] as const)(
+	"lets wallets retry a %s credential identifier once after HTTP 503",
+	async (storage) => {
+		const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
+		let reads = 0;
+		const issuer = await createIssuer({
+			secondaryStorage:
+				storage === "cache" ? createSecondaryStorage() : undefined,
+			oidc4vci: {
+				credentialClock: () => {
+					if (++reads === 4) {
+						vi.advanceTimersByTime(10);
+						return deadline - 2;
+					}
+					return deadline - 10_000;
+				},
+				resolveCredentialExpiry: () => new Date(deadline),
+			},
+		});
+		const { tokens } = await issuer.issueAccessToken();
+		const { adapter } = await issuer.auth.$context;
+		const identifier =
+			tokens.authorization_details?.[0]?.credential_identifiers?.[0];
+		expect(identifier).toBeTypeOf("string");
+		const request = async () => {
+			const { proofJwt } = await createJwtProof({
+				nonce: await issuer.nonce(),
+			});
+			return issuer.requestCredential({
+				accessToken: tokens.access_token,
+				body: {
+					credential_identifier: identifier,
+					proofs: { jwt: [proofJwt] },
+				},
+			});
+		};
+
+		vi.useFakeTimers({ toFake: ["performance"] });
+		try {
+			const refused = await request();
+			expect(refused.status).toBe(503);
+			expect(refused.headers.get("retry-after")).toBe("1");
+			expect(await refused.json()).toMatchObject({ error: "server_error" });
+			expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+			const retries = await Promise.all([request(), request()]);
+			expect(retries.map(({ status }) => status).sort()).toEqual([200, 400]);
+			const issued = retries.find(({ status }) => status === 200)!;
+			expect(readCredential(await issued.json())).toBeTypeOf("string");
+			const rejected = retries.find(({ status }) => status === 400)!;
+			expect(await rejected.json()).toMatchObject({
+				error: "unknown_credential_identifier",
+			});
+			expect(await adapter.count({ model: issuedCredentialModel })).toBe(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	},
+);

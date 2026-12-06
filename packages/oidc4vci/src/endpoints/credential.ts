@@ -18,7 +18,7 @@ import {
 	resolveCredentialEndpoint,
 	resolveCredentialIssuer,
 } from "../utils/resolvers";
-import { hashIssuerToken } from "../utils/token";
+import { hashIssuerToken, restoreConsumedVerification } from "../utils/token";
 import { buildIssuerMetadataResult, getOpenid4vciIssuer } from "./metadata";
 
 const JWT_PROOF_TYP = "openid4vci-proof+jwt";
@@ -362,14 +362,14 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 					"invalid or expired c_nonce",
 				);
 			}
-			if (
-				credentialIdentifierRecord &&
-				!(await withCredentialStorage(() =>
-					ctx.context.internalAdapter.consumeVerificationValue(
-						credentialIdentifierRecord,
-					),
-				))
-			) {
+			const consumedIdentifier = credentialIdentifierRecord
+				? await withCredentialStorage(() =>
+						ctx.context.internalAdapter.consumeVerificationValue(
+							credentialIdentifierRecord,
+						),
+					)
+				: null;
+			if (credentialIdentifierRecord && !consumedIdentifier) {
 				throwOidc4vciCredentialError(
 					"unknown_credential_identifier",
 					"credential_identifier is not recognized",
@@ -441,6 +441,15 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 			});
 			if (credential === null) {
 				if (typeof shouldDefer === "function") return defer(1);
+				if (
+					consumedIdentifier &&
+					!(await restoreConsumedVerification(ctx, consumedIdentifier))
+				) {
+					throwOidc4vciCredentialError(
+						"unknown_credential_identifier",
+						"credential_identifier is not recognized",
+					);
+				}
 				throw new APIError(
 					"SERVICE_UNAVAILABLE",
 					{

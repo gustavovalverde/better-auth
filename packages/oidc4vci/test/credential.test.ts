@@ -345,6 +345,64 @@ describe("oidc4vci - credential endpoint", async () => {
 		expect(disclosedClaims).not.toContain("email_verified");
 	});
 
+	/** @see https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1.4 */
+	it.each([
+		{ source: "offer", timeClaims: ["iat"] },
+		{ source: "offer", timeClaims: ["iat", "nbf", "exp"] },
+		{ source: "configuration", timeClaims: ["iat", "nbf", "exp"] },
+	])(
+		"keeps time claims in the issuer JWT when the $source requests $timeClaims",
+		async ({ source, timeClaims }) => {
+			const disclosures = [...timeClaims, "name"];
+			const nbf = Math.floor(Date.now() / 1000) - 60;
+			const issuer = await createIssuer({
+				oidc4vci: {
+					credentialConfigurations: [
+						{
+							id: CONFIG_ID,
+							vct: "urn:example:kyc:v1",
+							...(source === "configuration" && { sdJwt: { disclosures } }),
+						},
+					],
+					resolveClaims: () => ({ nbf, name: "Holder" }),
+				},
+			});
+			const { tokens } = await issuer.issueAccessToken({
+				offer:
+					source === "offer"
+						? {
+								claims: [
+									...disclosures.map((name) => ({ path: [name] })),
+									...(timeClaims.includes("nbf")
+										? []
+										: [{ path: ["nbf"], mandatory: true }]),
+								],
+							}
+						: undefined,
+			});
+			const { proofJwt } = await createJwtProof({
+				nonce: await issuer.nonce(),
+			});
+			const response = await issuer.requestCredential({
+				accessToken: tokens.access_token,
+				body: {
+					credential_configuration_id: CONFIG_ID,
+					proofs: { jwt: [proofJwt] },
+				},
+			});
+			expect(response.status).toBe(200);
+			const { payload, disclosedClaims } = parseSdJwt(
+				readCredential(await response.json()),
+			);
+			expect(payload).toMatchObject({
+				iat: expect.any(Number),
+				exp: expect.any(Number),
+				nbf,
+			});
+			expect(disclosedClaims).toEqual(["name"]);
+		},
+	);
+
 	it("records the status entry without keeping the credential", async () => {
 		const { tokens, user } = await issuer.issueAccessToken();
 		const { proofJwt } = await createJwtProof({ nonce: await issuer.nonce() });

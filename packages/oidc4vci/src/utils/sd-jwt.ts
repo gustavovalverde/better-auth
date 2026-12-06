@@ -26,6 +26,8 @@ const WEB_CRYPTO_SIGN_PARAMS: Record<
 	"ML-DSA-65": { name: "ML-DSA-65" },
 };
 
+const JWT_TIME_CLAIMS = new Set(["iat", "exp", "nbf"]);
+
 function randomSalt(length: number) {
 	const bytes = new Uint8Array(length);
 	crypto.getRandomValues(bytes);
@@ -49,7 +51,7 @@ export function buildDisclosureFrame(
 		configured ?? [...DEFAULT_SD_DISCLOSURES];
 	if (!Array.isArray(disclosures)) return undefined;
 	const filtered = disclosures.filter((claim) => {
-		if (typeof claim !== "string") return false;
+		if (typeof claim !== "string" || JWT_TIME_CLAIMS.has(claim)) return false;
 		if (payload && payload[claim] === undefined) return false;
 		return true;
 	});

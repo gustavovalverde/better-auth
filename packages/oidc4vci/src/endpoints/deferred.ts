@@ -3,7 +3,6 @@ import {
 	getCurrentAdapter,
 	runWithTransaction,
 } from "@better-auth/core/context";
-import type { SecondaryStorage } from "@better-auth/core/db";
 import { APIError, createAuthEndpoint } from "better-auth/api";
 import type { Verification } from "better-auth/types";
 import type { JWK } from "jose";
@@ -19,7 +18,7 @@ import type { Oidc4vciOptions } from "../types";
 import { verifyCredentialAuthorization } from "../utils/credential-request";
 import { requireCredentialAccessToken } from "../utils/proof";
 import { resolveDeferredEndpoint } from "../utils/resolvers";
-import { hashIssuerToken } from "../utils/token";
+import { hashIssuerToken, restoreConsumedVerification } from "../utils/token";
 import { buildIssuerMetadataResult, getOpenid4vciIssuer } from "./metadata";
 
 const LEASE_MS = 60_000;
@@ -135,40 +134,6 @@ async function claimLease(
 		if (await findLease(adapter, verification.id)) return false;
 		throw error;
 	}
-}
-
-async function consumeCachedTransaction(
-	ctx: GenericEndpointContext,
-	cache: SecondaryStorage,
-	identifier: string,
-	isFresh: () => boolean,
-): Promise<boolean> {
-	const { internalAdapter } = ctx.context;
-	const result = await withCredentialStorage(async () => {
-		if (!isFresh()) return "pending";
-		const consumed = await internalAdapter.consumeVerificationValue(identifier);
-		if (!consumed) {
-			if (isLive(await internalAdapter.findVerificationValue(identifier))) {
-				throw new Error("could not consume the deferred transaction");
-			}
-			return "invalid";
-		}
-		if (isFresh()) return "complete";
-
-		// Cache-only verification has no conditional update. Restore the exact
-		// approved value using the original deadline and the stored identifier.
-		const remaining = consumed.expiresAt.getTime() - Date.now();
-		if (remaining <= 0) return "invalid";
-		await cache.set(
-			`verification:${consumed.identifier}`,
-			JSON.stringify(consumed),
-			Math.ceil(remaining / 1000),
-		);
-		return "pending";
-	});
-	if (result === "invalid")
-		invalidTransaction("invalid or expired transaction_id");
-	return result === "complete";
 }
 
 /**
@@ -351,7 +316,30 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				await requireCurrentApproval();
 				return pending(true);
 			}
-			let completed = false;
+			const consumeApproval = async () => {
+				const consumed = await withCredentialStorage(() =>
+					internalAdapter.consumeVerificationValue(identifier),
+				);
+				if (!consumed) {
+					await requireCurrentApproval();
+					throw new APIError("INTERNAL_SERVER_ERROR", {
+						error: "server_error",
+						error_description: "could not consume the deferred transaction",
+					});
+				}
+				if (
+					consumed.id !== verification.id ||
+					consumed.value !== verification.value
+				)
+					invalidTransaction();
+				return consumed;
+			};
+			let consumed: Verification | null = null;
+			let leaseReleased = false;
+			const releaseLease = () =>
+				withCredentialStorage(() =>
+					adapter.deleteMany({ model: LEASE_MODEL, where: owned }),
+				);
 			try {
 				if (!cacheOnly) await requireCurrentApproval();
 				const user = await withCredentialStorage(() =>
@@ -368,21 +356,14 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 					authorizationDetails,
 					credentialIdentifier: value.credentialIdentifier,
 					completeIssuance: async (isFresh, finalize) => {
+						if (!isFresh()) return false;
 						if (cacheOnly) {
-							if (
-								!(await consumeCachedTransaction(
-									ctx,
-									cacheOnly,
-									identifier,
-									isFresh,
-								))
-							)
-								return false;
+							consumed = await consumeApproval();
+							if (!isFresh()) return false;
 							await finalize();
 							return true;
 						}
-						if (!isFresh()) return false;
-						completed = await runWithTransaction(
+						consumed = await runWithTransaction(
 							adapter,
 							async () => {
 								const txAdapter = await getCurrentAdapter(adapter);
@@ -413,29 +394,14 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 												"could not complete the deferred transaction",
 										});
 									}
-									return false;
+									return null;
 								}
 								if (!isLive(verification))
 									invalidTransaction("invalid or expired transaction_id");
-								if (!isFresh()) return false;
-								const consumed = await withCredentialStorage(() =>
-									internalAdapter.consumeVerificationValue(identifier),
-								);
-								if (!consumed) {
-									await requireCurrentApproval();
-									throw new APIError("INTERNAL_SERVER_ERROR", {
-										error: "server_error",
-										error_description:
-											"could not consume the deferred transaction",
-									});
-								}
-								if (
-									consumed.id !== verification.id ||
-									consumed.value !== verification.value
-								)
-									invalidTransaction();
+								if (!isFresh()) return null;
+								const approval = await consumeApproval();
 								await finalize();
-								return true;
+								return approval;
 							},
 							{
 								onAfterCommitHookError(error) {
@@ -446,28 +412,34 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 								},
 							},
 						);
-						return completed;
+						if (!consumed) return false;
+						try {
+							await releaseLease();
+							leaseReleased = true;
+						} catch (error) {
+							ctx.context.logger.error(
+								"Could not release the completed deferred credential lease",
+								error,
+							);
+						}
+						return true;
 					},
 				});
 				if (credential !== null)
 					return ctx.json({ credentials: [{ credential }] });
-				await requireCurrentApproval();
+				if (consumed) {
+					if (!(await restoreConsumedVerification(ctx, consumed)))
+						invalidTransaction("invalid or expired transaction_id");
+					if (!cacheOnly && !leaseReleased) await releaseLease();
+				} else {
+					await requireCurrentApproval();
+				}
 				return pending(true);
 			} finally {
 				if (cacheOnly) {
 					inFlight.delete(identifier);
-				} else {
-					try {
-						await withCredentialStorage(() =>
-							adapter.deleteMany({ model: LEASE_MODEL, where: owned }),
-						);
-					} catch (error) {
-						if (!completed) throw error;
-						ctx.context.logger.error(
-							"Could not release the completed deferred credential lease",
-							error,
-						);
-					}
+				} else if (!consumed) {
+					await releaseLease();
 				}
 			}
 		},

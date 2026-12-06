@@ -158,7 +158,8 @@ export type Oidc4vciOptions = {
 		scope?: string;
 		sdJwt?: {
 			/**
-			 * Top-level claims to make selectively disclosable.
+			 * Top-level claims to make selectively disclosable. `iat`, `exp`,
+			 * and `nbf` are kept in the signed JWT payload when present.
 			 * Defaults to ["name", "email", "email_verified"] when omitted.
 			 * Set to [] to disable selective disclosure.
 			 */
@@ -210,8 +211,8 @@ export type Oidc4vciOptions = {
 	/**
 	 * Read the issuer's current time in Unix milliseconds. One reading sets
 	 * the credential's `iat` and default `exp`. The plugin reads the clock
-	 * again before and after signing. For deferred issuance the last reading
-	 * also bounds the time spent consuming the transaction.
+	 * again before and after signing. The last reading also bounds the time
+	 * spent completing issuance, including status writes and lease release.
 	 * Each reading has a five-second timeout. A thrown error, rejection,
 	 * timeout, or non-finite result aborts issuance with `server_error`.
 	 *
@@ -317,8 +318,8 @@ export type Oidc4vciOptions = {
 		/**
 		 * Decide whether to defer issuance for a given request.
 		 * If omitted, deferred issuance is disabled. When provided, an
-		 * immediate request may also defer if a slow credential clock
-		 * reading leaves freshness uncertain.
+		 * immediate request may also defer if a delay during issuance
+		 * leaves credential freshness uncertain.
 		 */
 		shouldDefer?: (input: {
 			credentialConfigurationId: string;

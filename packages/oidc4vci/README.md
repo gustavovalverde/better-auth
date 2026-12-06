@@ -57,8 +57,10 @@ To revalidate the evidence used for the claims, import `credentialIssuanceContex
 
 The issuer calls `resolveCredentialExpiry` after allocating the status entry and before signing, including when completing a deferred request. The callback also receives the entry's `statusListId` and `statusListIndex`. If the evidence has been revoked, return a date at or before the current time. The endpoint returns `credential_request_denied` and removes the unsigned status entry. Credential quota accounting uses `credentialExpiresInSeconds`.
 
-If a slow clock reading leaves freshness uncertain, a deferred poll can retry the same transaction. An immediate request returns a transaction to poll when `deferredIssuance.shouldDefer` is configured. Without deferred issuance it returns HTTP 503 with `Retry-After`, and a wallet that used a single-use credential identifier must obtain a new one.
+If a clock reading or a storage delay leaves freshness uncertain, a deferred poll can retry the same transaction. An immediate request returns a transaction to poll when `deferredIssuance.shouldDefer` is configured. Otherwise, it returns HTTP 503 with `Retry-After`. A wallet can retry with the same credential identifier and a fresh nonce and proof while the identifier and access token remain valid.
+
+The issuer keeps `iat`, `exp`, and `nbf` in the signed JWT payload whenever they are present, including when a credential offer or `sdJwt.disclosures` requests selective disclosure.
 
 ## Deferred issuance
 
-The wallet can poll with the same `transaction_id` after a signing failure, as long as the transaction and access token are still valid. The issuer consumes the transaction after successful signing. If polls overlap, only one receives a credential.
+The wallet can poll with the same `transaction_id` after a signing failure, as long as the transaction and access token are still valid. The issuer consumes the transaction when it delivers a fresh credential. If polls overlap, only one receives a credential.
