@@ -40,3 +40,9 @@ const credentialIssuer = oidc4vci({
 In this setup both credentials reference an RS256 status list. The issuer can serve one list to verifiers that already support classical status signatures. The credential's ML-DSA-65 signature protects the credential itself, while the revocation check still depends on RSA. `statusList.signingAlgorithm` applies to every status list from the issuer. Local status-list signing defaults to the JWT plugin's primary algorithm. A custom `jwt.sign` receives the status-list algorithm in its third argument and is responsible for the complete signed header.
 
 For certificate-based verification, `createX5cHeaders(chain)` from `@better-auth/haip` includes the chain when its leaf public key matches the selected signing key. Rotate the certificate with its signing key where the verifier requires `x5c`. With a classical leaf, a verifier that accepts JWKS-based issuer verification can resolve the ML-DSA-65 key from the issuer's published key set. A HAIP verifier that requires `x5c` needs a matching issuer certificate.
+
+## Credential expiry
+
+Set `resolveCredentialExpiry({ userId, credentialConfigurationId, defaultExpiresAt })` to cap a credential's validity at the holder's evidence deadline. Return that deadline as a `Date`, or return `defaultExpiresAt` when the configured lifetime applies. The signed `exp` uses the earlier date, rounded down to whole seconds.
+
+The issuer calls the resolver when it is ready to issue a credential. For deferred requests, this happens on completion. If the effective expiry has passed or equals the issuance time, the endpoint returns `credential_request_denied`. Credential quota accounting uses `credentialExpiresInSeconds`.

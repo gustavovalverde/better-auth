@@ -208,6 +208,17 @@ export type Oidc4vciOptions = {
 	 */
 	credentialExpiresInSeconds?: number;
 	/**
+	 * Resolve the latest time a credential may remain valid. Called when an
+	 * immediate or deferred credential is ready to issue. The signed expiry
+	 * is the earlier of the returned date and `defaultExpiresAt`, rounded
+	 * down to whole seconds. An expiry at or before issuance is refused.
+	 */
+	resolveCredentialExpiry?: (input: {
+		userId: string;
+		credentialConfigurationId: string;
+		defaultExpiresAt: Date;
+	}) => Awaitable<Date>;
+	/**
 	 * Most valid credentials of one configuration a user may hold. A
 	 * credential counts until it is revoked or `credentialExpiresInSeconds`
 	 * after its issuance, and a credential request beyond the limit is refused

@@ -83,6 +83,22 @@ export async function issueCredential(
 	}
 
 	await assertCredentialQuota(ctx, options, { userId: user.id, cfg });
+	const iat = Math.floor(Date.now() / 1000);
+	let exp = iat + credentialLifetimeSeconds(options);
+	if (options.resolveCredentialExpiry) {
+		const expiry = await options.resolveCredentialExpiry({
+			userId: user.id,
+			credentialConfigurationId: cfg.id,
+			defaultExpiresAt: new Date(exp * 1000),
+		});
+		if (!(expiry instanceof Date) || !Number.isFinite(expiry.getTime())) {
+			throw new APIError("INTERNAL_SERVER_ERROR", {
+				message: "resolveCredentialExpiry must return a valid Date",
+			});
+		}
+		exp = Math.min(exp, Math.floor(expiry.getTime() / 1000));
+	}
+	assertFutureCredentialExpiry(exp);
 	const format = cfg.format ?? "dc+sd-jwt";
 	const entry = await createStatusListEntry(ctx, options, {
 		userId: user.id,
@@ -90,18 +106,22 @@ export async function issueCredential(
 		format,
 	});
 	try {
-		return await signCredential(ctx, options, {
+		const credential = await signCredential(ctx, options, {
 			cfg,
 			jwtOptions: jwtPlugin.options,
 			format,
 			claims,
 			binding,
 			requestedClaims,
+			iat,
+			exp,
 			status: {
 				idx: entry.statusListIndex,
 				uri: getStatusListUri(ctx, options, entry.statusListId),
 			},
 		});
+		assertFutureCredentialExpiry(exp);
+		return credential;
 	} catch (error) {
 		await ctx.context.adapter.delete({
 			model: "oidc4vciIssuedCredential",
@@ -148,6 +168,15 @@ function credentialLifetimeSeconds(options: Oidc4vciOptions) {
 	return options.credentialExpiresInSeconds ?? 31536000;
 }
 
+function assertFutureCredentialExpiry(exp: number) {
+	if (exp * 1000 <= Date.now()) {
+		throwOidc4vciCredentialError(
+			"credential_request_denied",
+			"credential expiry must be in the future",
+		);
+	}
+}
+
 async function signCredential(
 	ctx: GenericEndpointContext,
 	options: Oidc4vciOptions,
@@ -158,19 +187,20 @@ async function signCredential(
 		claims: Record<string, unknown>;
 		binding: HolderBinding;
 		requestedClaims: ReturnType<typeof resolveRequestedClaims>;
+		iat: number;
+		exp: number;
 		status: { idx: number; uri: string };
 	},
 ) {
 	const { cfg, jwtOptions, format, claims, binding, requestedClaims } = input;
-	const now = Math.floor(Date.now() / 1000);
 	// Resolved claims come first so they can never replace the registered
 	// claims, holder binding, or status reference.
 	const payload = {
 		...claims,
 		iss: resolveCredentialIssuer(ctx, options),
 		vct: cfg.vct,
-		iat: now,
-		exp: now + credentialLifetimeSeconds(options),
+		iat: input.iat,
+		exp: input.exp,
 		status: { status_list: input.status },
 		cnf: {
 			...binding.extraCnf,
@@ -203,6 +233,7 @@ async function signCredential(
 		credentialConfigurationId: cfg.id,
 	});
 	await assertPublishedSigningKey(ctx, signingKey, Boolean(credentialSigner));
+	assertFutureCredentialExpiry(input.exp);
 	return issueSdJwtCredential({
 		payload,
 		signingKey,
