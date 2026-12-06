@@ -11,7 +11,9 @@ The `@better-auth/oidc4vci` plugin issues SD-JWT verifiable credentials. Use the
 
 Issuing a credential or locally signing a status list requires the selected key to appear in the key set for an anonymous GET to the issuer's `jwks_uri`. The built-in lookup passes a synthetic GET with empty headers and no cookies to the JWT plugin in process. HTTP hooks, disabled paths, and rate limits apply only when serving the public response. Keep the route enabled and serve the same keys to anonymous verifiers. A disabled route or a hook that changes the response can hide keys that pass the check.
 
-OID4VCI binds to the JWT plugin during its initialization. Keep the JWT plugin you passed to `betterAuth` registered through that step.
+For a dynamic `baseURL`, the lookup uses the origin Better Auth resolved for the issuance or status-list request. That resolution uses the forwarded host and protocol if you enable `advanced.trustedProxyHeaders`. The synthetic GET carries the resulting URL and starts with empty headers.
+
+Keep the JWT plugin you passed to `betterAuth` registered throughout initialization. If the JWT endpoint that OID4VCI captured during initialization differs from the endpoint in the finalized plugin configuration, issuance and status-list signing return HTTP 500. The issuer logs the mismatch once per auth instance.
 
 If you set the JWT plugin's `jwks.remoteUrl`, pass the route's JWKS builder as `resolvePublishedJwks`. The plugin checks the key against the set returned by that callback. Lookups time out after five seconds. Forward `request.signal` from a custom JWT key adapter or the callback's optional signal to cancellable work, such as a fetch used by the builder.
 

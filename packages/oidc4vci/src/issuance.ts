@@ -33,8 +33,8 @@ import {
 	resolveRequestedClaims,
 } from "./utils/claims";
 import {
-	getSigningContext,
 	getStatusListUri,
+	requireSigningJwtPlugin,
 	resolveCredentialIssuer,
 	resolveSigningAlgorithm,
 } from "./utils/resolvers";
@@ -80,12 +80,7 @@ export async function issueCredential(
 	},
 ): Promise<string | null | typeof quotaPending> {
 	const { cfg, user, binding } = input;
-	const jwtPlugin = getSigningContext(ctx)?.jwtPlugin;
-	if (!jwtPlugin) {
-		throw new APIError("INTERNAL_SERVER_ERROR", {
-			message: "jwt plugin is required",
-		});
-	}
+	const jwtPlugin = requireSigningJwtPlugin(ctx);
 
 	const requestedClaims = resolveRequestedClaims(input.authorizationDetails, {
 		credentialConfigurationId: cfg.id,

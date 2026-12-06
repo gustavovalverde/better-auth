@@ -5,8 +5,8 @@ import type { JWSAlgorithms } from "better-auth/plugins/jwt";
 import { base64url, compactVerify, decodeProtectedHeader, SignJWT } from "jose";
 import type { Oidc4vciOptions } from "./types";
 import {
-	getSigningContext,
 	getStatusListUri,
+	requireSigningJwtPlugin,
 	resolveCredentialIssuer,
 	resolveSigningAlgorithm,
 	resolveStatusListOptions,
@@ -223,12 +223,7 @@ export async function buildStatusListJwt(
 		},
 	};
 
-	const jwtPlugin = getSigningContext(ctx)?.jwtPlugin;
-	if (!jwtPlugin) {
-		throw new APIError("INTERNAL_SERVER_ERROR", {
-			message: "jwt plugin is required",
-		});
-	}
+	const jwtPlugin = requireSigningJwtPlugin(ctx);
 
 	const jwtOptions = jwtPlugin.options;
 	const signingAlgorithm = options.statusList?.signingAlgorithm;

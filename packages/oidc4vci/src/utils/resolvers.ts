@@ -1,4 +1,5 @@
 import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
+import { APIError } from "better-auth/api";
 import type { JwtOptions, jwt } from "better-auth/plugins/jwt";
 import {
 	DEFAULT_STATUS_LIST_BITS,
@@ -18,6 +19,7 @@ type SigningAuthContext = AuthContext & {
 	[signingContext]?: {
 		root: AuthContext;
 		jwtPlugin: ReturnType<typeof jwt> | null;
+		jwksMismatchLogged?: boolean;
 	};
 };
 
@@ -32,6 +34,29 @@ export function getSigningContext(
 ) {
 	const auth: SigningAuthContext = ctx.context;
 	return auth[signingContext];
+}
+
+export function requireSigningJwtPlugin(ctx: GenericEndpointContext) {
+	const binding = getSigningContext(ctx);
+	if (!binding?.jwtPlugin) {
+		throw new APIError("INTERNAL_SERVER_ERROR", {
+			message: "jwt plugin is required",
+		});
+	}
+
+	const { root, jwtPlugin } = binding;
+	const publisher = root.options.plugins?.find((plugin) => plugin.id === "jwt");
+	if (publisher?.endpoints?.getJwks !== jwtPlugin.endpoints.getJwks) {
+		const message =
+			"OID4VCI JWT plugin does not match the finalized JWKS publisher";
+		if (!binding.jwksMismatchLogged) {
+			binding.jwksMismatchLogged = true;
+			root.logger.error(message);
+		}
+		throw new APIError("INTERNAL_SERVER_ERROR", { message });
+	}
+
+	return jwtPlugin;
 }
 
 export function resolveSigningAlgorithm(

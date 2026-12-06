@@ -10,7 +10,9 @@ If an external service holds your private key, configure `credentialSigner` and 
 
 Credential issuance and local status-list signing require the selected key to appear in the key set for an anonymous GET to the issuer's `jwks_uri`. For the built-in endpoint, the plugin passes a synthetic GET to the JWT plugin in process, with empty headers and no cookies. The lookup bypasses HTTP hooks, disabled paths, and rate limits. Keep the route enabled and serve the same keys to anonymous verifiers. A disabled route or a hook that changes the response can hide keys that pass the check.
 
-OID4VCI binds to the JWT plugin during its initialization. Keep the JWT plugin you passed to `betterAuth` registered through that step.
+For a dynamic `baseURL`, the lookup uses the origin Better Auth resolved for the issuance or status-list request. That resolution uses the forwarded host and protocol if you enable `advanced.trustedProxyHeaders`. The synthetic GET carries the resulting URL and starts with empty headers.
+
+Keep the JWT plugin you passed to `betterAuth` registered throughout initialization. If the JWT endpoint that OID4VCI captured during initialization differs from the endpoint in the finalized plugin configuration, issuance and status-list signing return HTTP 500. The issuer logs the mismatch once per auth instance.
 
 For a custom JWKS, set the JWT plugin's `jwks.remoteUrl` to its URL and pass the route's JWKS builder as `resolvePublishedJwks`. Publish external signing keys through that builder. Key-set lookups time out after five seconds. Forward `request.signal` from a custom JWT key adapter or the optional signal from `resolvePublishedJwks` to cancellable work.
 

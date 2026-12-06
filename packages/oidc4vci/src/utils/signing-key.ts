@@ -219,9 +219,14 @@ async function readPublishedJwks(
 	const { getJwks } = jwtPlugin.endpoints;
 	const path = getJwks.path;
 	const request = new Request(getAuthEndpointUrl(ctx, path), { signal });
+	// Better Auth has already resolved the host and applied its proxy policy.
+	const resolved = ctx.context;
 	const context = {
 		...root,
-		baseURL: ctx.context.baseURL,
+		baseURL: resolved.baseURL,
+		options: { ...root.options, baseURL: resolved.options.baseURL },
+		authCookies: resolved.authCookies,
+		createAuthCookie: resolved.createAuthCookie,
 		session: null,
 		newSession: null,
 	};

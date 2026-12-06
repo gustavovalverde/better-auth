@@ -1,5 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { runWithAdapter } from "@better-auth/core/context";
+import { oauthProvider } from "@better-auth/oauth-provider";
 import { createAuthMiddleware } from "better-auth/api";
 import type { JWKOptions, Jwk, JwtOptions } from "better-auth/plugins/jwt";
 import { generateExportedKeyPair, jwt } from "better-auth/plugins/jwt";
@@ -554,6 +555,167 @@ it("uses the registered JWT publisher after another plugin replaces it during in
 	expect(protectedHeader.kid).toBe(registered.id);
 	expect(replacementReads).not.toHaveBeenCalled();
 });
+
+it.each(["before", "after"] as const)(
+	"checks the finalized JWKS endpoint when JWT is replaced %s OAuth Provider initializes",
+	async (placement) => {
+		const published = await createKeyRow("published");
+		const replacement =
+			placement === "after" ? await createKeyRow("replacement") : published;
+		const options = { jwks: { disablePrivateKeyEncryption: true } };
+		const originalJwt = jwt({
+			...options,
+			adapter: { getJwks: async () => [published] },
+		});
+		const replacementReads = vi.fn(async () => [replacement]);
+		const replacementJwt = jwt({
+			...options,
+			adapter: { getJwks: replacementReads },
+		});
+		const replaceJwt = {
+			id: "replace-jwt-before-vci",
+			init(ctx: GenericEndpointContext["context"]) {
+				ctx.options.plugins = ctx.options.plugins?.map((plugin) =>
+					plugin === originalJwt ? replacementJwt : plugin,
+				);
+			},
+		};
+		const provider = oauthProvider({
+			disableJwtPlugin: true,
+			loginPage: "/login",
+			consentPage: "/consent",
+		});
+		const log = vi.fn();
+		const { auth } = await getTestInstance(
+			{
+				baseURL: BASE_URL,
+				logger: { level: "error", log },
+				plugins: [
+					originalJwt,
+					...(placement === "after"
+						? [provider, replaceJwt]
+						: [replaceJwt, provider]),
+					oidc4vci({
+						credentialConfigurations: [
+							{ id: CONFIG_ID, vct: "urn:example:kyc:v1" },
+						],
+					}),
+				],
+			},
+			{ disableTestUser: true },
+		);
+		const jwks = await auth.handler(new Request(`${AUTH_BASE_URL}/jwks`));
+		expect(jwks.status).toBe(200);
+		const keys = await jwks.json();
+		expect(keys).toMatchObject({ keys: [{ kid: published.id }] });
+
+		const fetchList = () =>
+			auth.handler(new Request(`${AUTH_BASE_URL}/oidc4vci/status-list`));
+		const list = await fetchList();
+		if (placement === "before") {
+			expect(list.status).toBe(200);
+			await jwtVerify(await list.text(), createLocalJWKSet(keys));
+			expect(replacementReads).toHaveBeenCalled();
+			return;
+		}
+
+		const message =
+			"OID4VCI JWT plugin does not match the finalized JWKS publisher";
+		for (const response of [list, await fetchList()]) {
+			expect(response.status).toBe(500);
+			expect(await response.json()).toMatchObject({ message });
+		}
+		expect(replacementReads).not.toHaveBeenCalled();
+		expect(
+			log.mock.calls.filter(
+				([level, text]) => level === "error" && text === message,
+			),
+		).toHaveLength(1);
+	},
+);
+
+it.each(["static", "dynamic"] as const)(
+	"uses the advertised origin for a %s base URL with a host-keyed JWT store",
+	async (mode) => {
+		const first = "https://first.example";
+		const second = "https://second.example";
+		const keysByOrigin = new Map([
+			[first, await createKeyRow("first")],
+			[second, await createKeyRow("second")],
+		]);
+		const getJwks = vi.fn(async ({ context }: GenericEndpointContext) => {
+			const origin = context.options.baseURL;
+			const row =
+				typeof origin === "string" ? keysByOrigin.get(origin) : undefined;
+			return row ? [row] : [];
+		});
+		const { auth } = await getTestInstance(
+			{
+				baseURL:
+					mode === "static"
+						? first
+						: {
+								allowedHosts: ["first.example", "second.example"],
+								protocol: "https",
+							},
+				advanced: { trustedProxyHeaders: true },
+				plugins: [
+					jwt({
+						jwks: { disablePrivateKeyEncryption: true },
+						adapter: { getJwks },
+					}),
+					oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+					oidc4vci({
+						credentialConfigurations: [
+							{ id: CONFIG_ID, vct: "urn:example:kyc:v1" },
+						],
+					}),
+				],
+			},
+			{ disableTestUser: true },
+		);
+
+		for (const origin of mode === "static" ? [first] : [first, second]) {
+			const baseURL = `${origin}/api/auth`;
+			const { jwks_uri } = await auth.api.getOpenIdConfig({
+				request: new Request(`${baseURL}/.well-known/openid-configuration`),
+				asResponse: false,
+			});
+			expect(jwks_uri).toBe(`${baseURL}/jwks`);
+			const response = await auth.handler(new Request(jwks_uri!));
+			expect(response.status).toBe(200);
+			const published = await response.json();
+			const kid = keysByOrigin.get(origin)!.id;
+			expect(published).toMatchObject({ keys: [{ kid }] });
+			getJwks.mockClear();
+
+			const listPath = "/api/auth/oidc4vci/status-list";
+			const request =
+				mode === "dynamic" && origin === second
+					? new Request(`http://internal.example${listPath}`, {
+							headers: {
+								"x-forwarded-host": "second.example",
+								"x-forwarded-proto": "https",
+							},
+						})
+					: new Request(`${origin}${listPath}`);
+			const list = await auth.handler(request);
+			expect(list.status).toBe(200);
+			const { protectedHeader } = await jwtVerify(
+				await list.text(),
+				createLocalJWKSet(published),
+			);
+			expect(protectedHeader.kid).toBe(kid);
+			const projection = getJwks.mock.calls
+				.map(([ctx]) => ctx)
+				.find(({ path }) => path === "/jwks");
+			expect(projection?.context.baseURL).toBe(baseURL);
+			expect(projection?.context.options.baseURL).toBe(origin);
+			expect(projection?.request?.url).toBe(jwks_uri);
+			expect([...projection!.request!.headers]).toEqual([]);
+		}
+	},
+);
 
 it("uses the issuer key store during a direct call nested in another instance", async () => {
 	const outer = await createIssuer();
