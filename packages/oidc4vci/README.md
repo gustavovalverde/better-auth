@@ -10,9 +10,11 @@ If an external service holds your private key, configure `credentialSigner` and 
 
 Credential issuance and local status-list signing require the selected key to appear in the key set for an anonymous GET to the issuer's `jwks_uri`. For the built-in endpoint, the plugin passes a synthetic GET to the JWT plugin in process, with empty headers and no cookies. The lookup bypasses HTTP hooks, disabled paths, and rate limits. Keep the route enabled and serve the same keys to anonymous verifiers. A disabled route or a hook that changes the response can hide keys that pass the check.
 
-For a dynamic `baseURL`, the lookup uses the origin Better Auth resolved for the issuance or status-list request. That resolution uses the forwarded host and protocol if you enable `advanced.trustedProxyHeaders`. The synthetic GET carries the resulting URL and starts with empty headers.
+For a dynamic `baseURL`, the lookup uses the origin Better Auth resolved for the issuance or status-list request. If you enable `advanced.trustedProxyHeaders`, that resolution can use the forwarded host and protocol. A `protocol` set in the `baseURL` configuration takes precedence over the forwarded protocol. The synthetic GET carries the resulting URL and starts with empty headers.
 
 Keep the JWT plugin you passed to `betterAuth` registered throughout initialization. If the JWT endpoint that OID4VCI captured during initialization differs from the endpoint in the finalized plugin configuration, issuance and status-list signing return HTTP 500. The issuer logs the mismatch once per auth instance.
+
+This check cannot detect every replacement. If another plugin replaces the JWT plugin with a different key set before OAuth Provider initializes, OID4VCI and the finalized configuration both use the replacement while the public JWKS route still serves the original plugin's keys. Credentials and status lists are then signed with a key that public verification rejects. Do not replace or wrap the JWT plugin during initialization.
 
 For a custom JWKS, set the JWT plugin's `jwks.remoteUrl` to its URL and pass the route's JWKS builder as `resolvePublishedJwks`. Publish external signing keys through that builder. Key-set lookups time out after five seconds. Forward `request.signal` from a custom JWT key adapter or the optional signal from `resolvePublishedJwks` to cancellable work.
 
