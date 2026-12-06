@@ -1,4 +1,4 @@
-import type { GenericEndpointContext } from "@better-auth/core";
+import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
 import {
 	defineRequestState,
 	hasRequestState,
@@ -462,25 +462,66 @@ it.each([
 	async ({ baseURL }) => {
 		const credentialState = defineRequestState(() => "anonymous");
 		const observe = vi.fn();
+		const observeCredential = vi.fn();
+		const jwksContexts: AuthContext[] = [];
 		const jwksURL = `${AUTH_BASE_URL}/jwks`;
+		const publicationKey = Symbol("publication key");
+		const prototype = { issuer: "example" };
+		const pluginOptions = { publication: "enabled" };
+		const storage = new Map<string, string>();
 		const issuer = await createIssuer({
 			baseURL,
 			disableOAuthJwt: true,
-			trustedOrigins: (request) =>
-				request?.url === CREDENTIAL_URL
-					? ["https://credential.example"]
-					: ["https://public.example"],
+			trustedOrigins(request) {
+				if (request?.url === CREDENTIAL_URL) {
+					return ["https://credential.example"];
+				}
+				return [
+					"https://public.example",
+					typeof this.baseURL === "string"
+						? "https://static.example"
+						: "https://dynamic.example",
+				];
+			},
 			account: {
 				accountLinking: {
 					trustedProviders: (request) =>
 						request?.url === CREDENTIAL_URL ? ["github"] : ["google"],
 				},
 			},
+			secondaryStorage: {
+				get: (key) => storage.get(key) ?? null,
+				set: (key, value) => {
+					storage.set(key, value);
+				},
+				delete: (key) => {
+					storage.delete(key);
+				},
+				getAndDelete: (key) => {
+					const value = storage.get(key) ?? null;
+					storage.delete(key);
+					return value;
+				},
+				increment: (key) => {
+					const count = Number(storage.get(key) ?? 0) + 1;
+					storage.set(key, String(count));
+					return count;
+				},
+			},
 			plugins: [
 				{
 					id: "observe-jwks-context",
+					options: pluginOptions,
+					init(ctx) {
+						Object.setPrototypeOf(ctx, prototype);
+						Object.defineProperties(ctx, {
+							[publicationKey]: { value: "symbol", enumerable: true },
+							publicationMode: { value: "current" },
+						});
+					},
 					async onRequest(request, ctx) {
 						if (request.url === jwksURL) {
+							jwksContexts.push(ctx);
 							observe({
 								method: request.method,
 								headers: [...request.headers],
@@ -507,14 +548,54 @@ it.each([
 								}),
 							},
 						],
+						after: [
+							{
+								matcher: (ctx) => ctx.path === "/oidc4vci/credential",
+								handler: createAuthMiddleware(async (ctx) => {
+									observeCredential({
+										endpoint: tryGetCurrentAuthEndpointContext()?.path,
+										requestState: await credentialState.get(),
+										trustedOrigins: ctx.context.trustedOrigins,
+										trustedProviders: ctx.context.trustedProviders,
+									});
+								}),
+							},
+						],
 					},
 				},
 			],
 		});
-		const credential = await issue(issuer, CONFIG_ID);
+		const root = await issuer.auth.$context;
 		const jwks = await issuer.customFetchImpl(jwksURL);
 		expect(jwks.status).toBe(200);
+		const credential = await issue(issuer, CONFIG_ID);
 		await jwtVerify(credential, createLocalJWKSet(await jwks.json()));
+		expect(jwksContexts).toHaveLength(2);
+		for (const ctx of jwksContexts) {
+			expect(Object.getPrototypeOf(ctx)).toBe(prototype);
+			expect(Object.getOwnPropertyDescriptor(ctx, publicationKey)).toEqual({
+				value: "symbol",
+				enumerable: true,
+				configurable: false,
+				writable: false,
+			});
+			expect(Object.getOwnPropertyDescriptor(ctx, "publicationMode")).toEqual({
+				value: "current",
+				enumerable: false,
+				configurable: false,
+				writable: false,
+			});
+			expect(ctx.baseURL).toBe(AUTH_BASE_URL);
+			expect(ctx.options.baseURL).toBe(BASE_URL);
+			expect(
+				ctx.options.plugins?.find(({ id }) => id === "observe-jwks-context")
+					?.options,
+			).toBe(pluginOptions);
+			expect(ctx.adapter).toBe(root.adapter);
+			expect(ctx.secondaryStorage).toBeDefined();
+			expect(ctx.secondaryStorage).toBe(root.secondaryStorage);
+			expect(ctx.logger).toBe(root.logger);
+		}
 		expect(observe.mock.calls).toHaveLength(4);
 		expect(observe.mock.calls.slice(0, 2)).toEqual(observe.mock.calls.slice(2));
 		expect(observe).toHaveBeenNthCalledWith(1, {
@@ -523,10 +604,21 @@ it.each([
 			endpoint: undefined,
 			requestState: false,
 			session: null,
-			trustedOrigins: expect.arrayContaining(["https://public.example"]),
+			trustedOrigins: expect.arrayContaining([
+				"https://public.example",
+				typeof baseURL === "string"
+					? "https://static.example"
+					: "https://dynamic.example",
+			]),
 			trustedProviders: ["google"],
 		});
 		expect(observe).toHaveBeenNthCalledWith(2, "anonymous");
+		expect(observeCredential).toHaveBeenCalledExactlyOnceWith({
+			endpoint: "/oidc4vci/credential",
+			requestState: "credential",
+			trustedOrigins: expect.arrayContaining(["https://credential.example"]),
+			trustedProviders: ["github"],
+		});
 	},
 );
 

@@ -120,6 +120,7 @@ export async function createIssuer(overrides?: {
 	baseURL?: BetterAuthOptions["baseURL"];
 	trustedOrigins?: BetterAuthOptions["trustedOrigins"];
 	account?: BetterAuthOptions["account"];
+	secondaryStorage?: BetterAuthOptions["secondaryStorage"];
 	accessTokenExpiresIn?: OAuthOptions<Scope[]>["accessTokenExpiresIn"];
 	dpop?: OAuthOptions["dpop"];
 	disableOAuthJwt?: boolean;
@@ -136,6 +137,10 @@ export async function createIssuer(overrides?: {
 		baseURL: overrides?.baseURL ?? BASE_URL,
 		trustedOrigins: overrides?.trustedOrigins,
 		account: overrides?.account,
+		secondaryStorage: overrides?.secondaryStorage,
+		session: overrides?.secondaryStorage
+			? { storeSessionInDatabase: true }
+			: undefined,
 		rateLimit: overrides?.rateLimit,
 		disabledPaths: overrides?.disabledPaths,
 		advanced: {
