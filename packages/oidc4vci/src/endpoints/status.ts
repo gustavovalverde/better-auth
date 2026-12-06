@@ -4,7 +4,20 @@ import {
 	sensitiveSessionMiddleware,
 } from "better-auth/api";
 import * as z from "zod";
-import { buildStatusListJwt, PROVISIONAL_STATUS } from "../status-list";
+import { withCredentialStorage } from "../error";
+import {
+	claimCredentialQuota,
+	credentialLifetimeSeconds,
+	credentialQuotaRetryError,
+	denyCredentialQuota,
+	ensureCredentialQuota,
+	withCredentialQuotaTransaction,
+} from "../quota";
+import {
+	buildStatusListJwt,
+	ISSUED_CREDENTIAL_MODEL,
+	PROVISIONAL_STATUS,
+} from "../status-list";
 import type { Oidc4vciOptions } from "../types";
 import { resolveStatusListOptions } from "../utils/resolvers";
 
@@ -63,17 +76,20 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 				});
 			}
 
-			const credential = await ctx.context.adapter.findOne<{
-				id: string;
-				userId: string;
-				status: number;
-			}>({
-				model: "oidc4vciIssuedCredential",
-				where: [
-					{ field: "id", value: credentialId },
-					{ field: "status", operator: "ne", value: PROVISIONAL_STATUS },
-				],
-			});
+			const where = [
+				{ field: "id", value: credentialId },
+				{ field: "status", operator: "ne" as const, value: PROVISIONAL_STATUS },
+			];
+			type Adapter = typeof ctx.context.adapter;
+			const findCredential = (adapter: Pick<Adapter, "findOne">) =>
+				adapter.findOne<{
+					id: string;
+					userId: string;
+					credentialConfigurationId: string;
+					createdAt: Date;
+					status: number;
+				}>({ model: ISSUED_CREDENTIAL_MODEL, where });
+			const credential = await findCredential(ctx.context.adapter);
 			if (!credential) {
 				throw new APIError("NOT_FOUND");
 			}
@@ -93,14 +109,50 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 				);
 			}
 
-			await ctx.context.adapter.update({
-				model: "oidc4vciIssuedCredential",
-				where: [{ field: "id", value: credentialId }],
-				update: {
-					status: nextStatus,
-					revokedAt: nextStatus === 0 ? null : new Date(),
-				},
-			});
+			const update = (adapter: Pick<Adapter, "update">) =>
+				adapter.update({
+					model: ISSUED_CREDENTIAL_MODEL,
+					where,
+					update: {
+						status: nextStatus,
+						revokedAt: nextStatus === 0 ? null : new Date(),
+					},
+				});
+			if (nextStatus === 0) {
+				const scope = {
+					userId: credential.userId,
+					credentialConfigurationId: credential.credentialConfigurationId,
+				};
+				await ensureCredentialQuota(ctx, scope);
+				const result = await withCredentialStorage(() =>
+					withCredentialQuotaTransaction(ctx, scope, async (adapter) => {
+						const current = await findCredential(adapter);
+						if (!current) return "missing";
+						const now = new Date();
+						if (
+							current.status !== 0 &&
+							current.createdAt.getTime() +
+								credentialLifetimeSeconds(options) * 1000 >
+								now.getTime()
+						) {
+							const availability = await claimCredentialQuota(
+								adapter,
+								options,
+								scope,
+								now,
+							);
+							if (availability !== "available") return availability;
+						}
+						await update(adapter);
+						return "updated";
+					}),
+				);
+				if (result === "missing") throw new APIError("NOT_FOUND");
+				if (result === "full") denyCredentialQuota();
+				if (result === "reserved") throw credentialQuotaRetryError();
+			} else {
+				await update(ctx.context.adapter);
+			}
 
 			return ctx.json({
 				credential_id: credentialId,

@@ -1972,9 +1972,24 @@ importers:
       '@better-auth/utils':
         specifier: 'catalog:'
         version: 0.5.1
+      '@types/pg':
+        specifier: ^8.20.0
+        version: 8.20.0
       better-auth:
         specifier: workspace:*
         version: link:../better-auth
+      kysely:
+        specifier: 0.28.17
+        version: 0.28.17
+      mongodb:
+        specifier: ^7.1.0
+        version: 7.1.0
+      mysql2:
+        specifier: ^3.0.0
+        version: 3.24.2(@types/node@25.9.4)
+      pg:
+        specifier: ^8.0.0
+        version: 8.22.0
       tsdown:
         specifier: 'catalog:'
         version: 0.23.1(@arethetypeswrong/core@0.18.3)(@volar/typescript@2.4.28(typescript@6.0.3))(@vue/language-core@3.3.11)(oxc-resolver@11.21.3)(publint@0.3.21)(tsx@4.21.0)(typescript@6.0.3)(vue-tsc@3.3.11(typescript@6.0.3))

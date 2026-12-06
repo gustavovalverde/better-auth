@@ -13,7 +13,7 @@ import {
 	throwOidc4vciCredentialError,
 	withCredentialStorage,
 } from "../error";
-import { issueCredential } from "../issuance";
+import { issueCredential, quotaPending } from "../issuance";
 import type { Oidc4vciOptions } from "../types";
 import { verifyCredentialAuthorization } from "../utils/credential-request";
 import { requireCredentialAccessToken } from "../utils/proof";
@@ -84,6 +84,14 @@ function findLease(adapter: LeaseAdapter, verificationId: string) {
 	});
 }
 
+function leaseTakeoverAt(now: number, expiresAt: Date) {
+	// Leave time to take over even if the remaining approval is shorter than a lease.
+	return Math.min(
+		now + LEASE_MS,
+		now + Math.floor((expiresAt.getTime() - now) / 2),
+	);
+}
+
 async function claimLease(
 	adapter: LeaseAdapter,
 	verification: Verification,
@@ -91,9 +99,7 @@ async function claimLease(
 ) {
 	const now = new Date();
 	const expiresAt = new Date(verification.expiresAt);
-	const takeoverAt = new Date(
-		Math.min(now.getTime() + LEASE_MS, expiresAt.getTime()),
-	);
+	const takeoverAt = new Date(leaseTakeoverAt(now.getTime(), expiresAt));
 	await adapter.deleteMany({
 		model: LEASE_MODEL,
 		where: [{ field: "expiresAt", operator: "lte", value: now }],
@@ -340,6 +346,23 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				withCredentialStorage(() =>
 					adapter.deleteMany({ model: LEASE_MODEL, where: owned }),
 				);
+			const restoreApproval = async () => {
+				if (!consumed) return false;
+				if (!(await restoreConsumedVerification(ctx, consumed)))
+					invalidTransaction("invalid or expired transaction_id");
+				if (!cacheOnly && !leaseReleased) {
+					try {
+						await releaseLease();
+						leaseReleased = true;
+					} catch (error) {
+						ctx.context.logger.error(
+							"Could not release the deferred credential lease after restoring approval",
+							error,
+						);
+					}
+				}
+				return true;
+			};
 			try {
 				if (!cacheOnly) await requireCurrentApproval();
 				const user = await withCredentialStorage(() =>
@@ -355,12 +378,12 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 					binding: { jwk: value.jwk, extraCnf: value.extraCnf },
 					authorizationDetails,
 					credentialIdentifier: value.credentialIdentifier,
-					completeIssuance: async (isFresh, finalize) => {
+					completeIssuance: async (isFresh, publishBy, prepare) => {
 						if (!isFresh()) return false;
 						if (cacheOnly) {
 							consumed = await consumeApproval();
 							if (!isFresh()) return false;
-							await finalize();
+							await prepare();
 							return true;
 						}
 						consumed = await runWithTransaction(
@@ -370,7 +393,7 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 								if (!isLive(verification))
 									invalidTransaction("invalid or expired transaction_id");
 								const expiresAt = new Date(verification.expiresAt);
-								// Reserve the rest of the transaction's lifetime for completion.
+								// A failed cleanup must still let the next poll take over.
 								const completing = await withCredentialStorage(() =>
 									txAdapter.incrementOne<DeferredLease>({
 										model: LEASE_MODEL,
@@ -379,7 +402,14 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 											{ field: "expiresAt", operator: "gt", value: new Date() },
 										],
 										increment: {},
-										set: { takeoverAt: expiresAt },
+										set: {
+											takeoverAt: new Date(
+												Math.min(
+													leaseTakeoverAt(Date.now(), expiresAt),
+													publishBy.getTime(),
+												),
+											),
+										},
 									}),
 								);
 								if (completing?.owner !== owner) {
@@ -400,7 +430,7 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 									invalidTransaction("invalid or expired transaction_id");
 								if (!isFresh()) return null;
 								const approval = await consumeApproval();
-								await finalize();
+								await prepare();
 								return approval;
 							},
 							{
@@ -424,16 +454,13 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 						}
 						return true;
 					},
+				}).catch(async (error: unknown) => {
+					if (!cacheOnly) await restoreApproval();
+					throw error;
 				});
-				if (credential !== null)
+				if (credential !== null && credential !== quotaPending)
 					return ctx.json({ credentials: [{ credential }] });
-				if (consumed) {
-					if (!(await restoreConsumedVerification(ctx, consumed)))
-						invalidTransaction("invalid or expired transaction_id");
-					if (!cacheOnly && !leaseReleased) await releaseLease();
-				} else {
-					await requireCurrentApproval();
-				}
+				if (!(await restoreApproval())) await requireCurrentApproval();
 				return pending(true);
 			} finally {
 				if (cacheOnly) {

@@ -10,7 +10,8 @@ import {
 	withCredentialStorage,
 } from "../error";
 import type { HolderBinding } from "../issuance";
-import { issueCredential } from "../issuance";
+import { issueCredential, quotaPending } from "../issuance";
+import { credentialQuotaRetryError, isCredentialQuotaDenial } from "../quota";
 import type { CredentialConfiguration, Oidc4vciOptions } from "../types";
 import { verifyCredentialAuthorization } from "../utils/credential-request";
 import { requireCredentialAccessToken } from "../utils/proof";
@@ -432,15 +433,7 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				return defer(3600);
 			}
 
-			const credential = await issueCredential(ctx, options, {
-				cfg,
-				user,
-				binding,
-				authorizationDetails,
-				credentialIdentifier: requestedIdentifier,
-			});
-			if (credential === null) {
-				if (typeof shouldDefer === "function") return defer(1);
+			const restoreIdentifier = async () => {
 				if (
 					consumedIdentifier &&
 					!(await restoreConsumedVerification(ctx, consumedIdentifier))
@@ -450,6 +443,22 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 						"credential_identifier is not recognized",
 					);
 				}
+			};
+			const credential = await issueCredential(ctx, options, {
+				cfg,
+				user,
+				binding,
+				authorizationDetails,
+				credentialIdentifier: requestedIdentifier,
+			}).catch(async (error: unknown) => {
+				if (isCredentialQuotaDenial(error)) await restoreIdentifier();
+				throw error;
+			});
+			if (credential === null || credential === quotaPending) {
+				if (credential === null && typeof shouldDefer === "function")
+					return defer(1);
+				await restoreIdentifier();
+				if (credential === quotaPending) throw credentialQuotaRetryError();
 				throw new APIError(
 					"SERVICE_UNAVAILABLE",
 					{

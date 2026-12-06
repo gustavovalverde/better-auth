@@ -63,4 +63,12 @@ The issuer keeps `iat`, `exp`, and `nbf` in the signed JWT payload whenever they
 
 ## Deferred issuance
 
-The wallet can poll with the same `transaction_id` after a signing failure, as long as the transaction and access token are still valid. The issuer consumes the transaction when it delivers a fresh credential. If polls overlap, only one receives a credential.
+The wallet can poll with the same `transaction_id` after a signing failure, as long as the transaction and access token are still valid. To deliver a credential, the issuer claims the approved transaction and publishes the credential status after checking freshness. If polls overlap, only one receives a credential.
+
+## Credential quota
+
+`maxValidCredentialsPerUser` defaults to 100 for each user and credential configuration. A valid credential counts through the configured `credentialExpiresInSeconds` window from its creation time, even if its signed expiry is earlier. Revoking or suspending a credential frees a place. Restoring one inside that window requires a free place.
+
+Apply the updated plugin schema before switching all issuer instances that share a database to this version. Set the same quota and lifetime on those instances. The schema adds `oidc4vciCredentialQuota` with a unique user and configuration index, and a nullable `quotaReservationExpiresAt` on `oidc4vciIssuedCredential`. Existing credentials count automatically. Enable transactions on Kysely, Drizzle, or Prisma configurations that require an explicit setting. With the MongoDB adapter, pass the client for a replica set or sharded cluster. Issuance and restoration return a server error if the adapter cannot serialize concurrent writes to the quota row.
+
+If valid credentials fill the quota, the request returns `credential_request_denied`. In-progress issuance can reserve a place for up to 60 seconds. While reservations fill the remaining quota, immediate requests return HTTP 503 with `Retry-After` and deferred polls return HTTP 202 with the same transaction ID. An immediate wallet can retry the same credential identifier with a fresh nonce and proof.

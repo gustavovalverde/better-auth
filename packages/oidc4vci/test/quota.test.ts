@@ -1,0 +1,419 @@
+import { oauthProvider } from "@better-auth/oauth-provider";
+import type { BetterAuthOptions } from "better-auth";
+import { betterAuth } from "better-auth";
+import { memoryAdapter } from "better-auth/adapters/memory";
+import { getAuthTables } from "better-auth/db";
+import { describe, expect, it, vi } from "vitest";
+import type { Oidc4vciOptions } from "../src";
+import { oidc4vci } from "../src";
+import {
+	CONFIG_ID,
+	CREDENTIAL_URL,
+	createIssuer,
+	createJwtProof,
+	DEFERRED_URL,
+	readCredential,
+} from "./issuer";
+import { createQuotaDatabases, quotaDatabases } from "./quota-databases";
+
+type Issuer = Awaited<ReturnType<typeof createIssuer>>;
+const model = "oidc4vciIssuedCredential";
+
+async function prepareRequest(
+	issuer: Issuer,
+	accessToken: string,
+	credentialIdentifier?: string,
+) {
+	const { proofJwt } = await createJwtProof({ nonce: await issuer.nonce() });
+	return () =>
+		issuer.requestCredential({
+			accessToken,
+			body: {
+				...(credentialIdentifier
+					? { credential_identifier: credentialIdentifier }
+					: { credential_configuration_id: CONFIG_ID }),
+				proofs: { jwt: [proofJwt] },
+			},
+		});
+}
+
+async function startIssuer(
+	databaseName: (typeof quotaDatabases)[number]["name"],
+	overrides: Partial<Oidc4vciOptions> = {},
+) {
+	const {
+		databases: [database, secondDatabase],
+		migrate,
+	} = await createQuotaDatabases(databaseName);
+	const oidc4vciOptions = {
+		credentialConfigurations: [{ id: CONFIG_ID, vct: "urn:example:kyc:v1" }],
+		maxValidCredentialsPerUser: 1,
+		authorizeCredentialStatusUpdate: () => true,
+		...overrides,
+	} satisfies Oidc4vciOptions;
+	const issuer = await createIssuer({
+		database,
+		migrateDatabase: migrate,
+		rateLimit: { enabled: false },
+		oidc4vci: oidc4vciOptions,
+	});
+	const context = await issuer.auth.$context;
+	return {
+		issuer,
+		adapter: context.adapter,
+		fork(database: BetterAuthOptions["database"] = secondDatabase) {
+			return betterAuth({
+				...context.options,
+				database,
+				plugins: [
+					...(context.options.plugins ?? []).filter(
+						({ id }) => id !== "oidc4vci" && id !== "oauth-provider",
+					),
+					oauthProvider({
+						...context.getPlugin("oauth-provider")!.options,
+						extensions: [],
+					}),
+					oidc4vci(oidc4vciOptions),
+				],
+			});
+		},
+	};
+}
+
+for (const { name, enabled } of quotaDatabases) {
+	describe.runIf(enabled)(`credential quota on ${name}`, () => {
+		it.each([
+			["immediate", "immediate"],
+			["deferred", "deferred"],
+			["immediate", "deferred"],
+		] as const)(
+			"reserves the last slot for %s against %s issuance",
+			async (firstMode, secondMode) => {
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let shouldDefer = false;
+				let signingCalls = 0;
+				const { issuer, adapter, fork } = await startIssuer(name, {
+					deferredIssuance: { shouldDefer: () => shouldDefer },
+					async resolveCredentialExpiry({ defaultExpiresAt }) {
+						if (++signingCalls === 1) {
+							entered.resolve();
+							await release.promise;
+						}
+						return defaultExpiresAt;
+					},
+				});
+				const secondIssuer = fork();
+				const { tokens } = await issuer.issueAccessToken();
+				const send = (target: typeof secondIssuer, url: string, body: object) =>
+					target.handler(
+						new Request(url, {
+							method: "POST",
+							headers: {
+								authorization: `Bearer ${tokens.access_token}`,
+								"content-type": "application/json",
+							},
+							body: JSON.stringify(body),
+						}),
+					);
+				async function prepare(
+					mode: "immediate" | "deferred",
+					second: boolean,
+				) {
+					const { proofJwt } = await createJwtProof({
+						nonce: await issuer.nonce(),
+					});
+					const request = (url: string, body: Record<string, unknown>) =>
+						second
+							? send(secondIssuer, url, body)
+							: issuer.requestCredential({
+									accessToken: tokens.access_token,
+									url,
+									body,
+								});
+					const initial = () =>
+						request(CREDENTIAL_URL, {
+							credential_configuration_id: CONFIG_ID,
+							proofs: { jwt: [proofJwt] },
+						});
+					if (mode === "immediate") return initial;
+					shouldDefer = true;
+					const response = await initial();
+					shouldDefer = false;
+					expect(response.status, await response.clone().text()).toBe(202);
+					const { transaction_id } = await response.json();
+					return () => request(DEFERRED_URL, { transaction_id });
+				}
+				const first = await prepare(firstMode, false);
+				const second = await prepare(secondMode, true);
+				const issuing = first();
+				try {
+					await Promise.race([entered.promise, issuing]);
+					expect(signingCalls).toBe(1);
+					const competing = await second();
+					expect(competing.status, await competing.clone().text()).toBe(
+						secondMode === "immediate" ? 503 : 202,
+					);
+					expect(await competing.json()).toMatchObject(
+						secondMode === "immediate"
+							? {
+									error: "server_error",
+									error_description: expect.stringContaining("reserved"),
+								}
+							: { error: "issuance_pending" },
+					);
+					expect(signingCalls).toBe(1);
+				} finally {
+					release.resolve();
+					await issuing;
+				}
+				const issued = await issuing;
+				expect(issued.status, await issued.clone().text()).toBe(200);
+				expect(readCredential(await issued.json())).toBeTypeOf("string");
+				expect(
+					await adapter.count({
+						model,
+						where: [{ field: "status", value: 0 }],
+					}),
+				).toBe(1);
+			},
+		);
+
+		it("commits just one of two simultaneous claims for an empty quota", async () => {
+			const bothReady = Promise.withResolvers<void>();
+			let approvals = 0;
+			const { issuer, adapter, fork } = await startIssuer(name, {
+				async resolveClaims() {
+					if (++approvals === 2) bothReady.resolve();
+					await bothReady.promise;
+					return {};
+				},
+			});
+			const { tokens } = await issuer.issueAccessToken();
+			const first = await prepareRequest(issuer, tokens.access_token);
+			const { proofJwt } = await createJwtProof({
+				nonce: await issuer.nonce(),
+			});
+			const second = fork();
+			const responses = await Promise.all([
+				first(),
+				second.handler(
+					new Request(CREDENTIAL_URL, {
+						method: "POST",
+						headers: {
+							authorization: `Bearer ${tokens.access_token}`,
+							"content-type": "application/json",
+						},
+						body: JSON.stringify({
+							credential_configuration_id: CONFIG_ID,
+							proofs: { jwt: [proofJwt] },
+						}),
+					}),
+				),
+			]);
+			const [issued, refused] = responses.sort((a, b) => a.status - b.status);
+			expect(issued!.status, await issued!.clone().text()).toBe(200);
+			expect([400, 503], await refused!.clone().text()).toContain(
+				refused!.status,
+			);
+			expect(
+				await adapter.count({ model, where: [{ field: "status", value: 0 }] }),
+			).toBe(1);
+		});
+
+		it("counts a credential through the configured window after its signed expiry", async () => {
+			const { issuer } = await startIssuer(name, {
+				credentialExpiresInSeconds: 120,
+				resolveCredentialExpiry: () => new Date(Date.now() + 15_000),
+			});
+			const { tokens } = await issuer.issueAccessToken();
+			const request = async () =>
+				(await prepareRequest(issuer, tokens.access_token))();
+			expect((await request()).status).toBe(200);
+			vi.useFakeTimers({ toFake: ["Date"] });
+			try {
+				vi.setSystemTime(Date.now() + 20_000);
+				const refused = await request();
+				expect(refused.status).toBe(400);
+				expect(await refused.json()).toMatchObject({
+					error: "credential_request_denied",
+				});
+				vi.setSystemTime(Date.now() + 101_000);
+				expect((await request()).status).toBe(200);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("counts existing valid credentials and guards status restoration", async () => {
+			const { issuer, adapter } = await startIssuer(name);
+			const { tokens, user, headers } = await issuer.issueAccessToken();
+			const existing = await adapter.create<
+				Record<string, unknown>,
+				{ id: string }
+			>({
+				model,
+				data: {
+					userId: user.id,
+					credentialConfigurationId: CONFIG_ID,
+					format: "dc+sd-jwt",
+					statusListId: "default",
+					statusListIndex: 0,
+					status: 0,
+					createdAt: new Date(),
+				},
+			});
+			const identifier =
+				tokens.authorization_details?.[0]?.credential_identifiers?.[0];
+			expect(identifier).toBeTypeOf("string");
+			const denied = await (
+				await prepareRequest(issuer, tokens.access_token, identifier)
+			)();
+			expect(denied.status, await denied.clone().text()).toBe(400);
+			expect(await denied.json()).toMatchObject({
+				error: "credential_request_denied",
+			});
+			const change = (id: string, status: number) =>
+				issuer.auth.api.updateCredentialStatus({
+					headers,
+					body: { credential_id: id, status },
+				});
+			expect(await change(existing.id, 0)).toMatchObject({ status: 0 });
+			expect(await change(existing.id, 1)).toMatchObject({ status: 1 });
+			expect(
+				(
+					await (
+						await prepareRequest(issuer, tokens.access_token, identifier)
+					)()
+				).status,
+			).toBe(200);
+			await expect(change(existing.id, 0)).rejects.toMatchObject({
+				body: { error: "credential_request_denied" },
+			});
+			const current = await adapter.findOne<{ id: string }>({
+				model,
+				where: [{ field: "status", value: 0 }],
+			});
+			expect(await change(current!.id, 1)).toMatchObject({ status: 1 });
+			expect(await change(existing.id, 0)).toMatchObject({ status: 0 });
+		});
+
+		it("reclaims an abandoned reservation and fences the late signer", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let calls = 0;
+			const { issuer, adapter } = await startIssuer(name, {
+				async resolveCredentialExpiry({ defaultExpiresAt }) {
+					if (++calls === 1) {
+						entered.resolve();
+						await release.promise;
+					}
+					return defaultExpiresAt;
+				},
+			});
+			const { tokens } = await issuer.issueAccessToken();
+			const first = await prepareRequest(issuer, tokens.access_token);
+			const abandoned = first();
+			try {
+				await Promise.race([entered.promise, abandoned]);
+				expect(calls).toBe(1);
+				vi.useFakeTimers({ toFake: ["Date"] });
+				const originalTime = Date.now();
+				vi.setSystemTime(originalTime + 61_000);
+				const replacement = await (
+					await prepareRequest(issuer, tokens.access_token)
+				)();
+				expect(replacement.status, await replacement.clone().text()).toBe(200);
+				vi.setSystemTime(originalTime);
+				release.resolve();
+				const late = await abandoned;
+				expect(late.status, await late.clone().text()).toBe(503);
+				expect(
+					await adapter.count({
+						model,
+						where: [{ field: "status", value: 0 }],
+					}),
+				).toBe(1);
+			} finally {
+				release.resolve();
+				vi.useRealTimers();
+				await abandoned;
+			}
+		});
+	});
+}
+
+it("reports an adapter whose transactions cannot serialize quota claims", async () => {
+	const issuer = await createIssuer({
+		database: (options) =>
+			memoryAdapter(
+				Object.fromEntries(
+					Object.keys(getAuthTables(options)).map((model) => [model, []]),
+				),
+			)(options),
+	});
+	const { tokens } = await issuer.issueAccessToken();
+	const response = await (await prepareRequest(issuer, tokens.access_token))();
+	expect(response.status).toBe(500);
+	expect(await response.json()).toMatchObject({
+		error: "server_error",
+		error_description: expect.stringContaining("serialize writes"),
+	});
+});
+
+it("lets another wallet retry its identifier while a slow commit can still fail", async () => {
+	const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
+	let reads = 0;
+	const issuer = await createIssuer({
+		oidc4vci: {
+			maxValidCredentialsPerUser: 1,
+			credentialClock: () => (++reads === 4 ? deadline - 2 : deadline - 10_000),
+			resolveCredentialExpiry: () => new Date(deadline),
+		},
+	});
+	const first = await issuer.issueAccessToken();
+	const second = await issuer.issueAccessToken();
+	const firstRequest = await prepareRequest(issuer, first.tokens.access_token);
+	const requestSecond = async () => {
+		const { proofJwt } = await createJwtProof({ nonce: await issuer.nonce() });
+		const identifier =
+			second.tokens.authorization_details?.[0]?.credential_identifiers?.[0];
+		expect(identifier).toBeTypeOf("string");
+		return issuer.requestCredential({
+			accessToken: second.tokens.access_token,
+			body: { credential_identifier: identifier, proofs: { jwt: [proofJwt] } },
+		});
+	};
+	const { adapter } = await issuer.auth.$context;
+	const committed = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const transaction = adapter.transaction.bind(adapter);
+	let delayed = false;
+	vi.spyOn(adapter, "transaction").mockImplementation(async (fn) => {
+		const result = await transaction(fn);
+		if (!delayed && reads === 4) {
+			delayed = true;
+			committed.resolve();
+			await release.promise;
+		}
+		return result;
+	});
+	vi.useFakeTimers({ toFake: ["Date", "performance"] });
+	const issuing = firstRequest();
+	try {
+		await Promise.race([committed.promise, issuing]);
+		expect(delayed).toBe(true);
+		const blocked = await requestSecond();
+		vi.advanceTimersByTime(10);
+		release.resolve();
+		expect((await issuing).status).toBe(503);
+		const retry = await requestSecond();
+		expect(retry.status, await retry.clone().text()).toBe(200);
+		expect(blocked.status).toBe(503);
+		expect(blocked.headers.get("retry-after")).toBe("1");
+	} finally {
+		release.resolve();
+		vi.useRealTimers();
+		await issuing;
+	}
+});

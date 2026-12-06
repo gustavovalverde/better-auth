@@ -1,6 +1,7 @@
 import type { AuthContext, BetterAuthOptions } from "@better-auth/core";
 import type { OAuthOptions, Scope } from "@better-auth/oauth-provider";
 import { oauthProvider } from "@better-auth/oauth-provider";
+import { getMigrations } from "better-auth/db/migration";
 import type { JwtOptions } from "better-auth/plugins";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
@@ -143,6 +144,8 @@ const PAIRWISE_SECRET = "test-pairwise-secret-key-32chars!!";
 
 export async function createIssuer(overrides?: {
 	baseURL?: BetterAuthOptions["baseURL"];
+	database?: BetterAuthOptions["database"];
+	migrateDatabase?: boolean;
 	trustedOrigins?: BetterAuthOptions["trustedOrigins"];
 	account?: BetterAuthOptions["account"];
 	secondaryStorage?: BetterAuthOptions["secondaryStorage"];
@@ -162,6 +165,7 @@ export async function createIssuer(overrides?: {
 }) {
 	const authOptions = {
 		baseURL: overrides?.baseURL ?? BASE_URL,
+		...(overrides?.database && { database: overrides.database }),
 		trustedOrigins: overrides?.trustedOrigins,
 		account: overrides?.account,
 		secondaryStorage: overrides?.secondaryStorage,
@@ -212,6 +216,9 @@ export async function createIssuer(overrides?: {
 		],
 	} satisfies BetterAuthOptions;
 
+	if (overrides?.migrateDatabase) {
+		await (await getMigrations(authOptions)).runMigrations();
+	}
 	const instance = await getTestInstance(authOptions);
 	const { auth, customFetchImpl } = instance;
 	const api = requireApi(auth.api, [

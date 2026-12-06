@@ -218,7 +218,7 @@ describe.each(["immediate", "deferred"] as const)(
 			});
 			const { adapter } = await request.issuer.auth.$context;
 
-			vi.useFakeTimers({ toFake: ["performance"] });
+			vi.useFakeTimers({ toFake: ["Date", "performance"] });
 			try {
 				const response = request.issue();
 				await finalRead.promise;
@@ -382,14 +382,14 @@ describe.each(["immediate", "deferred"] as const)(
 						if (
 							reads === 4 &&
 							query.model === issuedCredentialModel &&
-							query.update.status === 0
+							"quotaReservationExpiresAt" in query.update
 						)
 							delay();
 						return result;
 					});
 				}
 
-				vi.useFakeTimers({ toFake: ["performance"] });
+				vi.useFakeTimers({ toFake: ["Date", "performance"] });
 				try {
 					const refused = await request.issue();
 					expect(delay).toHaveBeenCalledOnce();
@@ -416,7 +416,100 @@ describe.each(["immediate", "deferred"] as const)(
 			},
 		);
 
+		it("keeps a late credential unpublished when status cleanup fails", async () => {
+			const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
+			let reads = 0;
+			const request = await prepareIssuance({
+				credentialClock: () =>
+					++reads === 4 ? deadline - 2 : deadline - 10_000,
+				resolveCredentialExpiry: () => new Date(deadline),
+				maxValidCredentialsPerUser: 1,
+			});
+			const { adapter } = await request.issuer.auth.$context;
+			const transaction = adapter.transaction.bind(adapter);
+			const deleteMany = adapter.deleteMany.bind(adapter);
+			let delayed = false;
+			let cleanupFailed = false;
+			vi.spyOn(adapter, "transaction").mockImplementation(async (fn) => {
+				const result = await transaction(fn);
+				if (!delayed && reads === 4) {
+					delayed = true;
+					vi.advanceTimersByTime(10);
+				}
+				return result;
+			});
+			vi.spyOn(adapter, "deleteMany").mockImplementation((query) => {
+				if (!cleanupFailed && query.model === issuedCredentialModel) {
+					cleanupFailed = true;
+					throw new Error("test status cleanup failed");
+				}
+				return deleteMany(query);
+			});
+
+			vi.useFakeTimers({ toFake: ["Date", "performance"] });
+			try {
+				const late = await request.issue();
+				expect(delayed && cleanupFailed).toBe(true);
+				expect(
+					await adapter.count({
+						model: issuedCredentialModel,
+						where: [{ field: "status", value: 0 }],
+					}),
+				).toBe(0);
+				expect(late.status).toBe(mode === "immediate" ? 503 : 202);
+				expect((await request.issue()).status).toBe(200);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
 		if (mode === "deferred") {
+			it("can complete an approval after deferred lease cleanup fails", async () => {
+				const deadline = (Math.floor(Date.now() / 1000) + 300) * 1000;
+				let reads = 0;
+				const request = await prepareIssuance({
+					credentialClock: () =>
+						++reads === 4 ? deadline - 2 : deadline - 10_000,
+					resolveCredentialExpiry: () => new Date(deadline),
+				});
+				const { adapter } = await request.issuer.auth.$context;
+				const transaction = adapter.transaction.bind(adapter);
+				const deleteMany = adapter.deleteMany.bind(adapter);
+				let delayed = false;
+				let releaseFailures = 0;
+				vi.spyOn(adapter, "transaction").mockImplementation(async (fn) => {
+					const result = await transaction(fn);
+					if (!delayed && reads === 4) {
+						delayed = true;
+						vi.advanceTimersByTime(10);
+					}
+					return result;
+				});
+				vi.spyOn(adapter, "deleteMany").mockImplementation((query) => {
+					if (
+						releaseFailures < 2 &&
+						delayed &&
+						query.model === "oidc4vciDeferredLease" &&
+						query.where.some(({ field }) => field === "owner")
+					) {
+						releaseFailures++;
+						throw new Error("test lease cleanup failed");
+					}
+					return deleteMany(query);
+				});
+
+				vi.useFakeTimers({ toFake: ["Date", "performance"] });
+				try {
+					const late = await request.issue();
+					expect(delayed).toBe(true);
+					expect(releaseFailures).toBeGreaterThan(0);
+					expect([202, 500]).toContain(late.status);
+					expect((await request.issue()).status).toBe(200);
+				} finally {
+					vi.useRealTimers();
+				}
+			});
+
 			it.each(["returns null", "throws"] as const)(
 				"returns a JSON server error and leaves the transaction when consume %s",
 				async (failure) => {
@@ -534,7 +627,7 @@ describe.each(["immediate", "deferred"] as const)(
 					return snapshot;
 				});
 
-				vi.useFakeTimers({ toFake: ["performance"] });
+				vi.useFakeTimers({ toFake: ["Date", "performance"] });
 				const poll = request.issue();
 				try {
 					await Promise.race([committed.promise, poll]);
@@ -691,7 +784,12 @@ it("rolls back a late immediate status write when a demotion would fail", async 
 	) => {
 		const updateMany = target.updateMany.bind(target);
 		vi.spyOn(target, "updateMany").mockImplementation(async (query) => {
-			if (query.model !== issuedCredentialModel) return updateMany(query);
+			if (
+				query.model !== issuedCredentialModel ||
+				query.update.status === undefined
+			) {
+				return updateMany(query);
+			}
 			if (query.update.status !== 0) return demote();
 			const updated = await updateMany(query);
 			promotions++;
@@ -717,7 +815,7 @@ it("rolls back a late immediate status write when a demotion would fail", async 
 			},
 		});
 	};
-	vi.useFakeTimers({ toFake: ["performance"] });
+	vi.useFakeTimers({ toFake: ["Date", "performance"] });
 	try {
 		const refused = await issue();
 		expect(promotions).toBe(1);
@@ -770,7 +868,7 @@ it.each(["database", "cache"] as const)(
 			});
 		};
 
-		vi.useFakeTimers({ toFake: ["performance"] });
+		vi.useFakeTimers({ toFake: ["Date", "performance"] });
 		try {
 			const refused = await request();
 			expect(refused.status).toBe(503);

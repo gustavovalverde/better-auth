@@ -77,6 +77,31 @@ export const schema = {
 		// MongoDB awaits table-level index creation before inserting a lease.
 		indexes: [{ fields: ["verificationId"], unique: true }],
 	},
+	oidc4vciCredentialQuota: {
+		modelName: "oidc4vciCredentialQuota",
+		fields: {
+			userId: {
+				type: "string",
+				required: true,
+				references: {
+					model: "user",
+					field: "id",
+					onDelete: "cascade",
+				},
+			},
+			credentialConfigurationId: {
+				type: "string",
+				required: true,
+			},
+			revision: {
+				type: "string",
+				required: true,
+			},
+		},
+		indexes: [
+			{ fields: ["userId", "credentialConfigurationId"], unique: true },
+		],
+	},
 	oidc4vciIssuedCredential: {
 		modelName: "oidc4vciIssuedCredential",
 		fields: {
@@ -110,6 +135,11 @@ export const schema = {
 				type: "number",
 				required: true,
 				defaultValue: 0,
+			},
+			quotaReservationExpiresAt: {
+				type: "date",
+				required: false,
+				index: true,
 			},
 			revokedAt: {
 				type: "date",

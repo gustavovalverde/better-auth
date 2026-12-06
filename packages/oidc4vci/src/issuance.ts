@@ -1,18 +1,22 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import {
-	getCurrentAdapter,
-	runWithTransaction,
-} from "@better-auth/core/context";
+import { getCurrentAdapter } from "@better-auth/core/context";
+import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
 import { APIError, isAPIError } from "better-auth/api";
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import type { User } from "better-auth/types";
 import type { JWK } from "jose";
-import {
-	credentialIssuanceContext,
-	DEFAULT_MAX_VALID_CREDENTIALS_PER_USER,
-} from "./constants";
+import { credentialIssuanceContext } from "./constants";
 import { throwOidc4vciCredentialError, withCredentialStorage } from "./error";
-import { createStatusListEntry, PROVISIONAL_STATUS } from "./status-list";
+import {
+	credentialLifetimeSeconds,
+	denyCredentialQuota,
+	ensureCredentialQuota,
+	isCredentialQuotaDenial,
+	ownedCredentialReservation,
+	reserveCredentialQuota,
+	withCredentialQuotaTransaction,
+} from "./quota";
+import { createStatusListEntry, ISSUED_CREDENTIAL_MODEL } from "./status-list";
 import type {
 	CredentialConfiguration,
 	Oidc4vciCredentialFormat,
@@ -43,6 +47,7 @@ export type HolderBinding = {
 
 const CREDENTIAL_CLOCK_TIMEOUT_MS = 5_000;
 const issuancePending = Symbol("credential issuance pending");
+export const quotaPending = Symbol("credential quota reserved");
 
 /**
  * Issues one SD-JWT VC bound to the holder key (`cnf.jwk`, as SD-JWT VC and
@@ -64,10 +69,11 @@ export async function issueCredential(
 		credentialIdentifier?: string;
 		completeIssuance?: (
 			isFresh: () => boolean,
-			finalize: () => Promise<void>,
+			publishBy: Date,
+			prepare: () => Promise<void>,
 		) => Promise<boolean>;
 	},
-) {
+): Promise<string | null | typeof quotaPending> {
 	const { cfg, user, binding } = input;
 	const jwtPlugin = ctx.context.getPlugin("jwt");
 	if (!jwtPlugin) {
@@ -98,7 +104,8 @@ export async function issueCredential(
 		);
 	}
 
-	await assertCredentialQuota(ctx, options, { userId: user.id, cfg });
+	const scope = { userId: user.id, credentialConfigurationId: cfg.id };
+	await ensureCredentialQuota(ctx, scope);
 	const format = cfg.format ?? "dc+sd-jwt";
 	const entry = await withCredentialStorage(() =>
 		createStatusListEntry(ctx, options, {
@@ -107,7 +114,16 @@ export async function issueCredential(
 			format,
 		}),
 	);
+	const owned = ownedCredentialReservation(entry.id);
 	try {
+		const reservation = await reserveCredentialQuota(
+			ctx,
+			options,
+			scope,
+			entry.id,
+		);
+		if (reservation === "full") denyCredentialQuota();
+		if (reservation === "reserved") throw quotaPending;
 		const { now } = await readCredentialClock(options);
 		const iat = Math.floor(now / 1000);
 		let exp = iat + credentialLifetimeSeconds(options);
@@ -145,99 +161,80 @@ export async function issueCredential(
 				uri: getStatusListUri(ctx, options, entry.statusListId),
 			},
 		});
-		const isFresh = await assertFutureCredentialExpiry(options, exp);
-		const finalize = async () => {
-			await assertCredentialQuota(ctx, options, { userId: user.id, cfg });
-			const adapter = await getCurrentAdapter(ctx.context.adapter);
-			const updated = await withCredentialStorage(() =>
-				adapter.updateMany({
-					model: "oidc4vciIssuedCredential",
-					where: [
-						{ field: "id", value: entry.id },
-						{ field: "status", value: PROVISIONAL_STATUS },
-					],
-					update: { status: 0 },
-				}),
-			);
-			if (updated !== 1) {
-				throw new APIError("INTERNAL_SERVER_ERROR", {
-					error: "server_error",
-					error_description: "could not finalize the credential status entry",
-				});
-			}
+		const { isFresh, remainingTime } = await assertFutureCredentialExpiry(
+			options,
+			exp,
+		);
+		const publishBy = new Date(
+			Math.min(reservation.getTime(), Date.now() + remainingTime()),
+		);
+		const liveReservation = () => [
+			...owned,
+			{
+				field: "quotaReservationExpiresAt",
+				operator: "gt" as const,
+				value: new Date(),
+			},
+		];
+		const prepare = async (adapter: DBTransactionAdapter) => {
+			if (!isFresh() || publishBy <= new Date()) throw issuancePending;
+			// Persist the signed credential's delivery deadline while its status is
+			// still provisional. A delayed commit can then safely be abandoned.
+			await adapter.updateMany({
+				model: ISSUED_CREDENTIAL_MODEL,
+				where: liveReservation(),
+				update: { quotaReservationExpiresAt: publishBy },
+			});
+			if (!isFresh()) throw issuancePending;
 		};
 		if (input.completeIssuance) {
-			if (!(await input.completeIssuance(isFresh, finalize)))
-				throw issuancePending;
+			const completed = await input.completeIssuance(
+				isFresh,
+				publishBy,
+				async () => prepare(await getCurrentAdapter(ctx.context.adapter)),
+			);
+			if (!completed) throw issuancePending;
 		} else {
-			const { adapter } = ctx.context;
-			if (adapter.options?.adapterConfig.transaction === false) {
-				await finalize();
-			} else {
-				await runWithTransaction(adapter, async () => {
-					await finalize();
-					if (!isFresh()) throw issuancePending;
-				});
-			}
+			await withCredentialQuotaTransaction(ctx, scope, prepare);
 		}
 		if (!isFresh()) throw issuancePending;
+
+		await withCredentialQuotaTransaction(ctx, scope, async (adapter) => {
+			if (!isFresh()) throw issuancePending;
+			const updated = await adapter.updateMany({
+				model: ISSUED_CREDENTIAL_MODEL,
+				where: liveReservation(),
+				update: { status: 0, quotaReservationExpiresAt: null },
+			});
+			if (updated !== 1 || !isFresh()) throw issuancePending;
+		});
 		return credential;
 	} catch (error) {
-		await withCredentialStorage(() =>
-			ctx.context.adapter.deleteMany({
-				model: "oidc4vciIssuedCredential",
-				where: [
-					{ field: "id", value: entry.id },
-					...(error === issuancePending
-						? []
-						: [{ field: "status", value: PROVISIONAL_STATUS }]),
-				],
-			}),
-		);
+		try {
+			await withCredentialStorage(() =>
+				ctx.context.adapter.deleteMany({
+					model: ISSUED_CREDENTIAL_MODEL,
+					where: [...owned],
+				}),
+			);
+		} catch (cleanupError) {
+			if (
+				error !== issuancePending &&
+				error !== quotaPending &&
+				!isCredentialQuotaDenial(error)
+			) {
+				throw cleanupError;
+			}
+			ctx.context.logger.error(
+				"Could not remove the provisional credential",
+				cleanupError,
+			);
+		}
 		if (error === issuancePending) return null;
+		if (error === quotaPending) return quotaPending;
 		if (isAPIError(error)) throw error;
 		throw new APIError("INTERNAL_SERVER_ERROR", { error: "server_error" });
 	}
-}
-
-/**
- * Refuses a credential beyond `maxValidCredentialsPerUser`. A credential
- * counts while its status is valid and it was issued within
- * `credentialExpiresInSeconds`, so revoking or outliving one frees a place.
- */
-async function assertCredentialQuota(
-	ctx: GenericEndpointContext,
-	options: Oidc4vciOptions,
-	input: { userId: string; cfg: CredentialConfiguration },
-) {
-	const max =
-		options.maxValidCredentialsPerUser ??
-		DEFAULT_MAX_VALID_CREDENTIALS_PER_USER;
-	const issuedSince = new Date(
-		Date.now() - credentialLifetimeSeconds(options) * 1000,
-	);
-	const adapter = await getCurrentAdapter(ctx.context.adapter);
-	const valid = await withCredentialStorage(() =>
-		adapter.count({
-			model: "oidc4vciIssuedCredential",
-			where: [
-				{ field: "userId", value: input.userId },
-				{ field: "credentialConfigurationId", value: input.cfg.id },
-				{ field: "status", value: 0 },
-				{ field: "createdAt", operator: "gt", value: issuedSince },
-			],
-		}),
-	);
-	if (valid >= max) {
-		throwOidc4vciCredentialError(
-			"credential_request_denied",
-			"the user already holds the maximum number of valid credentials of this configuration",
-		);
-	}
-}
-
-function credentialLifetimeSeconds(options: Oidc4vciOptions) {
-	return options.credentialExpiresInSeconds ?? 31536000;
 }
 
 async function readCredentialClock(options: Oidc4vciOptions) {
@@ -289,13 +286,16 @@ async function assertFutureCredentialExpiry(
 		denyExpiredCredential();
 	}
 	// The sample could have been taken at any point in the clock read.
-	const isFresh = () =>
-		now + (performance.now() - startedAt) < deadline &&
-		(options.credentialClock !== undefined || Date.now() < deadline);
+	const remainingTime = () =>
+		Math.min(
+			deadline - now - (performance.now() - startedAt),
+			options.credentialClock ? Infinity : deadline - Date.now(),
+		);
+	const isFresh = () => remainingTime() > 0;
 	if (!isFresh()) {
 		throw issuancePending;
 	}
-	return isFresh;
+	return { isFresh, remainingTime };
 }
 
 async function signCredential(

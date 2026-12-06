@@ -2,7 +2,7 @@
 icon: pluginsJWT
 sidebarTitle: "OIDC4VCI"
 title: OpenID for Verifiable Credential Issuance
-description: Configure the clock and expiry for SD-JWT credentials.
+description: Configure the quota, clock, and expiry for SD-JWT credentials.
 ---
 
 The `@better-auth/oidc4vci` plugin issues SD-JWT verifiable credentials. Use the plugin with the [OAuth Provider](/docs/plugins/oauth-provider) and [JWT](/docs/plugins/jwt) plugins.
@@ -31,16 +31,26 @@ Each clock reading has a five-second timeout. If the callback throws, rejects, t
 
 The issuer keeps `iat`, `exp`, and `nbf` in the signed JWT payload whenever they are present. The issuer ignores requests to disclose these claims selectively, whether they come from the credential offer or `sdJwt.disclosures`.
 
+## Credential quota
+
+Set `maxValidCredentialsPerUser` to limit how many valid credentials of each configuration a user can hold. The default is 100. A credential counts from publication until it leaves valid status or reaches its original creation time plus `credentialExpiresInSeconds`. A shorter signed expiry from `resolveCredentialExpiry` leaves the quota window intact. Revoking or suspending a credential frees a place. Restoring a credential to valid within its original window requires a free place.
+
+An issuance reserves a place for up to 60 seconds. If valid credentials already fill the quota, the server returns HTTP 400 with `credential_request_denied`. If in-progress issuances reserve the remaining places, an immediate request returns HTTP 503 with `Retry-After` and a deferred poll returns HTTP 202 with the same `transaction_id`. An immediate wallet can reuse its credential identifier with a fresh nonce and proof.
+
+Apply the plugin schema update before upgrading the issuer. The schema adds `oidc4vciCredentialQuota` with a unique index on `userId` and `credentialConfigurationId`. It also adds the nullable `quotaReservationExpiresAt` field to `oidc4vciIssuedCredential`. Existing in-window valid credentials count automatically. Upgrade all instances that share the database and use the same quota and lifetime settings.
+
+Issuance and restoration require a database adapter that supports transactions and serializes writes to the same row. Enable transactions in your Kysely, Drizzle, or Prisma configuration when required. For MongoDB, pass the connected client to the adapter and use a replica set or sharded cluster. If transactions are unavailable, the endpoint fails with a server error.
+
+A failed issuance tries to remove its provisional status entry. If removal fails or the worker exits, the reservation stops occupying a place at its deadline. To remove abandoned entries, delete provisional rows (`status = -1`) whose `quotaReservationExpiresAt` is at or before the current time. Include the provisional status and deadline in the delete condition so the operation leaves issued entries intact.
+
 ## Deferred transaction storage
 
-The plugin schema includes the `oidc4vciDeferredLease` table with a unique index on `verificationId`. Apply the updated schema before upgrading. With database-backed verification, the table gives one issuer instance a 60-second lease to process an approved transaction. Other instances return HTTP 202 with the same transaction ID while the lease is active. After 60 seconds, another poll can take over. The original issuer can still finish if it owns the lease. A missing or expired approval returns HTTP 400 with `invalid_transaction_id`, including when you delete the approval during readiness checking or signing.
+The plugin schema includes the `oidc4vciDeferredLease` table with a unique index on `verificationId`. With database-backed verification, one issuer instance holds a lease of up to 60 seconds to process an approved transaction. Other instances return HTTP 202 with the same transaction ID while the lease is active. Another poll can take over when the lease expires. A missing or expired approval returns HTTP 400 with `invalid_transaction_id`.
 
-The issuer removes expired leases when claiming another lease. If issuance is infrequent or paused, use your database maintenance job to delete rows from `oidc4vciDeferredLease` whose `expiresAt` is at or before the current time. Use `expiresAt` as the cutoff because a lease can still be active after `takeoverAt`.
+The issuer removes expired leases when claiming another lease. If issuance is infrequent or paused, delete leases whose `expiresAt` is at or before the current time. A lease whose `takeoverAt` passed can still be active while its worker completes storage operations.
 
-After signing and checking freshness, the lease owner reserves the rest of the transaction's lifetime for completion. Verification create and delete hooks apply to the approved transaction. Lease changes only write to the plugin's lease table. If a `verification.delete.before` hook vetoes deletion, the poll returns HTTP 500 with JSON `server_error` and the wallet can retry the original transaction. If a `verification.delete.after` hook throws after completion, Better Auth logs the error. The issuer delivers the credential if it is still fresh.
+The issuer consumes the approval and records the signed credential's delivery deadline while its status entry is provisional. Verification create and delete hooks apply to the approved transaction. If a database verification delete hook vetoes deletion, the poll returns HTTP 500 with `server_error`, and the wallet can retry. If an after-delete hook fails after commit, Better Auth logs the error.
 
-The status entry counts toward the credential quota once issuance completes. An abandoned provisional row permanently occupies its status list index. The list publishes the unused-index value at that position, and the row leaves the user's quota available.
+After checking that the credential is still fresh, the issuer publishes its valid status. When freshness becomes uncertain, it restores the approval with its original expiration. A lease left behind by a failed completion cleanup becomes available for takeover when its delivery window closes. Short approvals use shorter leases to leave time for another poll. A poll that overlaps restoration can receive `invalid_transaction_id`. Verification delete hooks can run again when the wallet retries a restored approval.
 
-With database transactions enabled, deletion of the approval and the final credential status write commit together. With database transactions disabled, a final status write failure consumes the approval. The poll returns HTTP 500 with `server_error`, and retrying the same transaction returns HTTP 400 with `invalid_transaction_id`. A process exit during completion can leave the transaction pending until its deadline or consume it before the status write. A process exit or lost response after successful completion can leave the wallet without the credential. If the deadline passes during completion, the issuer restores the approval with its original expiration. A poll that overlaps restoration can receive `invalid_transaction_id`. Verification delete hooks can run again when the wallet retries a restored approval.
-
-With cache-only verification storage, concurrent issuers use an atomic read-and-delete to determine which poll can release the credential. Verification database delete hooks apply only to database records. The issuer restores the approved cache value if consuming the approval or saving credential status runs past the credential deadline. A final status write failure after consuming the cache entry returns HTTP 500 with `server_error`. Retrying the same transaction returns HTTP 400 with `invalid_transaction_id`. The wallet may also need to authorize again if restoration fails or the process exits after deletion.
+With cache-only verification storage, concurrent issuers use an atomic read-and-delete to consume the approval. Verification database delete hooks apply only to database records. The issuer restores the approval when a cache consume or status write delays issuance beyond the credential deadline. An unrecoverable cache operation or a process exit after consuming the approval may require the wallet to authorize again. A lost response after final publication can leave the wallet without the credential.

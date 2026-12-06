@@ -235,10 +235,13 @@ export type Oidc4vciOptions = {
 		statusListIndex: number;
 	}) => Awaitable<Date>;
 	/**
-	 * Most valid credentials of one configuration a user may hold. A
-	 * credential counts after issuance completes and until it is revoked or
-	 * `credentialExpiresInSeconds` has passed. A credential request beyond
-	 * the limit is refused with `credential_request_denied`.
+	 * Most valid credentials of one configuration a user may hold. Issuance
+	 * briefly reserves a place. A valid credential counts until it leaves
+	 * valid status or reaches `createdAt + credentialExpiresInSeconds`.
+	 * Restoring a credential within this window also needs a place. If the
+	 * user already holds the maximum, the request returns
+	 * `credential_request_denied`. Requires a transactional database adapter
+	 * that serializes concurrent writes to the same quota row.
 	 *
 	 * @default 100
 	 */

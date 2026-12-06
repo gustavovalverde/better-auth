@@ -361,9 +361,9 @@ it.each(["database", "database and cache"] as const)(
 			successor = pollSecond();
 			await Promise.race([successorSigning.promise, successor]);
 			expect(resolveCredentialHeaders).toHaveBeenCalledTimes(2);
-			// A paused signer leaves the same provisional row a crash would leave.
+			// The successor has reclaimed the abandoned provisional row.
 			expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(
-				2,
+				1,
 			);
 
 			finishSigning.resolve();
@@ -615,16 +615,23 @@ describe.each(["database", "database and cache"] as const)(
 	},
 );
 
-it("lets a signer finish after the lease expires when it still owns the claim", async () => {
-	const resolveCredentialHeaders = vi.fn(() => {
-		vi.setSystemTime(Date.now() + 61_000);
-		return {};
+it("lets a wallet retry when signing outlives the quota reservation", async () => {
+	const resolveCredentialHeaders = vi
+		.fn()
+		.mockImplementationOnce(() => {
+			vi.setSystemTime(Date.now() + 61_000);
+			return {};
+		})
+		.mockReturnValue({});
+	const { poll, transaction_id } = await startDeferred({
+		resolveCredentialHeaders,
 	});
-	const { poll } = await startDeferred({ resolveCredentialHeaders });
 	vi.useFakeTimers({ toFake: ["Date"] });
 	try {
+		const pending = await poll();
+		expect(pending.status).toBe(202);
+		expect(await pending.json()).toMatchObject({ transaction_id });
 		const issued = await poll();
-		expect(resolveCredentialHeaders).toHaveBeenCalledOnce();
 		expect(issued.status).toBe(200);
 		expect(readCredential(await issued.json())).toBeTypeOf("string");
 		expect((await poll()).status).toBe(400);
@@ -734,7 +741,7 @@ it.each(["clock read", "status write"] as const)(
 		const { proofJwt, jwk } = await createJwtProof({
 			nonce: await issuer.nonce(),
 		});
-		vi.useFakeTimers({ toFake: ["performance"] });
+		vi.useFakeTimers({ toFake: ["Date", "performance"] });
 		try {
 			const response = await issuer.requestCredential({
 				accessToken: tokens.access_token,
@@ -748,7 +755,7 @@ it.each(["clock read", "status write"] as const)(
 				expect(statusWrite).toHaveBeenCalledWith(
 					expect.objectContaining({
 						model: "oidc4vciIssuedCredential",
-						update: { status: 0 },
+						update: expect.objectContaining({ status: 0 }),
 					}),
 				);
 			}

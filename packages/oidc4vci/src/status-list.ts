@@ -15,7 +15,7 @@ import {
 	resolvePublishedVerificationKey,
 } from "./utils/signing-key";
 
-const ISSUED_CREDENTIAL_MODEL = "oidc4vciIssuedCredential";
+export const ISSUED_CREDENTIAL_MODEL = "oidc4vciIssuedCredential";
 const ENTRY_PAGE_SIZE = 1000;
 export const PROVISIONAL_STATUS = -1;
 
