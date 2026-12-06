@@ -1,4 +1,5 @@
 import type { GenericEndpointContext } from "@better-auth/core";
+import { runWithAdapter } from "@better-auth/core/context";
 import { createAuthMiddleware } from "better-auth/api";
 import type { JWKOptions, Jwk, JwtOptions } from "better-auth/plugins/jwt";
 import { generateExportedKeyPair, jwt } from "better-auth/plugins/jwt";
@@ -415,6 +416,204 @@ it("uses each auth instance's own JWT key set", async () => {
 	await expect(jwtVerify(secondCredential, firstJwks)).rejects.toMatchObject({
 		code: "ERR_JWKS_NO_MATCHING_KEY",
 	});
+});
+
+async function createKeyRow(id: string): Promise<Jwk> {
+	const { publicWebKey, privateWebKey } = await generateExportedKeyPair();
+	return {
+		id,
+		alg: "EdDSA",
+		publicKey: JSON.stringify(publicWebKey),
+		privateKey: JSON.stringify(privateWebKey),
+		createdAt: new Date(),
+	};
+}
+
+it("rejects signing keys absent from the anonymous advertised JWKS", async () => {
+	const publicKey = await createKeyRow("public");
+	const tenantKey = await createKeyRow("tenant");
+	const jwksPath = "/issuer-keys";
+	const jwksUrl = `${AUTH_BASE_URL}${jwksPath}`;
+	const getJwks = vi.fn(async ({ request, headers }: GenericEndpointContext) =>
+		request?.url === jwksUrl &&
+		request.method === "GET" &&
+		!headers?.has("authorization") &&
+		!headers?.has("cookie")
+			? [publicKey]
+			: [tenantKey],
+	);
+	const issuer = await createIssuer({
+		disableOAuthJwt: true,
+		jwt: {
+			disableSettingJwtHeader: true,
+			jwt: { issuer: BASE_URL },
+			jwks: { disablePrivateKeyEncryption: true, jwksPath },
+			adapter: { getJwks },
+		},
+	});
+	const jwks = await issuer.customFetchImpl(jwksUrl);
+	expect(jwks.status).toBe(200);
+	expect(await jwks.json()).toMatchObject({ keys: [{ kid: publicKey.id }] });
+	getJwks.mockClear();
+
+	const credential = await requestCredential(issuer, CONFIG_ID);
+	const list = await issuer.customFetchImpl(
+		`${AUTH_BASE_URL}/oidc4vci/status-list`,
+		{ headers: { cookie: "tenant=example" } },
+	);
+	for (const response of [credential, list]) {
+		const body = await response.json();
+		expect(response.status, JSON.stringify(body)).toBe(500);
+		expect(body).toMatchObject({
+			message: "credential signing key is not available in the published JWKS",
+		});
+	}
+	const anonymousReads = getJwks.mock.calls
+		.map(([ctx]) => ctx)
+		.filter(({ request }) => request?.url === jwksUrl);
+	expect(anonymousReads).toHaveLength(2);
+	for (const { path, request, headers } of anonymousReads) {
+		expect(path).toBe(jwksPath);
+		expect(request?.method).toBe("GET");
+		expect([...request!.headers]).toEqual([]);
+		expect([...headers!]).toEqual([]);
+	}
+});
+
+it("checks the anonymous JWKS for headers-only status-list calls", async () => {
+	const publicKey = await createKeyRow("public");
+	const tenantKey = await createKeyRow("tenant");
+	const issuer = await createIssuer({
+		disableOAuthJwt: true,
+		jwt: {
+			jwks: { disablePrivateKeyEncryption: true },
+			adapter: {
+				async getJwks({ path, request, headers }) {
+					if (request?.url === `${AUTH_BASE_URL}/jwks`) {
+						return [publicKey, tenantKey];
+					}
+					if (path === "/oidc4vci/status-list" && headers?.get("x-tenant")) {
+						return [tenantKey];
+					}
+					return [publicKey];
+				},
+			},
+		},
+	});
+	const jwks = await issuer.customFetchImpl(`${AUTH_BASE_URL}/jwks`);
+	expect(jwks.status).toBe(200);
+	const verify = createLocalJWKSet(await jwks.json());
+	const list = await issuer.auth.api.statusList({
+		headers: new Headers({ "x-tenant": "example" }),
+		query: {},
+		asResponse: true,
+	});
+	expect(list.status).toBe(200);
+	const { protectedHeader } = await jwtVerify(await list.text(), verify);
+	expect(protectedHeader.kid).toBe(tenantKey.id);
+});
+
+it("uses the registered JWT publisher after another plugin replaces it during init", async () => {
+	const registered = await createKeyRow("registered");
+	const replacement = await createKeyRow("replacement");
+	const replacementReads = vi.fn(async () => [replacement]);
+	const issuer = await createIssuer({
+		disableOAuthJwt: true,
+		jwt: {
+			jwks: { disablePrivateKeyEncryption: true },
+			adapter: { getJwks: async () => [registered] },
+		},
+		plugins: [
+			{
+				id: "replace-jwt",
+				init(ctx) {
+					ctx.options.plugins = ctx.options.plugins?.map((plugin) =>
+						plugin.id === "jwt"
+							? jwt({
+									jwks: { disablePrivateKeyEncryption: true },
+									adapter: { getJwks: replacementReads },
+								})
+							: plugin,
+					);
+				},
+			},
+		],
+	});
+	const jwks = await issuer.customFetchImpl(`${AUTH_BASE_URL}/jwks`);
+	expect(jwks.status).toBe(200);
+	const published = await jwks.json();
+	expect(published).toMatchObject({ keys: [{ kid: registered.id }] });
+	const list = await issuer.customFetchImpl(
+		`${AUTH_BASE_URL}/oidc4vci/status-list`,
+	);
+	expect(list.status).toBe(200);
+	const { protectedHeader } = await jwtVerify(
+		await list.text(),
+		createLocalJWKSet(published),
+	);
+	expect(protectedHeader.kid).toBe(registered.id);
+	expect(replacementReads).not.toHaveBeenCalled();
+});
+
+it("uses the issuer key store during a direct call nested in another instance", async () => {
+	const outer = await createIssuer();
+	const issuer = await createIssuer();
+	await outer.auth.api.getJwks();
+	const published = await issuer.auth.api.getJwks();
+	const { adapter } = await outer.auth.$context;
+	const reads = vi.spyOn(adapter, "findMany");
+	const list = await runWithAdapter(adapter, () =>
+		issuer.auth.api.statusList({ query: {}, asResponse: true }),
+	);
+	expect(list.status).toBe(200);
+	await jwtVerify(await list.text(), createLocalJWKSet(published));
+	expect(reads.mock.calls.filter(([query]) => query.model === "jwks")).toEqual(
+		[],
+	);
+});
+
+it("aborts a stalled local adapter read at the JWKS deadline", async () => {
+	const row = await createKeyRow("timeout");
+	const started = Promise.withResolvers<AbortSignal | undefined>();
+	const blocked = Promise.withResolvers<void>();
+	let reads = 0;
+	const issuer = await createIssuer({
+		disableOAuthJwt: true,
+		jwt: {
+			jwks: { disablePrivateKeyEncryption: true },
+			adapter: {
+				async getJwks({ request }) {
+					if (++reads === 2) {
+						const signal = request?.signal;
+						started.resolve(signal);
+						signal?.addEventListener("abort", () => blocked.resolve(), {
+							once: true,
+						});
+						await blocked.promise;
+					}
+					return [row];
+				},
+			},
+		},
+	});
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		const response = issuer.customFetchImpl(
+			`${AUTH_BASE_URL}/oidc4vci/status-list`,
+		);
+		const signal = await started.promise;
+		expect(signal?.aborted).toBe(false);
+		await vi.advanceTimersByTimeAsync(5_000);
+		const result = await response;
+		expect(result.status).toBe(500);
+		expect(await result.json()).toMatchObject({
+			message: "credential signing key is not available in the published JWKS",
+		});
+		expect(signal?.aborted).toBe(true);
+	} finally {
+		blocked.resolve();
+		vi.useRealTimers();
+	}
 });
 
 it("keeps the public JWKS quota separate from signing lookups", async () => {

@@ -33,6 +33,7 @@ import {
 	resolveRequestedClaims,
 } from "./utils/claims";
 import {
+	getSigningContext,
 	getStatusListUri,
 	resolveCredentialIssuer,
 	resolveSigningAlgorithm,
@@ -79,7 +80,7 @@ export async function issueCredential(
 	},
 ): Promise<string | null | typeof quotaPending> {
 	const { cfg, user, binding } = input;
-	const jwtPlugin = ctx.context.getPlugin("jwt");
+	const jwtPlugin = getSigningContext(ctx)?.jwtPlugin;
 	if (!jwtPlugin) {
 		throw new APIError("INTERNAL_SERVER_ERROR", {
 			message: "jwt plugin is required",

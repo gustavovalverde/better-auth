@@ -38,6 +38,7 @@ export type TestAuth = {
 		| "getOpenIdConfig"
 		| "signUpEmail"
 		| "signJWT"
+		| "statusList"
 		| "updateCredentialStatus",
 		(input?: any) => Promise<any>
 	>;

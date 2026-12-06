@@ -18,6 +18,7 @@ import {
 } from "../constants";
 import type { Oidc4vciOptions } from "../types";
 import {
+	getSigningContext,
 	resolveAuthorizationServers,
 	resolveCredentialEndpoint,
 	resolveCredentialIssuer,
@@ -124,7 +125,7 @@ function buildIssuerMetadata(
 			: {}),
 		credential_configurations_supported: buildCredentialConfigurations(
 			options,
-			ctx.context.getPlugin("jwt"),
+			getSigningContext(ctx)?.jwtPlugin ?? null,
 		),
 	};
 }

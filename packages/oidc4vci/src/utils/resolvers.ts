@@ -1,4 +1,5 @@
-import type { JwtOptions } from "better-auth/plugins/jwt";
+import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
+import type { JwtOptions, jwt } from "better-auth/plugins/jwt";
 import {
 	DEFAULT_STATUS_LIST_BITS,
 	DEFAULT_STATUS_LIST_ID,
@@ -11,6 +12,28 @@ import type {
 	StatusListOptions,
 } from "../types";
 
+const signingContext = Symbol("OID4VCI signing context");
+
+type SigningAuthContext = AuthContext & {
+	[signingContext]?: {
+		root: AuthContext;
+		jwtPlugin: ReturnType<typeof jwt> | null;
+	};
+};
+
+export function registerSigningContext(root: SigningAuthContext) {
+	const jwtPlugin = root.getPlugin("jwt");
+	root[signingContext] = { root, jwtPlugin };
+	return jwtPlugin;
+}
+
+export function getSigningContext(
+	ctx: Pick<GenericEndpointContext, "context">,
+) {
+	const auth: SigningAuthContext = ctx.context;
+	return auth[signingContext];
+}
+
 export function resolveSigningAlgorithm(
 	algorithm: Oidc4vciSigningAlgorithm | undefined,
 	jwtOptions: JwtOptions | undefined,
@@ -18,20 +41,15 @@ export function resolveSigningAlgorithm(
 	return algorithm ?? jwtOptions?.jwks?.keyPairConfig?.alg ?? "EdDSA";
 }
 
-function getIssuerIdentifier(ctx: {
-	context: { baseURL: string; getPlugin: (id: string) => unknown };
-}) {
-	const jwtPlugin = ctx.context.getPlugin("jwt") as {
-		options?: { jwt?: { issuer?: string } };
-	} | null;
-	return jwtPlugin?.options?.jwt?.issuer ?? ctx.context.baseURL;
-}
-
 export function resolveCredentialIssuer(
-	ctx: { context: { baseURL: string; getPlugin: (id: string) => unknown } },
+	ctx: Pick<GenericEndpointContext, "context">,
 	options: Oidc4vciOptions,
 ) {
-	return options.credentialIssuer ?? getIssuerIdentifier(ctx);
+	return (
+		options.credentialIssuer ??
+		getSigningContext(ctx)?.jwtPlugin?.options?.jwt?.issuer ??
+		ctx.context.baseURL
+	);
 }
 
 export function resolveAuthorizationServers(options: Oidc4vciOptions) {

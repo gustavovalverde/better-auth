@@ -1,6 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import { getCurrentAdapter } from "@better-auth/core/context";
-import { getLocalJwksSource } from "@better-auth/oauth-provider/internal";
+import { runWithAdapter, runWithRequestState } from "@better-auth/core/context";
+import { getAuthEndpointUrl } from "@better-auth/oauth-provider/internal";
 import { APIError } from "better-auth/api";
 import { symmetricDecrypt } from "better-auth/crypto";
 import type { JWKOptions, JwtOptions } from "better-auth/plugins/jwt";
@@ -17,7 +17,7 @@ import type {
 	Oidc4vciOptions,
 	Oidc4vciSigningAlgorithm,
 } from "../types";
-import { resolveSigningAlgorithm } from "./resolvers";
+import { getSigningContext, resolveSigningAlgorithm } from "./resolvers";
 
 export function validateSigningKeyOptions(
 	jwtOptions: JwtOptions | undefined,
@@ -112,7 +112,7 @@ async function getLocalRows(
 	alg: Oidc4vciSigningAlgorithm,
 ) {
 	if (options?.adapter?.getJwks) return options.adapter.getJwks(ctx);
-	const adapter = await getCurrentAdapter(ctx.context.adapter);
+	const { adapter } = ctx.context;
 	if (!options?.jwks?.remoteUrl)
 		return adapter.findMany<JwkRecord>({ model: "jwks" });
 
@@ -137,6 +137,24 @@ async function getLocalRows(
 }
 
 export async function resolveLocalSigningKey(
+	ctx: GenericEndpointContext,
+	options: JwtOptions | undefined,
+	alg: Oidc4vciSigningAlgorithm,
+) {
+	const root = getSigningContext(ctx)?.root;
+	if (!root) throw unpublishedSigningKey();
+
+	const context = {
+		...ctx.context,
+		adapter: root.adapter,
+		secretConfig: root.secretConfig,
+	};
+	return runWithAdapter(root.adapter, () =>
+		readOrCreateSigningKey({ ...ctx, context }, options, alg),
+	);
+}
+
+async function readOrCreateSigningKey(
 	ctx: GenericEndpointContext,
 	options: JwtOptions | undefined,
 	alg: Oidc4vciSigningAlgorithm,
@@ -189,10 +207,29 @@ async function readPublishedJwks(
 	options: Oidc4vciOptions,
 	signal: AbortSignal,
 ): Promise<JSONWebKeySet | undefined> {
-	if (ctx.context.getPlugin("jwt")?.options?.jwks?.remoteUrl) {
-		return options.resolvePublishedJwks?.(ctx, signal);
+	const binding = getSigningContext(ctx);
+	if (!binding?.jwtPlugin) return;
+	const { root, jwtPlugin } = binding;
+	if (jwtPlugin.options?.jwks?.remoteUrl) {
+		return runWithAdapter(root.adapter, () =>
+			options.resolvePublishedJwks?.(ctx, signal),
+		);
 	}
-	return getLocalJwksSource(ctx.context, ctx.request)?.jwksFetch();
+
+	const { getJwks } = jwtPlugin.endpoints;
+	const path = getJwks.path;
+	const request = new Request(getAuthEndpointUrl(ctx, path), { signal });
+	const context = {
+		...root,
+		baseURL: ctx.context.baseURL,
+		session: null,
+		newSession: null,
+	};
+	return runWithAdapter(root.adapter, () =>
+		runWithRequestState(new WeakMap(), () =>
+			getJwks({ context, request, headers: request.headers, path }),
+		),
+	);
 }
 
 export async function resolvePublishedVerificationKey(

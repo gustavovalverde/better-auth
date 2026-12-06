@@ -20,6 +20,7 @@ import {
 import { deleteUserCredentialQuotas } from "./quota";
 import { schema } from "./schema";
 import type { Oidc4vciOptions } from "./types";
+import { registerSigningContext } from "./utils/resolvers";
 import { validateSigningKeyOptions } from "./utils/signing-key";
 
 declare module "@better-auth/core" {
@@ -68,6 +69,7 @@ export function oidc4vci(options: Oidc4vciOptions) {
 		schema,
 		options,
 		init(ctx) {
+			const jwtPlugin = registerSigningContext(ctx);
 			// The pre-authorized_code grant requires oauth-provider. A metadata-only
 			// deployment (no oauth-provider) still serves the issuer well-known
 			// documents, so register the grant only when the provider is present.
@@ -90,7 +92,7 @@ export function oidc4vci(options: Oidc4vciOptions) {
 				(typeof options.deferredIssuance?.shouldDefer === "function" &&
 					!disabledPaths.includes(deferredCredential.path))
 			) {
-				validateSigningKeyOptions(ctx.getPlugin("jwt")?.options, options);
+				validateSigningKeyOptions(jwtPlugin?.options, options);
 			}
 			extendOAuthProvider(ctx, {
 				grants: {

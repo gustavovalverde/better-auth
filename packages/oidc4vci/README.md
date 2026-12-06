@@ -8,9 +8,11 @@ When the JWT plugin signs ordinary JWTs locally, list every non-primary credenti
 
 If an external service holds your private key, configure `credentialSigner` and provide its public key metadata through `getCredentialSigningKeys`, which accepts ML-DSA-65 keys. Keep external keys and handles in the external signer's keyring. If you previously stored opaque handles in the JWT plugin's `jwks` table, move them out before using ordinary JWT signing. Use the protected header's `kid` to choose the external key, sign the supplied `header.payload` string, and return the base64url-encoded signature.
 
-Credential issuance and local status-list signing check the selected key against the JWT plugin's key set in process. Custom JWT key adapters receive the current request. The check bypasses HTTP routing, including JWKS route hooks and rate limits. Keep the public JWKS URL reachable and serve the same keys to verifiers.
+Credential issuance and local status-list signing require the selected key to appear in the key set for an anonymous GET to the issuer's `jwks_uri`. For the built-in endpoint, the plugin passes a synthetic GET to the JWT plugin in process, with empty headers and no cookies. The lookup bypasses HTTP hooks, disabled paths, and rate limits. Keep the route enabled and serve the same keys to anonymous verifiers. A disabled route or a hook that changes the response can hide keys that pass the check.
 
-For a custom JWKS, set the JWT plugin's `jwks.remoteUrl` to its URL and pass the route's JWKS builder as `resolvePublishedJwks`. Publish external signing keys through that builder. Key-set lookups time out after five seconds. Pass the optional signal from `resolvePublishedJwks` to cancellable work, such as a fetch used by your JWKS builder.
+OID4VCI binds to the JWT plugin during its initialization. Keep the JWT plugin you passed to `betterAuth` registered through that step.
+
+For a custom JWKS, set the JWT plugin's `jwks.remoteUrl` to its URL and pass the route's JWKS builder as `resolvePublishedJwks`. Publish external signing keys through that builder. Key-set lookups time out after five seconds. Forward `request.signal` from a custom JWT key adapter or the optional signal from `resolvePublishedJwks` to cancellable work.
 
 The plugin verifies each credential and locally signed status list with the selected key from the published set. On lookup or signature failure, issuance removes the status entry and returns an error. A status-list request returns an error without a public cache lifetime.
 
