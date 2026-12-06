@@ -11,7 +11,10 @@ import {
 } from "../error";
 import { issueCredential, quotaPending } from "../issuance";
 import type { Oidc4vciOptions } from "../types";
-import { verifyCredentialAuthorization } from "../utils/credential-request";
+import {
+	readCredentialAuthorization,
+	verifyCredentialAuthorization,
+} from "../utils/credential-request";
 import { requireCredentialAccessToken } from "../utils/proof";
 import { resolveDeferredEndpoint } from "../utils/resolvers";
 import type { IssuanceApproval } from "../utils/token";
@@ -35,6 +38,7 @@ type DeferredValue = {
 	credentialConfigurationId?: unknown;
 	credentialIdentifier?: string;
 	consumeCredentialIdentifier?: boolean;
+	approvalIdentifier?: string;
 	jwk?: JWK;
 	extraCnf?: Record<string, unknown>;
 };
@@ -210,13 +214,12 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				invalidTransaction();
 			}
 
-			const authorizationDetails = Array.isArray(
-				tokenPayload.authorization_details,
-			)
-				? (tokenPayload.authorization_details as Record<string, unknown>[])
-				: [];
+			const { authorizationDetails, grant } = readCredentialAuthorization(
+				tokenPayload as Record<string, unknown>,
+			);
 			const authError = verifyCredentialAuthorization({
 				authorizationDetails,
+				grant,
 				credentialConfigurationId: cfg.id,
 				credentialIdentifier: value.credentialIdentifier,
 				credentialScope: cfg.scope,
@@ -321,10 +324,15 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				const approvals: IssuanceApproval[] = [
 					{ identifier, record: verification, reject: invalidTransaction },
 				];
-				if (value.consumeCredentialIdentifier && value.credentialIdentifier) {
+				const approvalIdentifier =
+					value.approvalIdentifier ??
+					(value.consumeCredentialIdentifier
+						? value.credentialIdentifier
+						: grant?.identifier);
+				if (approvalIdentifier) {
 					const key = await hashIssuerToken(
 						ctx,
-						value.credentialIdentifier,
+						approvalIdentifier,
 						"credential_identifier",
 					);
 					const record = await findIssuanceApproval(ctx, key);

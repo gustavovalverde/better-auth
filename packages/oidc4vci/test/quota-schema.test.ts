@@ -20,7 +20,12 @@ for (const { name, enabled } of quotaDatabases) {
 				oidc4vciIssuedCredential: issued,
 				...legacy
 			} = schema;
-			const { quotaReservationExpiresAt: _deadline, ...fields } = issued.fields;
+			const {
+				quotaReservationExpiresAt: _deadline,
+				signedNotBefore: _notBefore,
+				signedExpiresAt: _expires,
+				...fields
+			} = issued.fields;
 			const oldConfig = {
 				database,
 				secret: "test-secret-for-upgrading-the-credential-quota",
@@ -70,6 +75,8 @@ for (const { name, enabled } of quotaDatabases) {
 			const sql = await migration.compileMigrations();
 			expect(sql).toContain("oidc4vciCredentialQuota");
 			expect(sql).toContain("quotaReservationExpiresAt");
+			expect(sql).toContain("signedNotBefore");
+			expect(sql).toContain("signedExpiresAt");
 			await migration.runMigrations();
 			expect(
 				(await (await getMigrations(currentConfig)).compileMigrations()).trim(),
@@ -81,7 +88,12 @@ for (const { name, enabled } of quotaDatabases) {
 					model,
 					where: [{ field: "id", value: credential.id }],
 				}),
-			).toMatchObject({ status: 0, quotaReservationExpiresAt: null });
+			).toMatchObject({
+				status: 0,
+				quotaReservationExpiresAt: null,
+				signedNotBefore: null,
+				signedExpiresAt: null,
+			});
 			const createGuard = () =>
 				current.create({
 					model: "oidc4vciCredentialQuota",

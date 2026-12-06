@@ -3,6 +3,7 @@ import type { BetterAuthOptions } from "better-auth";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { getAuthTables } from "better-auth/db";
+import { decodeJwt } from "jose";
 import { describe, expect, it, vi } from "vitest";
 import type { Oidc4vciOptions } from "../src";
 import { oidc4vci } from "../src";
@@ -221,28 +222,122 @@ for (const { name, enabled } of quotaDatabases) {
 			).toBe(1);
 		});
 
-		it("counts a credential through the configured window after its signed expiry", async () => {
-			const { issuer } = await startIssuer(name, {
-				credentialExpiresInSeconds: 120,
-				resolveCredentialExpiry: () => new Date(Date.now() + 15_000),
+		it("holds a slot until signed expiration when signing starts after allocation", async () => {
+			const { issuer, adapter } = await startIssuer(name, {
+				credentialExpiresInSeconds: 30,
 			});
-			const { tokens } = await issuer.issueAccessToken();
-			const request = async () =>
-				(await prepareRequest(issuer, tokens.access_token))();
-			expect((await request()).status).toBe(200);
+			const first = await issuer.issueAccessToken();
+			const second = await issuer.issueAccessToken();
+			const create = adapter.create.bind(adapter);
+			let delayed = false;
+			vi.spyOn(adapter, "create").mockImplementation(async (query) => {
+				const result = await create(query);
+				if (!delayed && query.model === model) {
+					delayed = true;
+					vi.setSystemTime(Date.now() + 3_000);
+				}
+				return result;
+			});
 			vi.useFakeTimers({ toFake: ["Date"] });
+			const allocation = Date.now();
 			try {
-				vi.setSystemTime(Date.now() + 20_000);
-				const refused = await request();
+				expect(
+					(await (await prepareRequest(issuer, first.tokens.access_token))())
+						.status,
+				).toBe(200);
+				expect(delayed).toBe(true);
+				vi.setSystemTime(allocation + 31_000);
+				const refused = await (
+					await prepareRequest(issuer, second.tokens.access_token)
+				)();
 				expect(refused.status).toBe(400);
 				expect(await refused.json()).toMatchObject({
 					error: "credential_request_denied",
 				});
-				vi.setSystemTime(Date.now() + 101_000);
-				expect((await request()).status).toBe(200);
+				vi.setSystemTime(allocation + 34_000);
+				expect(
+					(await (await prepareRequest(issuer, second.tokens.access_token))())
+						.status,
+				).toBe(200);
 			} finally {
 				vi.useRealTimers();
 			}
+		});
+
+		it("frees a slot at a shorter signed expiry and restores an expired credential outside the guard", async () => {
+			const { issuer, adapter } = await startIssuer(name, {
+				credentialExpiresInSeconds: 120,
+				resolveCredentialExpiry: () => new Date(Date.now() + 15_000),
+			});
+			const { headers, tokens: first } = await issuer.issueAccessToken();
+			const { tokens: second } = await issuer.issueAccessToken();
+			expect(
+				(await (await prepareRequest(issuer, first.access_token))()).status,
+			).toBe(200);
+			const original = await adapter.findOne<{ id: string }>({
+				model,
+				where: [{ field: "status", value: 0 }],
+			});
+			expect(original).not.toBeNull();
+			vi.useFakeTimers({ toFake: ["Date"] });
+			try {
+				vi.setSystemTime(Date.now() + 20_000);
+				expect(
+					(await (await prepareRequest(issuer, second.access_token))()).status,
+				).toBe(200);
+				const update = (status: number) =>
+					issuer.auth.api.updateCredentialStatus({
+						headers,
+						body: { credential_id: original!.id, status },
+					});
+				expect(await update(1)).toMatchObject({ status: 1 });
+				const checkout = vi.spyOn(adapter, "transaction");
+				expect(await update(0)).toMatchObject({ status: 0 });
+				expect(checkout).not.toHaveBeenCalled();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("counts future signed validity only where intervals overlap", async () => {
+			const now = Math.floor(Date.now() / 1000);
+			let nbf: number | undefined = now + 60;
+			let expiry = now + 120;
+			const { issuer, adapter } = await startIssuer(name, {
+				resolveClaims: () => ({ nbf }),
+				resolveCredentialExpiry: () => new Date(expiry * 1000),
+			});
+			const send = async () => {
+				const { tokens } = await issuer.issueAccessToken();
+				return (await prepareRequest(issuer, tokens.access_token))();
+			};
+			const future = await send();
+			expect(future.status, await future.clone().text()).toBe(200);
+			expect(
+				decodeJwt(readCredential(await future.json()).split("~")[0]!),
+			).toMatchObject({ nbf, exp: expiry });
+			expect(
+				await adapter.findOne({
+					model,
+					where: [{ field: "status", value: 0 }],
+				}),
+			).toMatchObject({
+				signedNotBefore: new Date(nbf * 1000),
+				signedExpiresAt: new Date(expiry * 1000),
+			});
+
+			nbf = undefined;
+			expiry = now + 90;
+			const overlapping = await send();
+			expect(overlapping.status).toBe(400);
+			expect(await overlapping.json()).toMatchObject({
+				error: "credential_request_denied",
+				error_description: expect.stringContaining("maximum number"),
+			});
+
+			expiry = now + 60;
+			const disjoint = await send();
+			expect(disjoint.status, await disjoint.clone().text()).toBe(200);
 		});
 
 		it("accepts previously supported long configuration identifiers", async () => {
@@ -491,8 +586,13 @@ it("reports an adapter whose transactions cannot serialize quota claims", async 
 				),
 			)(options),
 	});
-	const { tokens } = await issuer.issueAccessToken();
-	const response = await (await prepareRequest(issuer, tokens.access_token))();
+	const { headers } = await issuer.signInWithTestUser();
+	const clientId = await issuer.createWalletClient(headers);
+	const { code } = await issuer.createOffer(headers, {
+		client_id: clientId,
+		credential_configuration_id: CONFIG_ID,
+	});
+	const response = await issuer.redeem({ code, clientId });
 	expect(response.status).toBe(500);
 	expect(await response.json()).toMatchObject({
 		error: "server_error",

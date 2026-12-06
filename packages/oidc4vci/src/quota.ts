@@ -20,7 +20,10 @@ import {
 import type { Oidc4vciOptions } from "./types";
 
 const QUOTA_MODEL = "oidc4vciCredentialQuota";
-const transactionChecks = new WeakMap<DBAdapter, Promise<boolean>>();
+const transactionChecks = new WeakMap<
+	DBAdapter,
+	{ transaction: DBAdapter["transaction"]; result: Promise<boolean> }
+>();
 const QUOTA_EXCEEDED =
 	"the user already holds the maximum number of valid credentials of this configuration";
 
@@ -124,9 +127,9 @@ export function credentialQuotaRetryError() {
 	);
 }
 
-export async function ensureCredentialQuota(
+export async function requireCredentialTransactions(
 	ctx: GenericEndpointContext,
-	scope: CredentialQuotaScope,
+	userId: string,
 ) {
 	const { adapter } = ctx.context;
 	// The memory adapter merges concurrent transactions without locking writes.
@@ -141,15 +144,17 @@ export async function ensureCredentialQuota(
 		});
 	}
 
-	const key = await quotaKey(scope);
 	const rollbackSupported = await withCredentialStorage(async () => {
 		let check = transactionChecks.get(adapter);
-		if (!check) {
-			check = supportsQuotaRollback(adapter, scope.userId);
+		if (!check || check.transaction !== adapter.transaction) {
+			check = {
+				transaction: adapter.transaction,
+				result: supportsQuotaRollback(adapter, userId),
+			};
 			transactionChecks.set(adapter, check);
 		}
 		try {
-			return await check;
+			return await check.result;
 		} catch (error) {
 			transactionChecks.delete(adapter);
 			throw error;
@@ -162,7 +167,15 @@ export async function ensureCredentialQuota(
 				"credential quotas require an adapter that can rollback an asynchronous transaction callback",
 		});
 	}
+}
 
+export async function ensureCredentialQuota(
+	ctx: GenericEndpointContext,
+	scope: CredentialQuotaScope,
+) {
+	const { adapter } = ctx.context;
+	await requireCredentialTransactions(ctx, scope.userId);
+	const key = await quotaKey(scope);
 	await withCredentialStorage(async () => {
 		const find = () =>
 			adapter.findOne({ model: QUOTA_MODEL, where: quotaWhere(key) });
@@ -194,9 +207,8 @@ async function lockCredentialQuota(
 	if (updated !== 1) throw new Error("could not lock the credential quota");
 }
 
-export async function withCredentialQuotaTransaction<T>(
+export async function withCredentialTransaction<T>(
 	ctx: GenericEndpointContext,
-	scope: CredentialQuotaScope,
 	operation: (adapter: DBTransactionAdapter) => Promise<T>,
 ) {
 	const { adapter } = ctx.context;
@@ -213,7 +225,6 @@ export async function withCredentialQuotaTransaction<T>(
 								"credential issuance requires a shared database transaction",
 						});
 					}
-					await lockCredentialQuota(current, scope);
 					return operation(current);
 				},
 				{
@@ -241,21 +252,113 @@ export async function withCredentialQuotaTransaction<T>(
 	}
 }
 
-export async function claimCredentialQuota(
+export function withCredentialQuotaTransaction<T>(
+	ctx: GenericEndpointContext,
+	scope: CredentialQuotaScope,
+	operation: (adapter: DBTransactionAdapter) => Promise<T>,
+) {
+	return withCredentialTransaction(ctx, async (adapter) => {
+		await lockCredentialQuota(adapter, scope);
+		return operation(adapter);
+	});
+}
+
+type StoredCredentialValidity = {
+	id: string;
+	createdAt: Date;
+	signedNotBefore?: Date | null;
+	signedExpiresAt?: Date | null;
+};
+
+export function storedCredentialExpiry(
+	row: Omit<StoredCredentialValidity, "id">,
+	options: Oidc4vciOptions,
+) {
+	return (
+		row.signedExpiresAt ??
+		new Date(
+			row.createdAt.getTime() + credentialLifetimeSeconds(options) * 1000,
+		)
+	);
+}
+
+/** Returns the fewest free places at any instant in the validity interval. */
+export async function remainingCredentialQuota(
 	adapter: DBTransactionAdapter,
 	options: Oidc4vciOptions,
 	scope: CredentialQuotaScope,
-	now: Date,
+	from: Date,
+	until?: Date,
 ) {
 	const max =
 		options.maxValidCredentialsPerUser ??
 		DEFAULT_MAX_VALID_CREDENTIALS_PER_USER;
-	const issuedSince = new Date(
-		now.getTime() - credentialLifetimeSeconds(options) * 1000,
-	);
+	const where = [...quotaWhere(scope), { field: "status", value: 0 }];
+	const signed = [
+		...where,
+		{ field: "signedExpiresAt", operator: "gt" as const, value: from },
+	];
+	const legacy = [
+		...where,
+		{ field: "signedExpiresAt", value: null },
+		{
+			field: "createdAt",
+			operator: "gt" as const,
+			value: new Date(
+				from.getTime() - credentialLifetimeSeconds(options) * 1000,
+			),
+		},
+	];
+	const start = from.getTime();
+	const end = until?.getTime() ?? start + 1;
+	const events: { at: number; delta: number }[] = [];
+	const limit = 250;
+	for (const predicate of [signed, legacy]) {
+		let cursor: string | undefined;
+		for (;;) {
+			const rows = await adapter.findMany<StoredCredentialValidity>({
+				model: ISSUED_CREDENTIAL_MODEL,
+				where:
+					cursor === undefined
+						? predicate
+						: [...predicate, { field: "id", operator: "gt", value: cursor }],
+				sortBy: { field: "id", direction: "asc" },
+				limit,
+			});
+			for (const row of rows) {
+				const begins = Math.max(start, row.signedNotBefore?.getTime() ?? start);
+				const expires = Math.min(
+					end,
+					storedCredentialExpiry(row, options).getTime(),
+				);
+				if (begins < expires) {
+					events.push({ at: begins, delta: 1 }, { at: expires, delta: -1 });
+				}
+			}
+			if (rows.length < limit) break;
+			cursor = rows.at(-1)!.id;
+		}
+	}
+	// A slot that ends at a timestamp is free for one that starts at that timestamp.
+	events.sort((a, b) => a.at - b.at || a.delta - b.delta);
+	let peak = 0;
+	let occupied = 0;
+	for (const { delta } of events) {
+		occupied += delta;
+		peak = Math.max(peak, occupied);
+	}
+	return Math.max(0, max - peak);
+}
+
+export async function claimCredentialQuota(
+	adapter: DBTransactionAdapter,
+	options: Oidc4vciOptions,
+	scope: CredentialQuotaScope,
+	validAt: Date,
+	now: Date,
+	until?: Date,
+) {
 	const where = quotaWhere(scope);
-	// Fence expired owners before counting. Publication may atomically move a
-	// prepared row to valid, so reservations must be counted before valid rows.
 	await adapter.deleteMany({
 		model: ISSUED_CREDENTIAL_MODEL,
 		where: [
@@ -276,16 +379,15 @@ export async function claimCredentialQuota(
 			{ field: "quotaReservationExpiresAt", operator: "gt", value: now },
 		],
 	});
-	const valid = await adapter.count({
-		model: ISSUED_CREDENTIAL_MODEL,
-		where: [
-			...where,
-			{ field: "status", value: 0 },
-			{ field: "createdAt", operator: "gt", value: issuedSince },
-		],
-	});
-	if (valid >= max) return "full";
-	return valid + reserved >= max ? "reserved" : "available";
+	const remaining = await remainingCredentialQuota(
+		adapter,
+		options,
+		scope,
+		validAt,
+		until,
+	);
+	if (!remaining) return "full";
+	return reserved >= remaining ? "reserved" : "available";
 }
 
 export function liveCredentialReservation(
@@ -306,10 +408,17 @@ export async function reserveCredentialQuota(
 	scope: CredentialQuotaScope,
 	key: CredentialQuotaScope,
 	id: string,
+	validAt: Date,
 ) {
 	return withCredentialQuotaTransaction(ctx, key, async (adapter) => {
 		const now = new Date();
-		const available = await claimCredentialQuota(adapter, options, scope, now);
+		const available = await claimCredentialQuota(
+			adapter,
+			options,
+			scope,
+			validAt,
+			now,
+		);
 		if (available !== "available") return available;
 
 		const updated = await adapter.updateMany({

@@ -12,8 +12,11 @@ import {
 import type { HolderBinding } from "../issuance";
 import { issueCredential, quotaPending } from "../issuance";
 import { credentialQuotaRetryError } from "../quota";
-import type { CredentialConfiguration, Oidc4vciOptions } from "../types";
-import { verifyCredentialAuthorization } from "../utils/credential-request";
+import type { Oidc4vciOptions } from "../types";
+import {
+	readCredentialAuthorization,
+	verifyCredentialAuthorization,
+} from "../utils/credential-request";
 import { requireCredentialAccessToken } from "../utils/proof";
 import {
 	resolveCredentialEndpoint,
@@ -33,12 +36,6 @@ function parseJson<T>(raw: string): T | null {
 	} catch {
 		return null;
 	}
-}
-
-function getAuthorizationDetails(tokenPayload: Record<string, unknown>) {
-	return Array.isArray(tokenPayload.authorization_details)
-		? (tokenPayload.authorization_details as Record<string, unknown>[])
-		: [];
 }
 
 function isPublicJwk(value: unknown): value is JWK {
@@ -214,6 +211,13 @@ type CredentialIdentifierValue = {
 	clientId?: string;
 };
 
+function rejectIdentifier(): never {
+	throwOidc4vciCredentialError(
+		"unknown_credential_identifier",
+		"credential_identifier is not recognized",
+	);
+}
+
 export function createCredentialEndpoint(options: Oidc4vciOptions) {
 	return createAuthEndpoint(
 		"/oidc4vci/credential",
@@ -251,16 +255,35 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				);
 			}
 
-			const authorizationDetails = getAuthorizationDetails(
+			const { authorizationDetails, grant } = readCredentialAuthorization(
 				tokenPayload as Record<string, unknown>,
 			);
-			let cfg: CredentialConfiguration | undefined;
-			let approval: IssuanceApproval | undefined;
+			const requestedIdentifier =
+				typeof credentialIdentifier === "string" && credentialIdentifier
+					? credentialIdentifier
+					: undefined;
+			const requestedConfiguration =
+				typeof requestedConfigurationId === "string" && requestedConfigurationId
+					? requestedConfigurationId
+					: undefined;
 
-			if (typeof credentialIdentifier === "string" && credentialIdentifier) {
+			const approvedIdentifier =
+				requestedIdentifier ??
+				(requestedConfiguration === grant?.configurationId
+					? grant?.identifier
+					: undefined);
+			let configurationId = requestedConfiguration;
+			let approval: IssuanceApproval | undefined;
+			if (approvedIdentifier) {
+				if (
+					requestedIdentifier &&
+					grant &&
+					requestedIdentifier !== grant.identifier
+				)
+					rejectIdentifier();
 				const identifier = await hashIssuerToken(
 					ctx,
-					credentialIdentifier,
+					approvedIdentifier,
 					"credential_identifier",
 				);
 				const verification = await findIssuanceApproval(ctx, identifier);
@@ -272,39 +295,28 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 					verification.expiresAt <= new Date() ||
 					value?.type !== VERIFICATION_TYPES.CREDENTIAL_IDENTIFIER ||
 					typeof value.credentialConfigurationId !== "string" ||
+					(requestedConfiguration &&
+						requestedConfiguration !== value.credentialConfigurationId) ||
 					(value.userId && value.userId !== userId) ||
 					(value.clientId && clientId && value.clientId !== clientId)
-				) {
-					throwOidc4vciCredentialError(
-						"unknown_credential_identifier",
-						"credential_identifier is not recognized",
-					);
-				}
-				cfg = options.credentialConfigurations.find(
-					(c) => c.id === value.credentialConfigurationId,
-				);
+				)
+					rejectIdentifier();
+				configurationId = value.credentialConfigurationId;
 				approval = {
 					identifier,
 					record: verification,
-					reject: () =>
-						throwOidc4vciCredentialError(
-							"unknown_credential_identifier",
-							"credential_identifier is not recognized",
-						),
+					reject: rejectIdentifier,
 				};
-			} else if (
-				typeof requestedConfigurationId === "string" &&
-				requestedConfigurationId
-			) {
-				cfg = options.credentialConfigurations.find(
-					(c) => c.id === requestedConfigurationId,
-				);
-			} else {
+			}
+			if (!configurationId) {
 				throwOidc4vciCredentialError(
 					"invalid_credential_request",
 					"credential_configuration_id or credential_identifier is required",
 				);
 			}
+			const cfg = options.credentialConfigurations.find(
+				(candidate) => candidate.id === configurationId,
+			);
 			if (!cfg) {
 				throwOidc4vciCredentialError(
 					"unknown_credential_configuration",
@@ -314,6 +326,7 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 
 			const authError = verifyCredentialAuthorization({
 				authorizationDetails,
+				grant,
 				credentialConfigurationId: cfg.id,
 				credentialIdentifier:
 					typeof credentialIdentifier === "string"
@@ -371,10 +384,6 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				);
 			}
 
-			const requestedIdentifier =
-				typeof credentialIdentifier === "string"
-					? credentialIdentifier
-					: undefined;
 			const shouldDefer = options.deferredIssuance?.shouldDefer;
 			const defer = async (defaultInterval: number) => {
 				const now = new Date();
@@ -394,7 +403,7 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 								clientId,
 								credentialConfigurationId: cfg.id,
 								credentialIdentifier: requestedIdentifier,
-								consumeCredentialIdentifier: !!approval,
+								approvalIdentifier: approvedIdentifier,
 								jwk: binding.jwk,
 								extraCnf: binding.extraCnf,
 							}),

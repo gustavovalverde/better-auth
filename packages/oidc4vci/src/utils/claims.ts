@@ -1,4 +1,5 @@
 import type { User } from "better-auth/types";
+import { PROTECTED_CREDENTIAL_CLAIMS } from "../constants";
 import type {
 	Oidc4vciOptions,
 	RequestedClaim,
@@ -68,11 +69,19 @@ export function filterClaimsForRequest(
 	requestedClaims?: RequestedClaim[] | null,
 ) {
 	if (!requestedClaims) {
-		return { claims, missingMandatory: [] as string[] };
+		return {
+			claims: Object.fromEntries(
+				Object.entries(claims).filter(
+					([name]) => !PROTECTED_CREDENTIAL_CLAIMS.has(name),
+				),
+			),
+			missingMandatory: [] as string[],
+		};
 	}
 	const filtered: Record<string, unknown> = {};
 	const missingMandatory: string[] = [];
 	for (const requested of requestedClaims) {
+		if (PROTECTED_CREDENTIAL_CLAIMS.has(requested.name)) continue;
 		if (
 			Object.hasOwn(claims, requested.name) &&
 			claims[requested.name] !== undefined

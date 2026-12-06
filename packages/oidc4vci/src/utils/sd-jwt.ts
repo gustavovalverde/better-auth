@@ -1,7 +1,11 @@
 import { SDJwtVcInstance } from "@sd-jwt/sd-jwt-vc";
 import { APIError } from "better-auth/api";
 import { base64url, compactVerify } from "jose";
-import { DEFAULT_SD_DISCLOSURES, SD_HASH_ALG } from "../constants";
+import {
+	DEFAULT_SD_DISCLOSURES,
+	PROTECTED_CREDENTIAL_CLAIMS,
+	SD_HASH_ALG,
+} from "../constants";
 import type { RequestedClaim, SdJwtDisclosureFrame } from "../types";
 
 /**
@@ -26,8 +30,6 @@ const WEB_CRYPTO_SIGN_PARAMS: Record<
 	"ML-DSA-65": { name: "ML-DSA-65" },
 };
 
-const JWT_TIME_CLAIMS = new Set(["iat", "exp", "nbf"]);
-
 function randomSalt(length: number) {
 	const bytes = new Uint8Array(length);
 	crypto.getRandomValues(bytes);
@@ -51,7 +53,8 @@ export function buildDisclosureFrame(
 		configured ?? [...DEFAULT_SD_DISCLOSURES];
 	if (!Array.isArray(disclosures)) return undefined;
 	const filtered = disclosures.filter((claim) => {
-		if (typeof claim !== "string" || JWT_TIME_CLAIMS.has(claim)) return false;
+		if (typeof claim !== "string" || PROTECTED_CREDENTIAL_CLAIMS.has(claim))
+			return false;
 		if (payload && payload[claim] === undefined) return false;
 		return true;
 	});

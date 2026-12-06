@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { exportJWK, generateKeyPair } from "jose";
+import type { GenericEndpointContext } from "@better-auth/core";
+import { decodeJwt, exportJWK, generateKeyPair } from "jose";
 import { expect, it, vi } from "vitest";
 import { VERIFICATION_TYPES } from "../src/constants";
 import {
@@ -12,7 +13,9 @@ import {
 	PREPARED_STATUS,
 	PROVISIONAL_STATUS,
 } from "../src/status-list";
+import { hashIssuerToken } from "../src/utils/token";
 import {
+	CONFIG_ID,
 	createIssuer,
 	createJwtProof,
 	createSecondaryStorage,
@@ -208,6 +211,160 @@ it.each([false, true])(
 		).toBe(1);
 	},
 );
+
+it.each(["configuration", "identifier"] as const)(
+	"spends the grant once when the first request uses its %s",
+	async (first) => {
+		const issuer = await createIssuer();
+		const { tokens } = await issuer.issueAccessToken();
+		const identifier =
+			tokens.authorization_details![0]!.credential_identifiers![0]!;
+		const request = async (form: "configuration" | "identifier") =>
+			issuer.requestCredential({
+				accessToken: tokens.access_token,
+				body: {
+					...(form === "configuration"
+						? { credential_configuration_id: CONFIG_ID }
+						: { credential_identifier: identifier }),
+					proofs: {
+						jwt: [
+							(await createJwtProof({ nonce: await issuer.nonce() })).proofJwt,
+						],
+					},
+				},
+			});
+		expect((await request(first)).status).toBe(200);
+		const replay = await request(
+			first === "configuration" ? "identifier" : "configuration",
+		);
+		expect(replay.status).toBe(400);
+		expect(await replay.json()).toMatchObject({
+			error: "unknown_credential_identifier",
+		});
+	},
+);
+
+it.each([false, true])(
+	"spends the identifier when publishing a deferred configuration request (legacy=%s)",
+	async (legacy) => {
+		const issuer = await createIssuer({
+			oidc4vci: { deferredIssuance: { shouldDefer: () => true } },
+		});
+		const { tokens } = await issuer.issueAccessToken();
+		const request = async (target: Record<string, unknown>) => {
+			const { proofJwt } = await createJwtProof({
+				nonce: await issuer.nonce(),
+			});
+			return issuer.requestCredential({
+				accessToken: tokens.access_token,
+				body: { ...target, proofs: { jwt: [proofJwt] } },
+			});
+		};
+		const accepted = await request({ credential_configuration_id: CONFIG_ID });
+		expect(accepted.status).toBe(202);
+		const { transaction_id } = await accepted.json();
+		if (legacy) {
+			const context = await issuer.auth.$context;
+			const identifier = await hashIssuerToken(
+				{ context } as GenericEndpointContext,
+				transaction_id,
+				"transaction_id",
+			);
+			const record =
+				await context.internalAdapter.findVerificationValue(identifier);
+			expect(record).not.toBeNull();
+			const { approvalIdentifier, ...value } = JSON.parse(record!.value);
+			expect(approvalIdentifier).toBeTypeOf("string");
+			await context.adapter.update({
+				model: "verification",
+				where: [{ field: "id", value: record!.id }],
+				update: {
+					value: JSON.stringify({
+						...value,
+						consumeCredentialIdentifier: false,
+					}),
+				},
+			});
+		}
+		const published = await issuer.requestCredential({
+			accessToken: tokens.access_token,
+			url: DEFERRED_URL,
+			body: { transaction_id },
+		});
+		expect(published.status).toBe(200);
+		const replay = await request({
+			credential_identifier:
+				tokens.authorization_details![0]!.credential_identifiers![0]!,
+		});
+		expect(replay.status).toBe(400);
+		expect(await replay.json()).toMatchObject({
+			error: "unknown_credential_identifier",
+		});
+	},
+);
+
+it("limits a pre-authorized grant to its approved configuration even when another shares its scope", async () => {
+	const issuer = await createIssuer({
+		oidc4vci: {
+			credentialConfigurations: [
+				{ id: CONFIG_ID, vct: "urn:example:approved", scope: "openid" },
+				{ id: "other", vct: "urn:example:other", scope: "openid" },
+			],
+		},
+	});
+	const { tokens } = await issuer.issueAccessToken();
+	const proof = await createJwtProof({ nonce: await issuer.nonce() });
+	const request = (configuration: string) =>
+		issuer.requestCredential({
+			accessToken: tokens.access_token,
+			body: {
+				credential_configuration_id: configuration,
+				proofs: { jwt: [proof.proofJwt] },
+			},
+		});
+	expect((await request("other")).status).toBe(403);
+	expect((await request(CONFIG_ID)).status).toBe(200);
+});
+
+it("keeps the issuer's nbf and required claims when the offer requests only a user claim", async () => {
+	const nbf = Math.floor(Date.now() / 1000) + 10;
+	const issuer = await createIssuer({
+		oidc4vci: {
+			resolveClaims: () => ({
+				nbf,
+				name: "Holder",
+				email: "holder@example.com",
+			}),
+		},
+	});
+	const { tokens } = await issuer.issueAccessToken({
+		offer: { claims: [{ path: ["name"] }] },
+	});
+	const proof = await createJwtProof({ nonce: await issuer.nonce() });
+	const response = await issuer.requestCredential({
+		accessToken: tokens.access_token,
+		body: {
+			credential_configuration_id: CONFIG_ID,
+			proofs: { jwt: [proof.proofJwt] },
+		},
+	});
+	expect(response.status).toBe(200);
+	const [jwt, disclosure] = readCredential(await response.json()).split("~");
+	const claims = decodeJwt(jwt!);
+	expect(claims).toMatchObject({
+		nbf,
+		iss: expect.any(String),
+		iat: expect.any(Number),
+		exp: expect.any(Number),
+		cnf: { jwk: proof.jwk },
+		status: expect.any(Object),
+		vct: expect.any(String),
+	});
+	expect(claims).not.toHaveProperty("email");
+	expect(
+		JSON.parse(Buffer.from(disclosure!, "base64url").toString()).slice(1),
+	).toEqual(["name", "Holder"]);
+});
 
 it.each(["immediate", "deferred"] as const)(
 	"preserves %s authorization across worker exits before publication commits",

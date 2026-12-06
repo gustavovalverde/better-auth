@@ -5,12 +5,13 @@ import {
 } from "better-auth/api";
 import * as z from "zod";
 import { withCredentialStorage } from "../error";
+import { readCredentialClock } from "../issuance";
 import {
 	claimCredentialQuota,
-	credentialLifetimeSeconds,
 	credentialQuotaRetryError,
 	denyCredentialQuota,
 	ensureCredentialQuota,
+	storedCredentialExpiry,
 	withCredentialQuotaTransaction,
 } from "../quota";
 import { buildStatusListJwt, ISSUED_CREDENTIAL_MODEL } from "../status-list";
@@ -83,6 +84,8 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 					userId: string;
 					credentialConfigurationId: string;
 					createdAt: Date;
+					signedNotBefore?: Date | null;
+					signedExpiresAt?: Date | null;
 					status: number;
 				}>({ model: ISSUED_CREDENTIAL_MODEL, where });
 			const credential = await findCredential(ctx.context.adapter);
@@ -114,10 +117,12 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 						revokedAt: nextStatus === 0 ? null : new Date(),
 					},
 				});
-			const quotaExpiresAt =
-				credential.createdAt.getTime() +
-				credentialLifetimeSeconds(options) * 1000;
-			if (nextStatus === 0 && quotaExpiresAt > Date.now()) {
+			const quotaExpiresAt = storedCredentialExpiry(credential, options);
+			const now =
+				nextStatus === 0
+					? (await readCredentialClock(options)).now
+					: Date.now();
+			if (nextStatus === 0 && quotaExpiresAt.getTime() > now) {
 				const scope = {
 					userId: credential.userId,
 					credentialConfigurationId: credential.credentialConfigurationId,
@@ -127,13 +132,17 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 					withCredentialQuotaTransaction(ctx, key, async (adapter) => {
 						const current = await findCredential(adapter);
 						if (!current) return "missing";
-						const now = new Date();
-						if (current.status !== 0 && quotaExpiresAt > now.getTime()) {
+						const begins = new Date(
+							Math.max(now, current.signedNotBefore?.getTime() ?? now),
+						);
+						if (current.status !== 0 && begins < quotaExpiresAt) {
 							const availability = await claimCredentialQuota(
 								adapter,
 								options,
 								scope,
-								now,
+								begins,
+								new Date(),
+								quotaExpiresAt,
 							);
 							if (availability !== "available") return availability;
 						}

@@ -2,6 +2,7 @@ import type {
 	OAuthExtensionGrantHandler,
 	OAuthProviderApi,
 } from "@better-auth/oauth-provider";
+import { getOAuthProviderApi } from "@better-auth/oauth-provider";
 import {
 	toResourceList,
 	validateClientScopes,
@@ -9,6 +10,15 @@ import {
 import { APIError } from "better-auth/api";
 import { constantTimeEqual, generateRandomString } from "better-auth/crypto";
 import { VERIFICATION_TYPES } from "./constants";
+import {
+	requireCredentialTransactions,
+	withCredentialTransaction,
+} from "./quota";
+import {
+	commitIssuanceApprovals,
+	evictPublishedCacheApprovals,
+	findIssuanceApproval,
+} from "./utils/token";
 
 const PRE_AUTH_GRANT_TYPE =
 	"urn:ietf:params:oauth:grant-type:pre-authorized_code";
@@ -54,7 +64,7 @@ function parseCodeValue(raw: string): PreAuthorizedCodeValue | null {
  * from the Nonce Endpoint, so the token response carries no `c_nonce`.
  */
 export function createPreAuthorizedCodeHandler(): OAuthExtensionGrantHandler {
-	return async ({ ctx, provider }) => {
+	return async ({ ctx, provider, opts, grantType }) => {
 		const body = (ctx.body ?? {}) as {
 			client_id?: string;
 			resource?: string | string[];
@@ -74,8 +84,7 @@ export function createPreAuthorizedCodeHandler(): OAuthExtensionGrantHandler {
 			preAuthorizedCode,
 			"pre_authorized_code",
 		);
-		const verification =
-			await ctx.context.internalAdapter.findVerificationValue(identifier);
+		const verification = await findIssuanceApproval(ctx, identifier);
 		const value = verification ? parseCodeValue(verification.value) : null;
 		if (!verification || !value) {
 			invalidGrant("invalid pre-authorized code");
@@ -184,12 +193,6 @@ export function createPreAuthorizedCodeHandler(): OAuthExtensionGrantHandler {
 			confirmation: proven,
 		});
 
-		const claimed =
-			await ctx.context.internalAdapter.consumeVerificationValue(identifier);
-		if (!claimed) {
-			invalidGrant("invalid pre-authorized code");
-		}
-
 		const credentialIdentifier = generateRandomString(32, "a-z", "A-Z", "0-9");
 
 		const rawAuthorizationDetails = Array.isArray(value.authorizationDetails)
@@ -213,44 +216,70 @@ export function createPreAuthorizedCodeHandler(): OAuthExtensionGrantHandler {
 				...detail,
 				credential_configuration_id:
 					detail.credential_configuration_id ?? value.credentialConfigurationId,
-				credential_identifiers: detail.credential_identifiers ?? [
-					credentialIdentifier,
-				],
+				credential_identifiers: [credentialIdentifier],
 			};
 		});
 
-		const tokens = await provider.issueTokens({
-			client,
-			scopes,
-			user,
-			resources,
-			confirmation,
-			accessTokenClaims: {
-				authorization_details: authorizationDetails,
-				credential_configuration_id: value.credentialConfigurationId,
-				issuer_state: value.issuerState,
-			},
-			tokenResponse: {
-				authorization_details: authorizationDetails,
-			},
+		await requireCredentialTransactions(ctx, user.id);
+		const codeApproval = {
+			identifier,
+			record: verification,
+			reject: () => invalidGrant("invalid pre-authorized code"),
+		};
+		const tokens = await withCredentialTransaction(ctx, async (adapter) => {
+			await commitIssuanceApprovals(ctx, adapter, [codeApproval]);
+			// The provider writes token records directly through the context adapter.
+			const transactionalProvider = getOAuthProviderApi(
+				{
+					...ctx,
+					context: {
+						...ctx.context,
+						adapter: {
+							...adapter,
+							transaction: (callback) => callback(adapter),
+						},
+					},
+				},
+				opts,
+				grantType,
+			);
+			const tokens = await transactionalProvider.issueTokens({
+				client,
+				scopes,
+				user,
+				resources,
+				confirmation,
+				accessTokenClaims: {
+					authorization_details: authorizationDetails,
+					credential_configuration_id: value.credentialConfigurationId,
+					issuer_state: value.issuerState,
+				},
+				tokenResponse: {
+					authorization_details: authorizationDetails,
+				},
+			});
+			const now = new Date();
+			const approval =
+				await ctx.context.internalAdapter.createVerificationValue({
+					identifier: await provider.hashToken(
+						credentialIdentifier,
+						"credential_identifier",
+					),
+					value: JSON.stringify({
+						type: VERIFICATION_TYPES.CREDENTIAL_IDENTIFIER,
+						userId: user.id,
+						clientId: client.clientId,
+						credentialConfigurationId: value.credentialConfigurationId,
+						issuerState: value.issuerState,
+					}),
+					createdAt: now,
+					updatedAt: now,
+					expiresAt: new Date(tokens.expires_at * 1000),
+				});
+			if (!approval) throw new Error("could not store the credential approval");
+			return tokens;
 		});
-		const now = new Date();
-		await ctx.context.internalAdapter.createVerificationValue({
-			identifier: await provider.hashToken(
-				credentialIdentifier,
-				"credential_identifier",
-			),
-			value: JSON.stringify({
-				type: VERIFICATION_TYPES.CREDENTIAL_IDENTIFIER,
-				userId: user.id,
-				clientId: client.clientId,
-				credentialConfigurationId: value.credentialConfigurationId,
-				issuerState: value.issuerState,
-			}),
-			createdAt: now,
-			updatedAt: now,
-			expiresAt: new Date(tokens.expires_at * 1000),
-		});
+		await evictPublishedCacheApprovals(ctx, [codeApproval]);
 		return tokens;
 	};
 }

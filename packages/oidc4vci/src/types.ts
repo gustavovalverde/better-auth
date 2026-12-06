@@ -237,9 +237,9 @@ export type Oidc4vciOptions = {
 	}) => Awaitable<Date>;
 	/**
 	 * Most valid credentials of one configuration a user may hold. Issuance
-	 * briefly reserves a place. A valid credential counts until it leaves
-	 * valid status or reaches `createdAt + credentialExpiresInSeconds`.
-	 * Restoring a credential within this window also needs a place. If the
+	 * briefly reserves a place. A credential in valid status counts between
+	 * its signed `nbf` (when present) and `exp`. Publication and restoration
+	 * need a free place throughout the remaining validity interval. If the
 	 * user already holds the maximum, the request returns
 	 * `credential_request_denied`. Active by default. Requires a database
 	 * adapter that rolls back asynchronous transactions and serializes

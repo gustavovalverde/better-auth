@@ -1,6 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { decodeJwt } from "jose";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { hashIssuerToken } from "../src/utils/token";
 import {
 	CONFIG_ID,
@@ -8,6 +8,7 @@ import {
 	createDpopKey,
 	createIssuer,
 	createJwtProof,
+	createSecondaryStorage,
 	readCredential,
 } from "./issuer";
 
@@ -64,6 +65,80 @@ describe("oidc4vci - pre-authorized code grant", async () => {
 		);
 		expect(tokens.expires_in).toBe(90);
 		expect(identifier?.expiresAt.getTime()).toBe(tokens.expires_at * 1000);
+	});
+
+	it("rolls back token issuance and leaves the code redeemable if approval storage fails", async () => {
+		const fixture = await createIssuer({ disableOAuthJwt: true });
+		const { headers } = await fixture.signInWithTestUser();
+		const clientId = await fixture.createWalletClient(headers);
+		const { code } = await fixture.createOffer(headers, {
+			client_id: clientId,
+			credential_configuration_id: CONFIG_ID,
+		});
+		const { adapter } = await fixture.auth.$context;
+		const failed = vi.fn();
+		const intercept = (target: Pick<typeof adapter, "create">) => {
+			const create = target.create.bind(target);
+			vi.spyOn(target, "create").mockImplementation(async (query) => {
+				if (
+					query.model === "verification" &&
+					String(query.data.value).includes("oidc4vci_credential_identifier") &&
+					!failed.mock.calls.length
+				) {
+					failed();
+					throw new Error("test approval write failed");
+				}
+				return create(query);
+			});
+		};
+		intercept(adapter);
+		const transaction = adapter.transaction.bind(adapter);
+		vi.spyOn(adapter, "transaction").mockImplementation((callback) =>
+			transaction((tx) => {
+				intercept(tx);
+				return callback(tx);
+			}),
+		);
+		expect((await fixture.redeem({ code, clientId })).status).toBe(500);
+		expect(failed).toHaveBeenCalledOnce();
+		const retry = await fixture.redeem({ code, clientId });
+		expect(retry.status, await retry.clone().text()).toBe(200);
+		expect(await adapter.count({ model: "oauthAccessToken" })).toBe(1);
+		expect((await fixture.redeem({ code, clientId })).status).toBe(400);
+	});
+
+	it("leaves a cache-backed code redeemable when storing its approval fails", async () => {
+		const secondaryStorage = createSecondaryStorage();
+		const set = secondaryStorage.set.bind(secondaryStorage);
+		const failed = vi.fn();
+		vi.spyOn(secondaryStorage, "set").mockImplementation((key, value, ttl) => {
+			if (
+				key.startsWith("verification:") &&
+				value.includes("oidc4vci_credential_identifier") &&
+				!failed.mock.calls.length
+			) {
+				failed();
+				throw new Error("test cache approval write failed");
+			}
+			return set(key, value, ttl);
+		});
+		const fixture = await createIssuer({
+			disableOAuthJwt: true,
+			secondaryStorage,
+		});
+		const { headers } = await fixture.signInWithTestUser();
+		const clientId = await fixture.createWalletClient(headers);
+		const { code } = await fixture.createOffer(headers, {
+			client_id: clientId,
+			credential_configuration_id: CONFIG_ID,
+		});
+		expect((await fixture.redeem({ code, clientId })).status).toBe(500);
+		expect(failed).toHaveBeenCalledOnce();
+		const { adapter } = await fixture.auth.$context;
+		expect(await adapter.count({ model: "oauthAccessToken" })).toBe(0);
+		expect((await fixture.redeem({ code, clientId })).status).toBe(200);
+		expect(await adapter.count({ model: "oauthAccessToken" })).toBe(1);
+		expect((await fixture.redeem({ code, clientId })).status).toBe(400);
 	});
 
 	it("redeems a pre-authorized code once under concurrent requests", async () => {

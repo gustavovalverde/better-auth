@@ -14,6 +14,16 @@ export const DEFAULT_SD_DISCLOSURES = [
 	"email_verified",
 ] as const;
 
+export const PROTECTED_CREDENTIAL_CLAIMS = new Set([
+	"iss",
+	"iat",
+	"nbf",
+	"exp",
+	"cnf",
+	"status",
+	"vct",
+]);
+
 export const SD_HASH_ALG = "sha-256";
 
 export const DEFAULT_STATUS_LIST_ID = "default";

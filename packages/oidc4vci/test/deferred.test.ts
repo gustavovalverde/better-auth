@@ -439,11 +439,15 @@ it.each(["database", "database and cache"] as const)(
 				verification: {
 					delete: {
 						before: async (value, ctx) =>
-							ctx?.path === "/oidc4vci/credential/deferred"
+							ctx?.path === "/oidc4vci/credential/deferred" &&
+							value.value.includes(VERIFICATION_TYPES.DEFERRED_CREDENTIAL)
 								? before(value)
 								: undefined,
 						after: async (value, ctx) => {
-							if (ctx?.path === "/oidc4vci/credential/deferred")
+							if (
+								ctx?.path === "/oidc4vci/credential/deferred" &&
+								value.value.includes(VERIFICATION_TYPES.DEFERRED_CREDENTIAL)
+							)
 								await after(value);
 						},
 					},
@@ -495,8 +499,12 @@ it.each(["database", "database and cache"] as const)(
 			{
 				verification: {
 					delete: {
-						after: async (_value, ctx) => {
-							if (ctx?.path === "/oidc4vci/credential/deferred") await after();
+						after: async (value, ctx) => {
+							if (
+								ctx?.path === "/oidc4vci/credential/deferred" &&
+								value.value.includes(VERIFICATION_TYPES.DEFERRED_CREDENTIAL)
+							)
+								await after();
 						},
 					},
 				},

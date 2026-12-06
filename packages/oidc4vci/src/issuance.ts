@@ -12,6 +12,7 @@ import {
 	ensureCredentialQuota,
 	isCredentialQuotaDenial,
 	liveCredentialReservation,
+	remainingCredentialQuota,
 	reserveCredentialQuota,
 	withCredentialQuotaTransaction,
 } from "./quota";
@@ -100,6 +101,17 @@ export async function issueCredential(
 		requestedClaims,
 	});
 	const issuanceContext = resolvedClaims[credentialIssuanceContext];
+	const nbf = resolvedClaims.nbf;
+	if (
+		nbf !== undefined &&
+		(typeof nbf !== "number" ||
+			!Number.isFinite(new Date(nbf * 1000).getTime()))
+	) {
+		throw new APIError("INTERNAL_SERVER_ERROR", {
+			message: "resolveClaims must return nbf as a valid NumericDate",
+		});
+	}
+	const signedNotBefore = nbf === undefined ? null : new Date(nbf * 1000);
 	const { claims, missingMandatory } = filterClaimsForRequest(
 		resolvedClaims,
 		requestedClaims,
@@ -126,17 +138,18 @@ export async function issueCredential(
 		{ field: "status", operator: "lt" as const, value: 0 },
 	];
 	try {
+		const { now } = await readCredentialClock(options);
 		const reservation = await reserveCredentialQuota(
 			ctx,
 			options,
 			scope,
 			key,
 			entry.id,
+			new Date(Math.max(now, signedNotBefore?.getTime() ?? now)),
 		);
 		if (reservation === "full") denyCredentialQuota();
 		if (reservation === "reserved") throw quotaPending;
 		if (reservation === "expired") throw issuancePending;
-		const { now } = await readCredentialClock(options);
 		const iat = Math.floor(now / 1000);
 		let exp = iat + credentialLifetimeSeconds(options);
 		if (options.resolveCredentialExpiry) {
@@ -158,6 +171,13 @@ export async function issueCredential(
 		if (!(exp > iat)) {
 			denyExpiredCredential();
 		}
+		if (nbf !== undefined && nbf >= exp) {
+			throwOidc4vciCredentialError(
+				"credential_request_denied",
+				"credential not-before must precede expiry",
+			);
+		}
+		const signedExpiresAt = new Date(exp * 1000);
 		await assertFutureCredentialExpiry(options, exp);
 		const credential = await signCredential(ctx, options, {
 			cfg,
@@ -168,6 +188,7 @@ export async function issueCredential(
 			requestedClaims,
 			iat,
 			exp,
+			nbf,
 			status: {
 				idx: entry.statusListIndex,
 				uri: getStatusListUri(ctx, options, entry.statusListId),
@@ -214,10 +235,29 @@ export async function issueCredential(
 			key,
 			async (adapter) => {
 				if (!isFresh()) throw issuancePending;
+				const clockNow = signedExpiresAt.getTime() - freshness.remainingTime();
+				const startsAt = new Date(
+					Math.max(clockNow, signedNotBefore?.getTime() ?? clockNow),
+				);
+				if (
+					!(await remainingCredentialQuota(
+						adapter,
+						options,
+						scope,
+						startsAt,
+						signedExpiresAt,
+					))
+				)
+					denyCredentialQuota();
 				const published = await adapter.updateMany({
 					model: ISSUED_CREDENTIAL_MODEL,
 					where: [...liveCredentialReservation(entry.id, PREPARED_STATUS)],
-					update: { status: 0, quotaReservationExpiresAt: null },
+					update: {
+						status: 0,
+						quotaReservationExpiresAt: null,
+						signedNotBefore,
+						signedExpiresAt,
+					},
 				});
 				if (published !== 1 || !isFresh()) throw issuancePending;
 				const records = await commitIssuanceApprovals(ctx, adapter, approvals);
@@ -269,7 +309,7 @@ export async function issueCredential(
 	}
 }
 
-async function readCredentialClock(options: Oidc4vciOptions) {
+export async function readCredentialClock(options: Oidc4vciOptions) {
 	const startedAt = performance.now();
 	if (!options.credentialClock) {
 		return { now: Date.now(), startedAt };
@@ -344,6 +384,7 @@ async function signCredential(
 		requestedClaims: ReturnType<typeof resolveRequestedClaims>;
 		iat: number;
 		exp: number;
+		nbf?: number;
 		status: { idx: number; uri: string };
 	},
 ) {
@@ -358,6 +399,7 @@ async function signCredential(
 		vct: cfg.vct,
 		iat: input.iat,
 		exp: input.exp,
+		...(input.nbf !== undefined && { nbf: input.nbf }),
 		status: { status_list: input.status },
 		cnf: {
 			...binding.extraCnf,

@@ -41,15 +41,19 @@ Each clock reading has a five-second timeout. If the callback throws, rejects, t
 
 ## Selective disclosures
 
-The issuer keeps `iat`, `exp`, and `nbf` in the signed JWT payload whenever they are present. The issuer ignores requests to disclose these claims selectively, whether they come from the credential offer or `sdJwt.disclosures`.
+The issuer keeps `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, and `vct` in the signed JWT payload whenever they are present. Requests for particular claims filter user claims. The issuer also keeps these protected claims out of selective disclosures.
+
+## Pre-authorized grants
+
+The issuer consumes the pre-authorized code in the transaction that creates the token exchange and its credential approval. A storage failure before commit lets the wallet redeem the same code again. The wallet can request the credential using its configuration ID or the credential identifier from the token response. Both forms use the same approval, which the issuer consumes when publishing the credential.
 
 ## Credential quota
 
-The quota is active by default and allows 100 valid credentials per user and credential configuration. Set `maxValidCredentialsPerUser` to change the limit. A credential counts from publication until it leaves valid status or reaches its original creation time plus `credentialExpiresInSeconds`. A shorter signed expiry from `resolveCredentialExpiry` leaves the quota window intact. Revoking or suspending a credential frees a place. Restoring a credential to valid within its original window requires a free place.
+The quota is active by default and allows 100 valid credentials per user and credential configuration. Set `maxValidCredentialsPerUser` to change the limit. A credential in valid status counts from publication or its signed `nbf`, whichever comes later, until its signed `exp`. An earlier expiry from `resolveCredentialExpiry` releases the place earlier. The issuer checks the entire remaining validity interval at publication and restoration so future validity windows cannot overbook the quota. Revoking or suspending a credential frees its place.
 
 An issuance reserves a place for up to 60 seconds. If valid credentials already fill the quota, the server returns HTTP 400 with `credential_request_denied`. If in-progress issuances reserve the remaining places, an immediate request returns HTTP 503 with `Retry-After` and a deferred poll returns HTTP 202 with the same `transaction_id`. An immediate wallet can reuse its credential identifier with a fresh nonce and proof.
 
-Apply the plugin schema update before upgrading the issuer. The schema adds `oidc4vciCredentialQuota` with a unique index on `userId` and the configuration digest stored in its `credentialConfigurationId` field. It also adds the nullable `quotaReservationExpiresAt` field to `oidc4vciIssuedCredential`. Existing in-window valid credentials count automatically. Upgrade all instances that share the database and use the same quota and lifetime settings.
+Apply the plugin schema update before upgrading the issuer. The schema adds `oidc4vciCredentialQuota` with a unique index on `userId` and the configuration digest stored in its `credentialConfigurationId` field. It also adds nullable `quotaReservationExpiresAt`, `signedNotBefore`, and `signedExpiresAt` fields to `oidc4vciIssuedCredential`. The issuer saves the signed times when it publishes a credential. Older status rows lack signed times, so the issuer continues to count them using their creation time and configured lifetime. Upgrade all instances that share the database and use the same quota and lifetime settings.
 
 Issuance and restoration require a database adapter that can roll back an asynchronous transaction callback and serialize concurrent writes to the same row. Set `transaction: true` in the Drizzle adapter options and use a driver with asynchronous transactions. Drizzle's synchronous `drizzle-orm/bun-sqlite` driver cannot run that callback in a transaction, so the issuer rejects it even when the option is set. Enable transactions in Kysely or Prisma when their configurations require it. For MongoDB, pass the connected client to the adapter and use a replica set or sharded cluster. Unsupported adapters return HTTP 500 with `server_error`.
 
@@ -61,7 +65,7 @@ The plugin schema includes the `oidc4vciDeferredLease` table with a unique index
 
 The issuer removes expired leases when claiming another lease. If issuance is infrequent or paused, delete leases whose `expiresAt` is at or before the current time. A lease whose `takeoverAt` passed can still be active while its worker completes storage operations.
 
-For database-backed verification, one transaction publishes valid status and consumes the approval. If the request uses a credential identifier, the same transaction consumes it, including when a new deferred approval was created from that identifier. A worker exit before the transaction commits leaves those authorizations available. Verification delete hooks run for database-backed approvals. A before-delete hook can veto publication, in which case the wallet can retry. Better Auth logs failed after-delete hooks after the transaction commits.
+For database-backed verification, one transaction publishes valid status and consumes the approval. If the grant also has a credential identifier, the same transaction consumes its approval, including for configuration-based requests and freshness retries. A worker exit before the transaction commits leaves those authorizations available. Verification delete hooks run for database-backed approvals. A before-delete hook can veto publication, in which case the wallet can retry. Better Auth logs failed after-delete hooks after the transaction commits.
 
 A lease left by a failed request becomes available for takeover when its delivery window closes. Short approvals use shorter leases to leave time for another poll.
 

@@ -141,6 +141,15 @@ export const schema = {
 				required: false,
 				index: true,
 			},
+			signedNotBefore: {
+				type: "date",
+				required: false,
+			},
+			signedExpiresAt: {
+				type: "date",
+				required: false,
+				index: true,
+			},
 			revokedAt: {
 				type: "date",
 				required: false,

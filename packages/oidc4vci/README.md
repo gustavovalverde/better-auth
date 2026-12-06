@@ -61,11 +61,15 @@ Set `resolveCredentialExpiry` to cap a credential's validity at the holder's evi
 
 To revalidate the evidence used for the claims, import `credentialIssuanceContext` from `@better-auth/oidc4vci` and return `{ ...claims, [credentialIssuanceContext]: evidenceVersion }` from `resolveClaims`. The plugin passes that value to `resolveCredentialExpiry` as `issuanceContext` and keeps it out of the signed credential.
 
-The issuer calls `resolveCredentialExpiry` after allocating the status entry and before signing, including when completing a deferred request. The callback also receives the entry's `statusListId` and `statusListIndex`. If the evidence has been revoked, return a date at or before the current time. The endpoint returns `credential_request_denied` and removes the unsigned status entry. Credential quota accounting uses `credentialExpiresInSeconds`.
+The issuer calls `resolveCredentialExpiry` after allocating the status entry and before signing, including when completing a deferred request. The callback also receives the entry's `statusListId` and `statusListIndex`. If the evidence has been revoked, return a date at or before the current time. The endpoint returns `credential_request_denied` and removes the unsigned status entry.
 
 If a clock reading or a storage delay leaves freshness uncertain, a deferred poll can retry the same transaction. An immediate request returns a transaction to poll when `deferredIssuance.shouldDefer` is configured. Otherwise, it returns HTTP 503 with `Retry-After`. A wallet can retry with the same credential identifier and a fresh nonce and proof while the identifier and access token remain valid.
 
-The issuer keeps `iat`, `exp`, and `nbf` in the signed JWT payload whenever they are present, including when a credential offer or `sdJwt.disclosures` requests selective disclosure.
+The issuer keeps protected claims such as `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, and `vct` in the signed JWT payload whenever they are present. Requested claims and selective disclosure settings only affect user claims.
+
+## Pre-authorized grants
+
+Redeeming a pre-authorized code stores the token exchange and its credential approval together. If storage fails before the transaction commits, the wallet can redeem the same code again. A request using the credential configuration ID uses the same approval as one using the issued credential identifier. Either form spends the approval when the credential is published.
 
 ## Deferred issuance
 
@@ -73,8 +77,8 @@ The wallet can poll with the same `transaction_id` after a failure before public
 
 ## Credential quota
 
-The quota is active by default and allows 100 valid credentials per user and credential configuration. Set `maxValidCredentialsPerUser` to change the limit. A valid credential counts through the configured `credentialExpiresInSeconds` window from its creation time, even if its signed expiry is earlier. Revoking or suspending a credential frees a place. Restoring one inside that window requires a free place.
+The quota is active by default and allows 100 valid credentials per user and credential configuration. Set `maxValidCredentialsPerUser` to change the limit. A credential in valid status counts from its signed `nbf`, if present, until its signed `exp`. The issuer checks for overlapping validity when publishing or restoring a credential, including windows that start in the future. Revoking or suspending a credential frees its place.
 
-Apply the updated plugin schema before switching all issuer instances that share a database to this version. Set the same quota and lifetime on those instances. The schema adds `oidc4vciCredentialQuota` with a unique index on the user and a fixed-length configuration digest, and a nullable `quotaReservationExpiresAt` on `oidc4vciIssuedCredential`. Existing credentials count automatically. Issuance and restoration require an adapter that can roll back an asynchronous transaction callback and serialize concurrent writes to the quota row. Set `transaction: true` in the Drizzle adapter options and use a driver with asynchronous transactions. The synchronous `drizzle-orm/bun-sqlite` driver is unsupported. Enable transactions in Kysely or Prisma when their configurations require it. For MongoDB, pass the client for a replica set or sharded cluster.
+Apply the updated plugin schema before switching all issuer instances that share a database to this version. Set the same quota and lifetime on those instances. The schema adds `oidc4vciCredentialQuota` with a unique index on the user and a fixed-length configuration digest, and nullable `quotaReservationExpiresAt`, `signedNotBefore`, and `signedExpiresAt` fields on `oidc4vciIssuedCredential`. The issuer did not store signed times on older rows, so it continues to count those rows using their creation time and the configured credential lifetime. Issuance and restoration require an adapter that can roll back an asynchronous transaction callback and serialize concurrent writes to the quota row. Set `transaction: true` in the Drizzle adapter options and use a driver with asynchronous transactions. The synchronous `drizzle-orm/bun-sqlite` driver is unsupported. Enable transactions in Kysely or Prisma when their configurations require it. For MongoDB, pass the client for a replica set or sharded cluster.
 
 If valid credentials fill the quota, the request returns `credential_request_denied`. In-progress issuance can reserve a place for up to 60 seconds. While reservations fill the remaining quota, immediate requests return HTTP 503 with `Retry-After` and deferred polls return HTTP 202 with the same transaction ID. An immediate wallet can retry the same credential identifier with a fresh nonce and proof.
