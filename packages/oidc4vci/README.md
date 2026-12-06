@@ -43,6 +43,8 @@ For certificate-based verification, `createX5cHeaders(chain)` from `@better-auth
 
 ## Credential expiry
 
-Set `resolveCredentialExpiry({ userId, credentialConfigurationId, defaultExpiresAt })` to cap a credential's validity at the holder's evidence deadline. Return that deadline as a `Date`, or return `defaultExpiresAt` when the configured lifetime applies. The signed `exp` uses the earlier date, rounded down to whole seconds.
+Set `resolveCredentialExpiry` to cap a credential's validity at the holder's evidence deadline. The callback receives `userId`, `credentialConfigurationId`, and `defaultExpiresAt`. Return the evidence deadline as a `Date`, or return `defaultExpiresAt` when the configured lifetime applies. The signed `exp` uses the earlier date, rounded down to whole seconds.
 
-The issuer calls the resolver when it is ready to issue a credential. For deferred requests, this happens on completion. If the effective expiry has passed or equals the issuance time, the endpoint returns `credential_request_denied`. Credential quota accounting uses `credentialExpiresInSeconds`.
+To revalidate the evidence used for the claims, import `credentialIssuanceContext` from `@better-auth/oidc4vci` and return `{ ...claims, [credentialIssuanceContext]: evidenceVersion }` from `resolveClaims`. The plugin passes that value to `resolveCredentialExpiry` as `issuanceContext` and keeps it out of the signed credential.
+
+The issuer calls `resolveCredentialExpiry` after allocating the status entry and before signing, including when completing a deferred request. The callback also receives the entry's `statusListId` and `statusListIndex`. If the evidence has been revoked, return a date at or before the current time. The endpoint returns `credential_request_denied` and removes the unsigned status entry. Credential quota accounting uses `credentialExpiresInSeconds`.

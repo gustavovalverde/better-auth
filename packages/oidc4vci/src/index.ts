@@ -29,6 +29,7 @@ declare module "@better-auth/core" {
 	}
 }
 
+export { credentialIssuanceContext } from "./constants";
 export { PRE_AUTH_GRANT_TYPE } from "./grant-handler";
 export { schema } from "./schema";
 export type * from "./types";

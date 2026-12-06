@@ -2,6 +2,7 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import type { JWSAlgorithms } from "better-auth/plugins/jwt";
 import type { Session, User } from "better-auth/types";
 import type { JWK } from "jose";
+import type { credentialIssuanceContext } from "./constants";
 
 export type Awaitable<T> = T | Promise<T>;
 
@@ -54,6 +55,11 @@ export type ResolveClaimsInput = {
 	credentialConfigurationId: string;
 	credentialIdentifier?: string;
 	requestedClaims?: RequestedClaim[] | null;
+};
+
+export type ResolveClaimsResult = Record<string, unknown> & {
+	/** Issuer-only evidence passed to `resolveCredentialExpiry`. */
+	[credentialIssuanceContext]?: unknown;
 };
 
 export type StatusListOptions = {
@@ -174,9 +180,7 @@ export type Oidc4vciOptions = {
 	 *
 	 * When omitted, defaults to the user profile (name, email, email_verified).
 	 */
-	resolveClaims?: (
-		input: ResolveClaimsInput,
-	) => Awaitable<Record<string, unknown>>;
+	resolveClaims?: (input: ResolveClaimsInput) => Awaitable<ResolveClaimsResult>;
 	/**
 	 * Decides whether the signed-in user may create a credential offer.
 	 * Offers carry a pre-authorized code that redeems a credential about
@@ -208,15 +212,19 @@ export type Oidc4vciOptions = {
 	 */
 	credentialExpiresInSeconds?: number;
 	/**
-	 * Resolve the latest time a credential may remain valid. Called when an
-	 * immediate or deferred credential is ready to issue. The signed expiry
-	 * is the earlier of the returned date and `defaultExpiresAt`, rounded
-	 * down to whole seconds. An expiry at or before issuance is refused.
+	 * Revalidate the claim evidence and resolve the latest time a credential
+	 * may remain valid. Called after allocating the status entry and before
+	 * signing an immediate or deferred credential. The signed expiry is the
+	 * earlier of the returned date and `defaultExpiresAt`, rounded down to
+	 * whole seconds. An expiry at or before issuance is refused.
 	 */
 	resolveCredentialExpiry?: (input: {
 		userId: string;
 		credentialConfigurationId: string;
 		defaultExpiresAt: Date;
+		issuanceContext: unknown;
+		statusListId: string;
+		statusListIndex: number;
 	}) => Awaitable<Date>;
 	/**
 	 * Most valid credentials of one configuration a user may hold. A

@@ -23,6 +23,9 @@ export const DEFAULT_STATUS_LIST_SIZE = 131072;
 export const MAX_STATUS_LIST_SIZE = 2 ** 20;
 export const DEFAULT_MAX_VALID_CREDENTIALS_PER_USER = 100;
 
+/** A key for attaching issuer-only evidence to a `resolveClaims` result. */
+export const credentialIssuanceContext = Symbol("credentialIssuanceContext");
+
 export const WELL_KNOWN_CREDENTIAL_ISSUER_PATH =
 	"/.well-known/openid-credential-issuer";
 

@@ -3,6 +3,7 @@ import type {
 	Oidc4vciOptions,
 	RequestedClaim,
 	ResolveClaimsInput,
+	ResolveClaimsResult,
 } from "../types";
 
 export function resolveRequestedClaims(
@@ -95,7 +96,7 @@ function extractDefaultClaims(user: User) {
 export async function resolveClaimsForUser(
 	options: Oidc4vciOptions,
 	input: ResolveClaimsInput,
-) {
+): Promise<ResolveClaimsResult> {
 	if (typeof options.resolveClaims === "function") {
 		const resolved = await options.resolveClaims(input);
 		if (resolved && typeof resolved === "object") {

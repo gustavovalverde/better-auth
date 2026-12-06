@@ -3,13 +3,17 @@ import { APIError } from "better-auth/api";
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import type { User } from "better-auth/types";
 import type { JWK } from "jose";
-import { DEFAULT_MAX_VALID_CREDENTIALS_PER_USER } from "./constants";
+import {
+	credentialIssuanceContext,
+	DEFAULT_MAX_VALID_CREDENTIALS_PER_USER,
+} from "./constants";
 import { throwOidc4vciCredentialError } from "./error";
 import { createStatusListEntry } from "./status-list";
 import type {
 	CredentialConfiguration,
 	Oidc4vciCredentialFormat,
 	Oidc4vciOptions,
+	ResolveClaimsResult,
 } from "./types";
 import {
 	filterClaimsForRequest,
@@ -71,6 +75,7 @@ export async function issueCredential(
 		credentialIdentifier: input.credentialIdentifier,
 		requestedClaims,
 	});
+	const issuanceContext = resolvedClaims[credentialIssuanceContext];
 	const { claims, missingMandatory } = filterClaimsForRequest(
 		resolvedClaims,
 		requestedClaims,
@@ -83,22 +88,6 @@ export async function issueCredential(
 	}
 
 	await assertCredentialQuota(ctx, options, { userId: user.id, cfg });
-	const iat = Math.floor(Date.now() / 1000);
-	let exp = iat + credentialLifetimeSeconds(options);
-	if (options.resolveCredentialExpiry) {
-		const expiry = await options.resolveCredentialExpiry({
-			userId: user.id,
-			credentialConfigurationId: cfg.id,
-			defaultExpiresAt: new Date(exp * 1000),
-		});
-		if (!(expiry instanceof Date) || !Number.isFinite(expiry.getTime())) {
-			throw new APIError("INTERNAL_SERVER_ERROR", {
-				message: "resolveCredentialExpiry must return a valid Date",
-			});
-		}
-		exp = Math.min(exp, Math.floor(expiry.getTime() / 1000));
-	}
-	assertFutureCredentialExpiry(exp);
 	const format = cfg.format ?? "dc+sd-jwt";
 	const entry = await createStatusListEntry(ctx, options, {
 		userId: user.id,
@@ -106,6 +95,25 @@ export async function issueCredential(
 		format,
 	});
 	try {
+		const iat = Math.floor(Date.now() / 1000);
+		let exp = iat + credentialLifetimeSeconds(options);
+		if (options.resolveCredentialExpiry) {
+			const expiry = await options.resolveCredentialExpiry({
+				userId: user.id,
+				credentialConfigurationId: cfg.id,
+				defaultExpiresAt: new Date(exp * 1000),
+				issuanceContext,
+				statusListId: entry.statusListId,
+				statusListIndex: entry.statusListIndex,
+			});
+			if (!(expiry instanceof Date) || !Number.isFinite(expiry.getTime())) {
+				throw new APIError("INTERNAL_SERVER_ERROR", {
+					message: "resolveCredentialExpiry must return a valid Date",
+				});
+			}
+			exp = Math.min(exp, Math.floor(expiry.getTime() / 1000));
+		}
+		assertFutureCredentialExpiry(exp);
 		const credential = await signCredential(ctx, options, {
 			cfg,
 			jwtOptions: jwtPlugin.options,
@@ -184,7 +192,7 @@ async function signCredential(
 		cfg: CredentialConfiguration;
 		jwtOptions: JwtOptions | undefined;
 		format: Oidc4vciCredentialFormat;
-		claims: Record<string, unknown>;
+		claims: ResolveClaimsResult;
 		binding: HolderBinding;
 		requestedClaims: ReturnType<typeof resolveRequestedClaims>;
 		iat: number;
@@ -192,7 +200,9 @@ async function signCredential(
 		status: { idx: number; uri: string };
 	},
 ) {
-	const { cfg, jwtOptions, format, claims, binding, requestedClaims } = input;
+	const { cfg, jwtOptions, format, binding, requestedClaims } = input;
+	const { [credentialIssuanceContext]: _issuanceContext, ...claims } =
+		input.claims;
 	// Resolved claims come first so they can never replace the registered
 	// claims, holder binding, or status reference.
 	const payload = {
