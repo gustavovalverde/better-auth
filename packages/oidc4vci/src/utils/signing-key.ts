@@ -203,27 +203,70 @@ export async function resolveLocalSigningKey(
 	};
 }
 
-const jwksAuthContexts = new WeakMap<AuthContext["getPlugin"], AuthContext>();
+const dispatchJwks = Symbol("OID4VCI JWKS dispatch");
 
-export function registerJwksAuthContext(ctx: AuthContext) {
-	// Per-request contexts keep this identity but replace dynamic baseURL options.
-	jwksAuthContexts.set(ctx.getPlugin, ctx);
+type JwksAuthContext = AuthContext & {
+	[dispatchJwks]?: (request: Request) => Promise<JSONWebKeySet | undefined>;
+};
+
+export function registerJwksAuthContext(auth: JwksAuthContext) {
+	// Beta.12 keeps the original options in the HTTP handler's closure.
+	// Init sees normalized options before plugin option contributions are merged.
+	const routerOptions = {
+		...auth.options,
+		plugins: auth.options.plugins?.slice(),
+	};
+	// A resolved root URL survives a static-to-dynamic change in an earlier init.
+	const dynamic =
+		!auth.baseURL && isDynamicBaseURLConfig(routerOptions.baseURL);
+	auth[dispatchJwks] = async (request) => {
+		const { signal } = request;
+		const endpointScope: AsyncLocalStorage<AuthEndpointContext | undefined> =
+			await getCurrentAuthContextAsyncLocalStorage();
+		const requestScope: AsyncLocalStorage<RequestStateWeakMap | undefined> =
+			await getRequestStateAsyncLocalStorage();
+		return endpointScope.run(undefined, () =>
+			requestScope.run(undefined, async () => {
+				const resolved = await resolveJwksAuthContext(auth, request, dynamic);
+				signal.throwIfAborted();
+				const { handler } = router(resolved, routerOptions);
+				return runWithAdapter(resolved.adapter, async () => {
+					const { body, status } = await handler(request);
+					if (!body) return;
+					if (signal.aborted || status !== 200) {
+						void body.cancel(signal.reason).catch(() => {});
+						return;
+					}
+					const { readable, writable } = new TransformStream<Uint8Array>();
+					void body.pipeTo(writable, { signal }).catch(() => {});
+					return new Response(readable).json();
+				});
+			}),
+		);
+	};
 }
 
 async function resolveJwksAuthContext(
-	ctx: AuthContext,
+	auth: AuthContext,
 	request: Request,
+	dynamic: boolean,
 ): Promise<AuthContext> {
 	// Mirror the HTTP Request path in Better Auth beta.12's
 	// src/auth/base.ts and src/context/helpers.ts, which keep the resolver private.
-	const auth = jwksAuthContexts.get(ctx.getPlugin) ?? ctx;
 	const basePath = auth.options.basePath || "/api/auth";
 	const baseURLConfig = auth.options.baseURL;
-	const dynamic = isDynamicBaseURLConfig(baseURLConfig);
-	const resolved: AuthContext = Object.create(
-		Object.getPrototypeOf(auth),
-		Object.getOwnPropertyDescriptors(auth),
-	);
+	const descriptors = Object.getOwnPropertyDescriptors(auth);
+	const resolved: AuthContext = Object.create(Object.getPrototypeOf(auth), {
+		...descriptors,
+		rateLimit: {
+			value: { ...auth.rateLimit, enabled: false },
+			enumerable: descriptors.rateLimit?.enumerable ?? true,
+			configurable: descriptors.rateLimit?.configurable ?? true,
+			writable: descriptors.rateLimit?.writable ?? true,
+		},
+	});
+	resolved.session = null;
+	resolved.newSession = null;
 	if (dynamic || !baseURLConfig) {
 		const baseURL = resolveBaseURL(
 			baseURLConfig,
@@ -250,8 +293,8 @@ async function resolveJwksAuthContext(
 		? { ...resolved.options, baseURL: baseURLConfig }
 		: resolved.options;
 	const origins: (string | null | undefined)[] = [];
-	if (dynamic) {
-		const { allowedHosts, fallback, protocol } = baseURLConfig;
+	if (isDynamicBaseURLConfig(trustOptions.baseURL)) {
+		const { allowedHosts, fallback, protocol } = trustOptions.baseURL;
 		for (const host of allowedHosts) {
 			if (host.includes("://")) {
 				origins.push(host);
@@ -316,31 +359,8 @@ async function readPublishedJwks(
 	const request = new Request(`${baseURL}${jwt.endpoints.getJwks.path}`, {
 		signal,
 	});
-	const endpointScope: AsyncLocalStorage<AuthEndpointContext | undefined> =
-		await getCurrentAuthContextAsyncLocalStorage();
-	const requestScope: AsyncLocalStorage<RequestStateWeakMap | undefined> =
-		await getRequestStateAsyncLocalStorage();
-	return endpointScope.run(undefined, () =>
-		requestScope.run(undefined, async () => {
-			const auth = await resolveJwksAuthContext(ctx.context, request);
-			signal.throwIfAborted();
-			auth.session = null;
-			auth.newSession = null;
-			auth.rateLimit = { ...auth.rateLimit, enabled: false };
-			const { handler } = router(auth, auth.options);
-			return runWithAdapter(auth.adapter, async () => {
-				const { body, status } = await handler(request);
-				if (!body) return;
-				if (signal.aborted || status !== 200) {
-					void body.cancel(signal.reason).catch(() => {});
-					return;
-				}
-				const { readable, writable } = new TransformStream<Uint8Array>();
-				void body.pipeTo(writable, { signal }).catch(() => {});
-				return new Response(readable).json();
-			});
-		}),
-	);
+	const auth: JwksAuthContext = ctx.context;
+	return auth[dispatchJwks]?.(request);
 }
 
 export async function resolvePublishedVerificationKey(

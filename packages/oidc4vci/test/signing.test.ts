@@ -6,7 +6,8 @@ import {
 } from "@better-auth/core/context";
 import { createAuthMiddleware } from "better-auth/api";
 import type { JWKOptions, Jwk, JwtOptions } from "better-auth/plugins/jwt";
-import { generateExportedKeyPair } from "better-auth/plugins/jwt";
+import { generateExportedKeyPair, jwt } from "better-auth/plugins/jwt";
+import { getTestInstance } from "better-auth/test";
 import type { JWK } from "jose";
 import {
 	base64url,
@@ -19,6 +20,7 @@ import {
 } from "jose";
 import { expect, it, vi } from "vitest";
 import type { CredentialSigningKey } from "../src";
+import { oidc4vci } from "../src";
 import {
 	AUTH_BASE_URL,
 	BASE_URL,
@@ -446,6 +448,146 @@ it("keeps the public JWKS quota separate from signing lookups", async () => {
 	const status = await issuer.customFetchImpl(status_list.uri);
 	expect(status.status).toBe(200);
 	await jwtVerify(await status.text(), verify, { typ: "statuslist+jwt" });
+});
+
+async function verifyStatusListPublication(
+	fetch: (url: string) => Promise<Response>,
+) {
+	const jwks = await fetch(`${AUTH_BASE_URL}/jwks`);
+	expect(jwks.status).toBe(200);
+	const statusList = await fetch(`${AUTH_BASE_URL}/oidc4vci/status-list`);
+	expect(statusList.status).toBe(200);
+	await jwtVerify(
+		await statusList.text(),
+		createLocalJWKSet(await jwks.json()),
+		{
+			typ: "statuslist+jwt",
+		},
+	);
+}
+
+it("signs a status list when the root rate limit property is read-only", async () => {
+	const { auth, customFetchImpl } = await createIssuer({
+		rateLimit: { enabled: true },
+		plugins: [
+			{
+				id: "lock-rate-limit",
+				init(ctx) {
+					Object.defineProperty(ctx, "rateLimit", {
+						value: ctx.rateLimit,
+						writable: false,
+						configurable: false,
+					});
+				},
+			},
+		],
+	});
+
+	await verifyStatusListPublication(customFetchImpl);
+	expect((await auth.$context).rateLimit.enabled).toBe(true);
+});
+
+it("preserves root publication settings when a later plugin wraps getPlugin", async () => {
+	const publicationMode = Symbol("publication mode");
+	const observed: unknown[] = [];
+	const { customFetchImpl } = await createIssuer({
+		plugins: [
+			{
+				id: "decorate-publication",
+				init(ctx) {
+					Object.defineProperty(ctx, publicationMode, { value: "current" });
+					const getPlugin = ctx.getPlugin;
+					ctx.getPlugin = (id) => getPlugin(id);
+				},
+				async onRequest(request, ctx) {
+					if (request.url === `${AUTH_BASE_URL}/jwks`) {
+						observed.push(Reflect.get(ctx, publicationMode));
+					}
+				},
+			},
+		],
+	});
+
+	await verifyStatusListPublication(customFetchImpl);
+	expect(observed).toEqual(["current", "current"]);
+});
+
+it("omits router middleware contributed only through plugin init options", async () => {
+	const middleware = vi.fn();
+	const onRequest = vi.fn();
+	const { customFetchImpl } = await createIssuer({
+		plugins: [
+			{
+				id: "configure-publication",
+				init() {
+					return {
+						options: {
+							plugins: [
+								{
+									id: "publication-metrics",
+									middlewares: [
+										{
+											path: "/jwks",
+											middleware: createAuthMiddleware(async () => {
+												middleware();
+											}),
+										},
+									],
+									async onRequest(request) {
+										if (request.url === `${AUTH_BASE_URL}/jwks`) onRequest();
+									},
+								},
+							],
+						},
+					};
+				},
+			},
+		],
+	});
+
+	await verifyStatusListPublication(customFetchImpl);
+	expect(middleware).not.toHaveBeenCalled();
+	expect(onRequest).toHaveBeenCalledTimes(2);
+});
+
+it("keeps the static handler branch when an earlier init sets a dynamic URL", async () => {
+	const dynamicConfig = {
+		allowedHosts: ["localhost:3000"],
+		fallback: BASE_URL,
+	};
+	const observed = vi.fn();
+	const { customFetchImpl } = await getTestInstance({
+		baseURL: BASE_URL,
+		plugins: [
+			{
+				id: "change-publication-url",
+				init(ctx) {
+					ctx.options.baseURL = dynamicConfig;
+				},
+				async onRequest(request, ctx) {
+					if (request.url === `${AUTH_BASE_URL}/jwks`) {
+						observed(ctx.baseURL, ctx.options.baseURL, ctx.trustedOrigins);
+					}
+				},
+			},
+			jwt(),
+			oidc4vci({
+				credentialConfigurations: [
+					{ id: CONFIG_ID, vct: "urn:example:kyc:v1" },
+				],
+			}),
+		],
+	});
+
+	await verifyStatusListPublication(customFetchImpl);
+	expect(observed).toHaveBeenCalledTimes(2);
+	expect(observed).toHaveBeenNthCalledWith(
+		1,
+		AUTH_BASE_URL,
+		dynamicConfig,
+		expect.arrayContaining(["https://localhost:3000"]),
+	);
+	expect(observed.mock.calls[1]).toEqual(observed.mock.calls[0]);
 });
 
 it.each([
