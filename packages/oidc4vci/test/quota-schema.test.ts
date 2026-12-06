@@ -17,6 +17,7 @@ for (const { name, enabled } of quotaDatabases) {
 			const plugin = oidc4vci({ credentialConfigurations: [] });
 			const {
 				oidc4vciCredentialQuota: _quota,
+				oidc4vciApproval: _approval,
 				oidc4vciIssuedCredential: issued,
 				...legacy
 			} = schema;
@@ -74,6 +75,7 @@ for (const { name, enabled } of quotaDatabases) {
 			const migration = await getMigrations(currentConfig);
 			const sql = await migration.compileMigrations();
 			expect(sql).toContain("oidc4vciCredentialQuota");
+			expect(sql).toContain("oidc4vciApproval");
 			expect(sql).toContain("quotaReservationExpiresAt");
 			expect(sql).toContain("signedNotBefore");
 			expect(sql).toContain("signedExpiresAt");
@@ -94,6 +96,14 @@ for (const { name, enabled } of quotaDatabases) {
 				signedNotBefore: null,
 				signedExpiresAt: null,
 			});
+			const createApproval = () =>
+				current.create({
+					model: "oidc4vciApproval",
+					data: { identifier: "approval", value: "{}", expiresAt: now },
+				});
+			await createApproval();
+			await expect(createApproval()).rejects.toThrow();
+
 			const createGuard = () =>
 				current.create({
 					model: "oidc4vciCredentialQuota",

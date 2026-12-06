@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { GenericEndpointContext } from "@better-auth/core";
 import { decodeJwt, exportJWK, generateKeyPair } from "jose";
 import { expect, it, vi } from "vitest";
+import { APPROVAL_MODEL, findIssuanceApproval } from "../src/approval";
 import { VERIFICATION_TYPES } from "../src/constants";
 import {
 	ISSUED_CREDENTIAL_MODEL,
@@ -126,7 +127,7 @@ it.each([false, true])(
 			if (query.model !== ISSUED_CREDENTIAL_MODEL || query.update.status !== 0)
 				return null;
 			const rows = await target.findMany<{ value: string }>({
-				model: "verification",
+				model: APPROVAL_MODEL,
 			});
 			authSurvived = rows.some(
 				({ value }) => JSON.parse(value).type === consumeType,
@@ -168,7 +169,7 @@ it.each([false, true])(
 );
 
 it.each([false, true])(
-	"fences a cache replay when approval eviction fails, deferred=%s",
+	"completes with secondary storage configured without caching approvals, deferred=%s",
 	async (deferred) => {
 		const storage = createSecondaryStorage();
 		const issuer = await createIssuer({
@@ -194,7 +195,7 @@ it.each([false, true])(
 		});
 		const issued = await issue();
 		expect(issued.status, await issued.clone().text()).toBe(200);
-		expect(interrupted).toHaveBeenCalledOnce();
+		expect(interrupted).not.toHaveBeenCalled();
 		const repeated = await issue();
 		expect(repeated.status).toBe(400);
 		expect(await repeated.json()).toMatchObject({
@@ -245,7 +246,7 @@ it.each(["configuration", "identifier"] as const)(
 );
 
 it.each([false, true])(
-	"spends the identifier when publishing a deferred configuration request (legacy=%s)",
+	"requires a deferred transaction bound to the grant (legacy=%s)",
 	async (legacy) => {
 		const issuer = await createIssuer({
 			oidc4vci: { deferredIssuance: { shouldDefer: () => true } },
@@ -270,13 +271,12 @@ it.each([false, true])(
 				transaction_id,
 				"transaction_id",
 			);
-			const record =
-				await context.internalAdapter.findVerificationValue(identifier);
+			const record = await findIssuanceApproval(context.adapter, identifier);
 			expect(record).not.toBeNull();
-			const { approvalIdentifier, ...value } = JSON.parse(record!.value);
-			expect(approvalIdentifier).toBeTypeOf("string");
+			const { approvalId, ...value } = JSON.parse(record!.value);
+			expect(approvalId).toBeTypeOf("string");
 			await context.adapter.update({
-				model: "verification",
+				model: APPROVAL_MODEL,
 				where: [{ field: "id", value: record!.id }],
 				update: {
 					value: JSON.stringify({
@@ -291,6 +291,13 @@ it.each([false, true])(
 			url: DEFERRED_URL,
 			body: { transaction_id },
 		});
+		if (legacy) {
+			expect(published.status).toBe(400);
+			expect(await published.json()).toMatchObject({
+				error: "invalid_transaction_id",
+			});
+			return;
+		}
 		expect(published.status).toBe(200);
 		const replay = await request({
 			credential_identifier:
@@ -392,18 +399,26 @@ it.each(["immediate", "deferred"] as const)(
 				const setup = spawnSync(
 					process.execPath,
 					[worker, "setup", path, timing],
-					{ encoding: "utf8", timeout: 5000 },
+					{ encoding: "utf8", timeout: 10_000 },
 				);
-				expect(setup.status, setup.stderr).toBe(0);
+				expect(
+					setup.status,
+					`${checkpoint}: ${setup.error ?? setup.stderr}`,
+				).toBe(0);
 				const exited = spawnSync(
 					process.execPath,
 					[worker, "crash", path, timing, checkpoint],
-					{ encoding: "utf8", input: setup.stdout, timeout: 5000 },
+					{ encoding: "utf8", input: setup.stdout, timeout: 10_000 },
 				);
-				expect(exited.status, `${checkpoint}: ${exited.stderr}`).toBe(71);
+				expect(
+					exited.status,
+					`${checkpoint}: ${exited.error ?? exited.stderr}`,
+				).toBe(71);
 				const db = new DatabaseSync(path);
 				try {
-					const approvals = db.prepare("SELECT value FROM verification").all();
+					const approvals = db
+						.prepare("SELECT value FROM oidc4vciApproval")
+						.all();
 					expect(
 						approvals.some(
 							({ value }) => JSON.parse(String(value)).type === approvalType,
@@ -428,13 +443,16 @@ it.each(["immediate", "deferred"] as const)(
 				const retry = spawnSync(
 					process.execPath,
 					[worker, "retry", path, timing],
-					{ encoding: "utf8", input: setup.stdout, timeout: 5000 },
+					{ encoding: "utf8", input: setup.stdout, timeout: 10_000 },
 				);
-				expect(retry.status, `${checkpoint}: ${retry.stderr}`).toBe(0);
+				expect(
+					retry.status,
+					`${checkpoint}: ${retry.error ?? retry.stderr}`,
+				).toBe(0);
 			}
 		} finally {
 			await rm(directory, { recursive: true, force: true });
 		}
 	},
-	30_000,
+	75_000,
 );

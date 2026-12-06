@@ -3,6 +3,7 @@ import { StatusList } from "@owf/token-status-list";
 import { APIError } from "better-auth/api";
 import type { JWSAlgorithms } from "better-auth/plugins/jwt";
 import { base64url, compactVerify, decodeProtectedHeader, SignJWT } from "jose";
+import { readCredentialClock } from "./clock";
 import type { Oidc4vciOptions } from "./types";
 import {
 	getStatusListUri,
@@ -109,7 +110,7 @@ export async function createStatusListEntry(
 	const { listId, size } = resolveStatusListOptions(options);
 	const create = async (statusListId: string, index: number) => {
 		try {
-			const createdAt = new Date();
+			const createdAt = new Date((await readCredentialClock(options)).now);
 			return await ctx.context.adapter.create<
 				Record<string, unknown>,
 				{

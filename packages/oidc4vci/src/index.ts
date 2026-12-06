@@ -17,7 +17,10 @@ import {
 	createPreAuthorizedCodeHandler,
 	PRE_AUTH_GRANT_TYPE,
 } from "./grant-handler";
-import { deleteUserCredentialQuotas } from "./quota";
+import {
+	assertCredentialTransactionAdapter,
+	deleteUserCredentialQuotas,
+} from "./quota";
 import { schema } from "./schema";
 import type { Oidc4vciOptions } from "./types";
 import { registerSigningContext } from "./utils/resolvers";
@@ -86,6 +89,7 @@ export function oidc4vci(options: Oidc4vciOptions) {
 				},
 			};
 			if (!ctx.getPlugin("oauth-provider")) return cleanup;
+			assertCredentialTransactionAdapter(ctx.adapter);
 			const disabledPaths = ctx.options.disabledPaths ?? [];
 			if (
 				!disabledPaths.includes(credential.path) ||
@@ -96,7 +100,7 @@ export function oidc4vci(options: Oidc4vciOptions) {
 			}
 			extendOAuthProvider(ctx, {
 				grants: {
-					[PRE_AUTH_GRANT_TYPE]: createPreAuthorizedCodeHandler(),
+					[PRE_AUTH_GRANT_TYPE]: createPreAuthorizedCodeHandler(options),
 				},
 			});
 			return cleanup;

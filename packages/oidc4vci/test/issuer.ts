@@ -153,6 +153,7 @@ export async function createIssuer(overrides?: {
 	verification?: BetterAuthOptions["verification"];
 	databaseHooks?: BetterAuthOptions["databaseHooks"];
 	accessTokenExpiresIn?: OAuthOptions<Scope[]>["accessTokenExpiresIn"];
+	customAccessTokenClaims?: OAuthOptions<Scope[]>["customAccessTokenClaims"];
 	dpop?: OAuthOptions["dpop"];
 	disableOAuthJwt?: boolean;
 	jwt?: JwtOptions;
@@ -184,6 +185,7 @@ export async function createIssuer(overrides?: {
 			jwt(overrides?.jwt ?? { jwt: { issuer: BASE_URL } }),
 			oauthProvider({
 				loginPage: "/login",
+				customAccessTokenClaims: overrides?.customAccessTokenClaims,
 				...(overrides?.accessTokenExpiresIn !== undefined && {
 					accessTokenExpiresIn: overrides.accessTokenExpiresIn,
 				}),

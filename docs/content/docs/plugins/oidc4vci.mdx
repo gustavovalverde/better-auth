@@ -23,13 +23,13 @@ If you set the JWT plugin's `jwks.remoteUrl`, pass the route's JWKS builder as `
 
 `credentialClock` <span className="opacity-70">`() => number | Promise<number>`</span>
 
-The plugin defaults to `Date.now()`. If your database determines when evidence expires, set `credentialClock` to a server-side callback that reads the current time from that database. Return a finite Unix timestamp in milliseconds. Use a time source you control because its readings determine whether the issuer can release a credential.
+The plugin defaults to `Date.now()`. When issuer instances share a database, set `credentialClock` to a callback that reads time from that database. Return a finite Unix timestamp in milliseconds. The issuer samples this clock inside the transactions that check approval expiry, reserve and publish credentials, and restore status.
 
 One reading sets the credential's `iat` in whole seconds and determines the default `exp` using `credentialExpiresInSeconds`. If you set `resolveCredentialExpiry`, the credential uses the earlier of the default expiry and the returned deadline, rounded down to whole seconds.
 
 The issuer checks the deadline before and after signing. An expired sample during signing returns HTTP 400 with `credential_request_denied`. The wallet should stop polling that transaction. See [OpenID4VCI 1.0 §9.3](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-9.3).
 
-The issuer reads the clock after the publication transaction commits. If the sample reaches the signed deadline, or elapsed time makes freshness uncertain during completion, the issuer discards the response and tries to undo the publication so the wallet can retry. A delay after the final check, including cache eviction or HTTP delivery, can still deliver a credential shortly after its signed `exp`.
+The issuer reads the clock after the publication transaction commits. If the sample reaches the signed deadline, or elapsed time makes freshness uncertain during completion, the issuer discards the response and tries to undo the publication so the wallet can retry. HTTP delivery after the final check can still outlast the signed `exp`.
 
 * A deferred poll returns HTTP 202 with the same `transaction_id`, an `interval`, and the plugin's `error: "issuance_pending"` field. Poll after the configured `deferredIssuance.intervalSeconds`, or after one second by default. See [OpenID4VCI 1.0 §9.2](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-9.2).
 * When `deferredIssuance.shouldDefer` is configured, an immediate request returns HTTP 202 with a new `transaction_id` and an `interval`. The wallet can poll with its existing authorization. The transaction retains the holder binding. The interval defaults to one second for a freshness retry. See [OpenID4VCI 1.0 §8.3](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-8.3).
@@ -37,7 +37,7 @@ The issuer reads the clock after the publication transaction commits. If the sam
 
 A failure before publication leaves the credential identifier or deferred approval available. If provisional cleanup fails, the entry remains reclaimable after its deadline. If undoing a committed publication fails, the endpoint returns HTTP 500 with `server_error` and the committed publication and approval consumption remain in effect.
 
-Each clock reading has a five-second timeout. If the callback throws, rejects, times out, or returns a non-finite value, issuance returns HTTP 500 with a JSON `server_error` and removes the provisional status entry. The wallet can retry a deferred transaction after a clock failure until the transaction's original deadline.
+Each clock reading has a five-second timeout. If the callback throws, rejects, times out, or returns a non-finite value, issuance returns HTTP 500 with a JSON `server_error` and removes any provisional status entry created by the request. The wallet can retry a deferred transaction after a clock failure until the transaction's original deadline.
 
 ## Selective disclosures
 
@@ -45,7 +45,11 @@ The issuer keeps `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, and `vct` in the s
 
 ## Pre-authorized grants
 
-The issuer consumes the pre-authorized code in the transaction that creates the token exchange and its credential approval. A storage failure before commit lets the wallet redeem the same code again. The wallet can request the credential using its configuration ID or the credential identifier from the token response. Both forms use the same approval, which the issuer consumes when publishing the credential.
+The issuer consumes the pre-authorized code in the transaction that creates the token exchange and its credential approval. A storage failure before commit lets the wallet redeem the same code again. The issuer saves the configuration and approved claim selection from the grant's authorization details. The wallet can request the approved credential using its configuration ID or credential identifier. Either form spends the same approval when the credential is published.
+
+Codes, grant approvals, and deferred transactions use the database table `oidc4vciApproval`. Secondary storage can still hold other Better Auth state.
+
+Complete or discard pending deferred transactions before upgrading. Apply the updated schema, then reissue outstanding offers and redeem new grants.
 
 ## Credential quota
 
@@ -55,18 +59,14 @@ An issuance reserves a place for up to 60 seconds. If valid credentials already 
 
 Apply the plugin schema update before upgrading the issuer. The schema adds `oidc4vciCredentialQuota` with a unique index on `userId` and the configuration digest stored in its `credentialConfigurationId` field. It also adds nullable `quotaReservationExpiresAt`, `signedNotBefore`, and `signedExpiresAt` fields to `oidc4vciIssuedCredential`. The issuer saves the signed times when it publishes a credential. Older status rows lack signed times, so the issuer continues to count them using their creation time and configured lifetime. Upgrade all instances that share the database and use the same quota and lifetime settings.
 
-Issuance and restoration require a database adapter that can roll back an asynchronous transaction callback and serialize concurrent writes to the same row. Set `transaction: true` in the Drizzle adapter options and use a driver with asynchronous transactions. Drizzle's synchronous `drizzle-orm/bun-sqlite` driver cannot run that callback in a transaction, so the issuer rejects it even when the option is set. Enable transactions in Kysely or Prisma when their configurations require it. For MongoDB, pass the connected client to the adapter and use a replica set or sharded cluster. Unsupported adapters return HTTP 500 with `server_error`.
+Issuance approvals and quota require a database adapter that can roll back an asynchronous transaction callback and serialize concurrent writes to the same row. Set `transaction: true` in the Drizzle adapter options and use a driver with asynchronous transactions. Drizzle's synchronous `drizzle-orm/bun-sqlite` driver cannot run that callback in a transaction, so the issuer rejects it even when the option is set. Enable transactions in Kysely or Prisma when their configurations require it. For MongoDB, pass the connected client to the adapter and use a replica set or sharded cluster. The issuer checks adapter support at startup. It checks rollback on first use and returns HTTP 500 with `server_error` if the driver cannot roll back the asynchronous callback.
 
 A failed issuance tries to remove its provisional status entry. If removal fails or the worker exits, the reservation stops occupying a place at its deadline. To remove abandoned entries, delete rows with a negative `status` and a `quotaReservationExpiresAt` at or before the current time. The deadline is set when the provisional row is inserted, before the quota claim. Include the provisional status and deadline in the delete condition so the operation leaves issued entries intact.
 
 ## Deferred transaction storage
 
-The plugin schema includes the `oidc4vciDeferredLease` table with a unique index on `verificationId`. With database-backed verification, one issuer instance holds a lease of up to 60 seconds to process an approved transaction. Other instances return HTTP 202 with the same transaction ID while the lease is active. Another poll can take over when the lease expires. A missing or expired approval returns HTTP 400 with `invalid_transaction_id`.
+The issuer leases the deferred approval for up to 60 seconds. Other instances return HTTP 202 with the same transaction ID while the lease is active. Another poll can take over when the lease expires. A missing or expired approval returns HTTP 400 with `invalid_transaction_id`.
 
-The issuer removes expired leases when claiming another lease. If issuance is infrequent or paused, delete leases whose `expiresAt` is at or before the current time. A lease whose `takeoverAt` passed can still be active while its worker completes storage operations.
+The wallet polls using the access token from the originating grant. One database transaction publishes the credential and consumes the deferred transaction and its grant approval. A worker exit before commit leaves both approvals available until their deadlines.
 
-For database-backed verification, one transaction publishes valid status and consumes the approval. If the grant also has a credential identifier, the same transaction consumes its approval, including for configuration-based requests and freshness retries. A worker exit before the transaction commits leaves those authorizations available. Verification delete hooks run for database-backed approvals. A before-delete hook can veto publication, in which case the wallet can retry. Better Auth logs failed after-delete hooks after the transaction commits.
-
-A lease left by a failed request becomes available for takeover when its delivery window closes. Short approvals use shorter leases to leave time for another poll.
-
-With cache-only verification, publication records approval use in the database transaction and evicts the cache value afterward. A failed or interrupted eviction leaves the database record in place until the approval expires, so a retry cannot publish another credential. Verification database delete hooks apply only to database records. A lost response after final publication can leave the wallet without the credential.
+A lease left by a failed request becomes available for takeover when its delivery window closes. Short approvals use shorter leases to leave time for another poll. A lost response after final publication can leave the wallet without the credential.

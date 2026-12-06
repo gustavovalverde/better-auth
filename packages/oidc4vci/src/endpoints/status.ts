@@ -4,8 +4,8 @@ import {
 	sensitiveSessionMiddleware,
 } from "better-auth/api";
 import * as z from "zod";
+import { readCredentialClock } from "../clock";
 import { withCredentialStorage } from "../error";
-import { readCredentialClock } from "../issuance";
 import {
 	claimCredentialQuota,
 	credentialQuotaRetryError,
@@ -13,6 +13,7 @@ import {
 	ensureCredentialQuota,
 	storedCredentialExpiry,
 	withCredentialQuotaTransaction,
+	withCredentialTransaction,
 } from "../quota";
 import { buildStatusListJwt, ISSUED_CREDENTIAL_MODEL } from "../status-list";
 import type { Oidc4vciOptions } from "../types";
@@ -108,21 +109,28 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 				);
 			}
 
-			const update = (adapter: Pick<Adapter, "update">) =>
+			const update = (adapter: Pick<Adapter, "update">, now: Date) =>
 				adapter.update({
 					model: ISSUED_CREDENTIAL_MODEL,
 					where,
 					update: {
 						status: nextStatus,
-						revokedAt: nextStatus === 0 ? null : new Date(),
+						revokedAt: nextStatus === 0 ? null : now,
 					},
 				});
-			const quotaExpiresAt = storedCredentialExpiry(credential, options);
-			const now =
-				nextStatus === 0
-					? (await readCredentialClock(options)).now
-					: Date.now();
-			if (nextStatus === 0 && quotaExpiresAt.getTime() > now) {
+			const needsQuota = await withCredentialStorage(() =>
+				withCredentialTransaction(ctx, async (adapter) => {
+					const now = new Date((await readCredentialClock(options)).now);
+					if (
+						nextStatus === 0 &&
+						storedCredentialExpiry(credential, options) > now
+					)
+						return true;
+					await update(adapter, now);
+					return false;
+				}),
+			);
+			if (needsQuota) {
 				const scope = {
 					userId: credential.userId,
 					credentialConfigurationId: credential.credentialConfigurationId,
@@ -130,31 +138,34 @@ export function createUpdateCredentialStatusEndpoint(options: Oidc4vciOptions) {
 				const key = await ensureCredentialQuota(ctx, scope);
 				const result = await withCredentialStorage(() =>
 					withCredentialQuotaTransaction(ctx, key, async (adapter) => {
+						const now = new Date((await readCredentialClock(options)).now);
 						const current = await findCredential(adapter);
 						if (!current) return "missing";
+						const expires = storedCredentialExpiry(current, options);
 						const begins = new Date(
-							Math.max(now, current.signedNotBefore?.getTime() ?? now),
+							Math.max(
+								now.getTime(),
+								current.signedNotBefore?.getTime() ?? now.getTime(),
+							),
 						);
-						if (current.status !== 0 && begins < quotaExpiresAt) {
+						if (current.status !== 0 && begins < expires) {
 							const availability = await claimCredentialQuota(
 								adapter,
 								options,
 								scope,
 								begins,
-								new Date(),
-								quotaExpiresAt,
+								now,
+								expires,
 							);
 							if (availability !== "available") return availability;
 						}
-						await update(adapter);
+						await update(adapter, now);
 						return "updated";
 					}),
 				);
 				if (result === "missing") throw new APIError("NOT_FOUND");
 				if (result === "full") denyCredentialQuota();
 				if (result === "reserved") throw credentialQuotaRetryError();
-			} else {
-				await update(ctx.context.adapter);
 			}
 
 			return ctx.json({

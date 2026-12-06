@@ -1,5 +1,4 @@
 import { oauthProvider } from "@better-auth/oauth-provider";
-import type { BetterAuthOptions } from "better-auth";
 import { betterAuth } from "better-auth";
 import { base64url, exportJWK, generateKeyPair, jwtVerify } from "jose";
 import { describe, expect, it, vi } from "vitest";
@@ -16,6 +15,7 @@ import {
 	DEFERRED_URL,
 	readCredential,
 } from "./issuer";
+import { createQuotaDatabases } from "./quota-databases";
 
 describe("oidc4vci - deferred issuance", async () => {
 	let ready = false;
@@ -62,7 +62,7 @@ describe("oidc4vci - deferred issuance", async () => {
 			url: DEFERRED_URL,
 			body: { transaction_id },
 		});
-		expect(pending.status).toBe(202);
+		expect(pending.status, await pending.clone().text()).toBe(202);
 		expect(await pending.json()).toEqual({ transaction_id, interval: 5 });
 
 		ready = true;
@@ -187,16 +187,20 @@ it("allows retry after a signer failure and releases only one credential to conc
 async function startDeferred(
 	options?: Partial<Oidc4vciOptions>,
 	storage: "database" | "database and cache" | "cache only" = "database",
-	databaseHooks?: BetterAuthOptions["databaseHooks"],
 ) {
+	const {
+		databases: [database, secondDatabase],
+		migrate,
+	} = await createQuotaDatabases("SQLite");
 	const oidc4vciOptions = {
 		credentialConfigurations: [{ id: CONFIG_ID, vct: "urn:example:kyc:v1" }],
 		deferredIssuance: { shouldDefer: () => true },
 		...options,
 	};
 	const issuer = await createIssuer({
+		database,
+		migrateDatabase: migrate,
 		oidc4vci: oidc4vciOptions,
-		databaseHooks,
 		secondaryStorage:
 			storage === "database" ? undefined : createSecondaryStorage(),
 		verification: {
@@ -218,6 +222,7 @@ async function startDeferred(
 	const context = await issuer.auth.$context;
 	const second = betterAuth({
 		...context.options,
+		database: secondDatabase,
 		plugins: [
 			...(context.options.plugins ?? []).filter(
 				({ id }) => id !== "oidc4vci" && id !== "oauth-provider",
@@ -254,20 +259,27 @@ it.each(["returns null", "throws"] as const)(
 	"keeps the approved transaction retrievable when the claim %s",
 	async (failure) => {
 		const { adapter, poll, pollSecond } = await startDeferred();
-		const create = adapter.create.bind(adapter);
+		const transaction = adapter.transaction.bind(adapter);
+		const failed = vi.fn();
 		const claim = vi
-			.spyOn(adapter, "create")
-			.mockImplementation(async (query) => {
-				if (query.model !== "oidc4vciDeferredLease") return create(query);
-				if (failure === "returns null") return null;
-				throw new Error("test storage unavailable");
-			});
+			.spyOn(adapter, "transaction")
+			.mockImplementation((callback) =>
+				transaction((tx) => {
+					const increment = tx.incrementOne.bind(tx);
+					vi.spyOn(tx, "incrementOne").mockImplementation(async (query) => {
+						if (query.model !== "oidc4vciApproval") return increment(query);
+						failed();
+						if (failure === "returns null") return null;
+						throw new Error("test storage unavailable");
+					});
+					return callback(tx);
+				}),
+			);
+
 		const refused = await poll();
 		expect(refused.status).toBe(500);
 		expect(await refused.json()).toMatchObject({ error: "server_error" });
-		expect(claim).toHaveBeenCalledWith(
-			expect.objectContaining({ model: "oidc4vciDeferredLease" }),
-		);
+		expect(failed).toHaveBeenCalledOnce();
 		expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
 		claim.mockRestore();
 		expect((await pollSecond()).status).toBe(200);
@@ -275,45 +287,42 @@ it.each(["returns null", "throws"] as const)(
 );
 
 it("grants one initial lease when both issuers try to create it", async () => {
-	const createTogether = Promise.withResolvers<void>();
 	const finishSigning = Promise.withResolvers<void>();
-	let leaseCreates = 0;
 	const resolveCredentialHeaders = vi.fn(async () => {
 		await finishSigning.promise;
 		return {};
 	});
-	const { adapter, secondAdapter, poll, pollSecond, transaction_id } =
-		await startDeferred({ resolveCredentialHeaders });
-	for (const storageAdapter of [adapter, secondAdapter]) {
-		const create = storageAdapter.create.bind(storageAdapter);
-		vi.spyOn(storageAdapter, "create").mockImplementation(async (query) => {
-			if (query.model === "oidc4vciDeferredLease") {
-				if (++leaseCreates === 2) createTogether.resolve();
-				await createTogether.promise;
-			}
-			return create(query);
-		});
-	}
+	const { adapter, poll, pollSecond, transaction_id } = await startDeferred({
+		resolveCredentialHeaders,
+	});
 
 	const polls = [poll(), pollSecond()];
 	try {
 		const pending = await Promise.race(polls);
-		expect(leaseCreates).toBe(2);
-		expect(pending.status).toBe(202);
+		expect(pending.status, await pending.clone().text()).toBe(202);
 		expect(await pending.clone().json()).toMatchObject({
 			transaction_id,
 			error: "issuance_pending",
 		});
-		expect(await adapter.count({ model: "oidc4vciDeferredLease" })).toBe(1);
+		expect(
+			await adapter.count({
+				model: "oidc4vciApproval",
+				where: [{ field: "leaseOwner", operator: "ne", value: null }],
+			}),
+		).toBe(1);
 
 		finishSigning.resolve();
 		const issued = (await Promise.all(polls)).find((res) => res !== pending)!;
 		expect(issued.status).toBe(200);
 		expect(readCredential(await issued.json())).toBeTypeOf("string");
 		expect(resolveCredentialHeaders).toHaveBeenCalledOnce();
-		expect(await adapter.count({ model: "oidc4vciDeferredLease" })).toBe(0);
+		expect(
+			await adapter.count({
+				model: "oidc4vciApproval",
+				where: [{ field: "leaseOwner", operator: "ne", value: null }],
+			}),
+		).toBe(0);
 	} finally {
-		createTogether.resolve();
 		finishSigning.resolve();
 		await Promise.allSettled(polls);
 	}
@@ -426,105 +435,6 @@ it.each(["database", "cache only"] as const)(
 	},
 );
 
-it.each(["database", "database and cache"] as const)(
-	"runs delete hooks once per completion and respects a veto using %s",
-	async (storage) => {
-		const before = vi.fn(async (_value: unknown) => false);
-		const after = vi.fn(async (_value: unknown) => {});
-		const vetoUpdate = vi.fn(async () => false);
-		const { adapter, poll, pollSecond } = await startDeferred(
-			undefined,
-			storage,
-			{
-				verification: {
-					delete: {
-						before: async (value, ctx) =>
-							ctx?.path === "/oidc4vci/credential/deferred" &&
-							value.value.includes(VERIFICATION_TYPES.DEFERRED_CREDENTIAL)
-								? before(value)
-								: undefined,
-						after: async (value, ctx) => {
-							if (
-								ctx?.path === "/oidc4vci/credential/deferred" &&
-								value.value.includes(VERIFICATION_TYPES.DEFERRED_CREDENTIAL)
-							)
-								await after(value);
-						},
-					},
-					update: { before: vetoUpdate },
-				},
-			},
-		);
-		const verifications = await adapter.findMany<{ id: string; value: string }>(
-			{
-				model: "verification",
-			},
-		);
-		const approval = verifications.find(({ value }) =>
-			value.includes(VERIFICATION_TYPES.DEFERRED_CREDENTIAL),
-		);
-		expect(approval).toBeDefined();
-		const refused = await poll();
-		expect(refused.status).toBe(500);
-		expect(await refused.json()).toMatchObject({ error: "server_error" });
-		expect(before).toHaveBeenCalledOnce();
-		expect(before).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({ id: approval!.id, value: approval!.value }),
-		);
-		expect(after).not.toHaveBeenCalled();
-		expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
-
-		before.mockClear().mockResolvedValue(true);
-		const issued = await pollSecond();
-		expect(issued.status).toBe(200);
-		expect(readCredential(await issued.json())).toBeTypeOf("string");
-		expect(before).toHaveBeenCalledOnce();
-		expect(after).toHaveBeenCalledExactlyOnceWith(before.mock.calls[0]![0]);
-		expect(before).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({ id: approval!.id, value: approval!.value }),
-		);
-		expect((await poll()).status).toBe(400);
-	},
-);
-
-it.each(["database", "database and cache"] as const)(
-	"delivers committed credentials when a verification delete after-hook throws using %s",
-	async (storage) => {
-		const after = vi.fn(async () => {
-			throw new Error("test verification delete after-hook failed");
-		});
-		const { adapter, poll, pollSecond } = await startDeferred(
-			undefined,
-			storage,
-			{
-				verification: {
-					delete: {
-						after: async (value, ctx) => {
-							if (
-								ctx?.path === "/oidc4vci/credential/deferred" &&
-								value.value.includes(VERIFICATION_TYPES.DEFERRED_CREDENTIAL)
-							)
-								await after();
-						},
-					},
-				},
-			},
-		);
-		const issued = await poll();
-		expect(after).toHaveBeenCalledOnce();
-		expect(issued.status).toBe(200);
-		expect(readCredential(await issued.json())).toBeTypeOf("string");
-		expect(
-			await adapter.findMany({ model: "oidc4vciIssuedCredential" }),
-		).toMatchObject([{ status: 0 }]);
-		const replay = await pollSecond();
-		expect(replay.status).toBe(400);
-		expect(await replay.json()).toMatchObject({
-			error: "invalid_transaction_id",
-		});
-	},
-);
-
 it.each(["database", "cache only"] as const)(
 	"rejects an expired transaction after isReady resolves false using %s",
 	async (storage) => {
@@ -588,7 +498,7 @@ describe.each(["database", "database and cache"] as const)(
 						id: string;
 						value: string;
 					}>({
-						model: "verification",
+						model: "oidc4vciApproval",
 					});
 					const approval = approvals.find(({ value }) =>
 						value.includes(VERIFICATION_TYPES.DEFERRED_CREDENTIAL),
@@ -596,7 +506,7 @@ describe.each(["database", "database and cache"] as const)(
 					expect(approval).toBeDefined();
 					expect(
 						await adapter.deleteMany({
-							model: "verification",
+							model: "oidc4vciApproval",
 							where: [{ field: "id", value: approval!.id }],
 						}),
 					).toBe(1);
@@ -631,7 +541,7 @@ it("lets a wallet retry when signing outlives the quota reservation", async () =
 	vi.useFakeTimers({ toFake: ["Date"] });
 	try {
 		const pending = await poll();
-		expect(pending.status).toBe(202);
+		expect(pending.status, await pending.clone().text()).toBe(202);
 		expect(await pending.json()).toMatchObject({ transaction_id });
 		const issued = await poll();
 		expect(issued.status).toBe(200);
@@ -644,29 +554,44 @@ it("lets a wallet retry when signing outlives the quota reservation", async () =
 
 it("retains the approved record when the lease release fails after a clock delay", async () => {
 	const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
-	let reads = 0;
+	let clock = deadline - 10_000;
+	let sampled = false;
 	const { adapter, poll, pollSecond, transaction_id } = await startDeferred({
 		credentialClock: () => {
-			if (++reads === 4) {
+			if (sampled) {
+				sampled = false;
 				vi.advanceTimersByTime(10);
 				return deadline - 2;
 			}
-			return deadline - 10_000;
+			return clock;
 		},
-		resolveCredentialExpiry: () => new Date(deadline),
+		resolveCredentialExpiry: () => new Date(clock + 10_000),
+		resolveCredentialHeaders() {
+			sampled = clock < deadline;
+			return {};
+		},
 	});
-	const deleteMany = adapter.deleteMany.bind(adapter);
+	const transact = adapter.transaction.bind(adapter);
+	const failed = vi.fn();
 	const release = vi
-		.spyOn(adapter, "deleteMany")
-		.mockImplementation(async (query) => {
-			if (
-				query.model === "oidc4vciDeferredLease" &&
-				query.where.some(({ field }) => field === "owner")
-			) {
-				throw new Error("test storage unavailable");
-			}
-			return deleteMany(query);
-		});
+		.spyOn(adapter, "transaction")
+		.mockImplementation((callback) =>
+			transact((tx) => {
+				const update = tx.updateMany.bind(tx);
+				vi.spyOn(tx, "updateMany").mockImplementation(async (query) => {
+					if (
+						query.model === "oidc4vciApproval" &&
+						query.update.leaseOwner === null
+					) {
+						failed();
+						throw new Error("test storage unavailable");
+					}
+					return update(query);
+				});
+				return callback(tx);
+			}),
+		);
+
 	vi.useFakeTimers({ toFake: ["Date", "performance"] });
 	try {
 		const refused = await poll();
@@ -675,20 +600,13 @@ it("retains the approved record when the lease release fails after a clock delay
 			transaction_id,
 			error: "issuance_pending",
 		});
-		expect(release).toHaveBeenCalledWith(
-			expect.objectContaining({
-				model: "oidc4vciDeferredLease",
-				where: expect.arrayContaining([
-					expect.objectContaining({ field: "owner" }),
-				]),
-			}),
-		);
+		expect(failed).toHaveBeenCalledOnce();
 		release.mockRestore();
 		expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
 		const pending = await pollSecond();
-		expect(pending.status).toBe(202);
+		expect(pending.status, await pending.clone().text()).toBe(202);
 		expect(await pending.json()).toMatchObject({ transaction_id });
-		vi.setSystemTime(Date.now() + 61_000);
+		clock += 61_000;
 		expect((await pollSecond()).status).toBe(200);
 	} finally {
 		vi.useRealTimers();
@@ -706,7 +624,7 @@ it.each(["clock read", "status write"] as const)(
 			oidc4vci: {
 				deferredIssuance: { shouldDefer, intervalSeconds: 2 },
 				credentialClock: () => {
-					if (++reads === 4) {
+					if (++reads === 7) {
 						if (delay === "clock read") vi.advanceTimersByTime(10);
 						return deadline - 2;
 					}

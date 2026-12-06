@@ -1,4 +1,4 @@
-import { APIError } from "better-auth/api";
+import { APIError, isAPIError } from "better-auth/api";
 import type { Oidc4vciCredentialErrorCode } from "./types";
 
 export function throwOidc4vciCredentialError(
@@ -23,7 +23,8 @@ export function throwOidc4vciCredentialError(
 export async function withCredentialStorage<T>(operation: () => Promise<T>) {
 	try {
 		return await operation();
-	} catch {
+	} catch (error) {
+		if (isAPIError(error)) throw error;
 		throw new APIError("INTERNAL_SERVER_ERROR", {
 			error: "server_error",
 			error_description: "could not access credential issuance storage",

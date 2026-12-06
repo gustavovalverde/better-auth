@@ -1,45 +1,36 @@
 import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
 import { APIError, createAuthEndpoint } from "better-auth/api";
-import type { Verification } from "better-auth/types";
 import type { JWK } from "jose";
 import * as z from "zod";
+import type { ApprovalRecord } from "../approval";
+import {
+	APPROVAL_MODEL,
+	findIssuanceApproval,
+	isLiveApproval,
+	parseApproval,
+} from "../approval";
+import { readCredentialClock } from "../clock";
 import { VERIFICATION_TYPES } from "../constants";
-import {
-	throwBearerTokenError,
-	throwOidc4vciCredentialError,
-	withCredentialStorage,
-} from "../error";
+import { throwOidc4vciCredentialError, withCredentialStorage } from "../error";
 import { issueCredential, quotaPending } from "../issuance";
-import type { Oidc4vciOptions } from "../types";
 import {
-	readCredentialAuthorization,
-	verifyCredentialAuthorization,
-} from "../utils/credential-request";
+	ensureCredentialQuota,
+	withCredentialQuotaTransaction,
+	withCredentialTransaction,
+} from "../quota";
+import type { Oidc4vciOptions } from "../types";
+import { requireCredentialApproval } from "../utils/credential-request";
 import { requireCredentialAccessToken } from "../utils/proof";
 import { resolveDeferredEndpoint } from "../utils/resolvers";
-import type { IssuanceApproval } from "../utils/token";
-import { findIssuanceApproval, hashIssuerToken } from "../utils/token";
+import { hashIssuerToken } from "../utils/token";
 import { buildIssuerMetadataResult, getOpenid4vciIssuer } from "./metadata";
 
 const LEASE_MS = 60_000;
-const LEASE_MODEL = "oidc4vciDeferredLease";
-
-type LeaseAdapter = DBTransactionAdapter;
-type DeferredLease = {
-	id: string;
-	owner: string;
-	takeoverAt: Date;
-};
-
 type DeferredValue = {
-	type?: string;
-	userId?: string;
-	clientId?: string;
-	credentialConfigurationId?: unknown;
+	type: string;
+	approvalId: string;
 	credentialIdentifier?: string;
-	consumeCredentialIdentifier?: boolean;
-	approvalIdentifier?: string;
-	jwk?: JWK;
+	jwk: JWK;
 	extraCnf?: Record<string, unknown>;
 };
 
@@ -47,77 +38,13 @@ function invalidTransaction(description = "invalid transaction_id"): never {
 	throwOidc4vciCredentialError("invalid_transaction_id", description);
 }
 
-function isLive(
-	verification: Verification | null | undefined,
-): verification is Verification {
-	return (
-		!!verification && new Date(verification.expiresAt).getTime() > Date.now()
-	);
-}
-
-function findLease(adapter: LeaseAdapter, verificationId: string) {
-	return adapter.findOne<DeferredLease>({
-		model: LEASE_MODEL,
-		where: [{ field: "verificationId", value: verificationId }],
-	});
-}
-
-function leaseTakeoverAt(now: number, expiresAt: Date) {
+function leaseTakeoverAt(now: Date, expiresAt: Date) {
+	const sampled = now.getTime();
 	// Leave time to take over even if the remaining approval is shorter than a lease.
-	return Math.min(
-		now + LEASE_MS,
-		now + Math.floor((expiresAt.getTime() - now) / 2),
+	return (
+		sampled +
+		Math.min(LEASE_MS, Math.floor((expiresAt.getTime() - sampled) / 2))
 	);
-}
-
-async function claimLease(
-	adapter: LeaseAdapter,
-	verification: Verification,
-	owner: string,
-) {
-	const now = new Date();
-	const expiresAt = new Date(verification.expiresAt);
-	const takeoverAt = new Date(leaseTakeoverAt(now.getTime(), expiresAt));
-	await adapter.deleteMany({
-		model: LEASE_MODEL,
-		where: [{ field: "expiresAt", operator: "lte", value: now }],
-	});
-	const current = await findLease(adapter, verification.id);
-	if (current) {
-		if (current.takeoverAt > now) return false;
-		const claimed = await adapter.incrementOne<DeferredLease>({
-			model: LEASE_MODEL,
-			where: [
-				{ field: "id", value: current.id },
-				{ field: "takeoverAt", operator: "lte", value: now },
-			],
-			increment: {},
-			set: { owner, takeoverAt },
-		});
-		if (claimed?.owner === owner) return true;
-		const latest = await findLease(adapter, verification.id);
-		if (latest?.owner === current.owner && latest.takeoverAt <= now) {
-			throw new Error("could not claim the deferred transaction");
-		}
-		return false;
-	}
-
-	try {
-		const created = await adapter.create<{
-			verificationId: string;
-			owner: string;
-			takeoverAt: Date;
-			expiresAt: Date;
-		}>({
-			model: LEASE_MODEL,
-			data: { verificationId: verification.id, owner, takeoverAt, expiresAt },
-		});
-		if (created?.owner === owner) return true;
-		throw new Error("could not create the deferred lease");
-	} catch (error) {
-		if (await findLease(adapter, verification.id)) return false;
-		throw error;
-	}
 }
 
 /**
@@ -126,7 +53,6 @@ async function claimLease(
  * and invalidates the `transaction_id`.
  */
 export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
-	const inFlight = new Map<string, Verification>();
 	return createAuthEndpoint(
 		"/oidc4vci/credential/deferred",
 		{
@@ -139,7 +65,6 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 			if (typeof options.deferredIssuance?.shouldDefer !== "function") {
 				throw new APIError("NOT_FOUND");
 			}
-
 			const { tokenPayload, userId, clientId } =
 				await requireCredentialAccessToken(
 					ctx,
@@ -147,7 +72,6 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 					resolveDeferredEndpoint(ctx, options),
 				);
 			const requestBody = ctx.body;
-
 			try {
 				await getOpenid4vciIssuer().parseDeferredCredentialRequest({
 					deferredCredentialRequest: requestBody,
@@ -162,7 +86,6 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 						: "invalid deferred credential request",
 				);
 			}
-
 			const transactionId = requestBody.transaction_id;
 			if (!transactionId || typeof transactionId !== "string") {
 				throwOidc4vciCredentialError(
@@ -170,79 +93,43 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 					"transaction_id is required",
 				);
 			}
-
 			const identifier = await hashIssuerToken(
 				ctx,
 				transactionId,
 				"transaction_id",
 			);
-			const {
-				adapter,
-				internalAdapter,
-				options: authOptions,
-				secondaryStorage,
-			} = ctx.context;
-			const cacheOnly =
-				!authOptions.verification?.storeInDatabase && secondaryStorage;
-			const lookup = () => findIssuanceApproval(ctx, identifier);
-			const verification =
-				(cacheOnly ? inFlight.get(identifier) : undefined) ??
-				(await lookup()) ??
-				(cacheOnly ? inFlight.get(identifier) : undefined);
-			if (!isLive(verification)) {
-				invalidTransaction("invalid or expired transaction_id");
-			}
-			let value: DeferredValue;
-			try {
-				value = JSON.parse(verification.value) as DeferredValue;
-			} catch {
-				invalidTransaction();
-			}
+			const { adapter, internalAdapter } = ctx.context;
+			const lookup = (current: DBTransactionAdapter) =>
+				findIssuanceApproval(current, identifier);
+			const record = await withCredentialStorage(() => lookup(adapter));
+			const value = parseApproval<DeferredValue>(record);
 			if (
-				value.type !== VERIFICATION_TYPES.DEFERRED_CREDENTIAL ||
-				typeof value.credentialConfigurationId !== "string" ||
-				!value.jwk ||
-				(value.userId && value.userId !== userId) ||
-				(value.clientId && clientId && value.clientId !== clientId)
+				!record ||
+				value?.type !== VERIFICATION_TYPES.DEFERRED_CREDENTIAL ||
+				!value.jwk
 			) {
 				invalidTransaction();
 			}
-			const cfg = options.credentialConfigurations.find(
-				(c) => c.id === value.credentialConfigurationId,
-			);
-			if (!cfg) {
-				invalidTransaction();
-			}
-
-			const { authorizationDetails, grant } = readCredentialAuthorization(
+			const approval = await requireCredentialApproval(
+				ctx,
 				tokenPayload as Record<string, unknown>,
+				userId,
+				clientId,
+				invalidTransaction,
 			);
-			const authError = verifyCredentialAuthorization({
-				authorizationDetails,
-				grant,
-				credentialConfigurationId: cfg.id,
-				credentialIdentifier: value.credentialIdentifier,
-				credentialScope: cfg.scope,
-				tokenPayload: tokenPayload as Record<string, unknown>,
-			});
-			if (authError) {
-				throwBearerTokenError({
-					status: "FORBIDDEN",
-					error: authError.error,
-					errorDescription: authError.errorDescription,
-				});
-			}
+			if (approval.record.id !== value.approvalId) invalidTransaction();
+			const cfg = options.credentialConfigurations.find(
+				(c) => c.id === approval.value.credentialConfigurationId,
+			);
+			if (!cfg) invalidTransaction();
 
-			const requireCurrentApproval = async () => {
-				const current = await lookup();
-				if (!isLive(current))
-					invalidTransaction("invalid or expired transaction_id");
-				if (
-					current.id !== verification.id ||
-					current.value !== verification.value
-				)
-					invalidTransaction();
-			};
+			const key = await ensureCredentialQuota(ctx, {
+				userId,
+				credentialConfigurationId: cfg.id,
+			});
+			const owner = crypto.randomUUID();
+			const row = [{ field: "id", value: record.id }];
+			const owned = [...row, { field: "leaseOwner", value: owner }];
 			const pending = (retry: boolean) => {
 				ctx.setStatus(202);
 				return ctx.json({
@@ -253,149 +140,137 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				});
 			};
 
-			if (cacheOnly) {
-				if (inFlight.has(identifier)) return pending(true);
-			} else {
-				const lease = await withCredentialStorage(() =>
-					findLease(adapter, verification.id),
+			const decide = <T>(
+				decision: (
+					current: DBTransactionAdapter,
+					now: Date,
+					currentRecord: ApprovalRecord,
+				) => Promise<T>,
+			) =>
+				withCredentialStorage(() =>
+					withCredentialQuotaTransaction(ctx, key, async (current) => {
+						const now = new Date((await readCredentialClock(options)).now);
+						const currentRecord = await lookup(current);
+						if (
+							!isLiveApproval(currentRecord, now) ||
+							currentRecord.id !== record.id ||
+							currentRecord.value !== record.value
+						)
+							invalidTransaction("invalid or expired transaction_id");
+						const origin = await current.findOne<ApprovalRecord>({
+							model: APPROVAL_MODEL,
+							where: [{ field: "id", value: approval.record.id }],
+						});
+						if (
+							!isLiveApproval(origin, now) ||
+							origin.value !== approval.record.value
+						) {
+							invalidTransaction("invalid or expired credential identifier");
+						}
+						return decision(current, now, currentRecord);
+					}),
 				);
-				if (!isLive(verification))
-					invalidTransaction("invalid or expired transaction_id");
-				if (lease && lease.takeoverAt.getTime() > Date.now()) {
-					await requireCurrentApproval();
-					return pending(true);
-				}
-			}
-			if (typeof options.deferredIssuance?.isReady === "function") {
-				const ready = await options.deferredIssuance.isReady({
-					credentialConfigurationId: cfg.id,
-					userId,
-					clientId,
-				});
-				if (!isLive(verification))
-					invalidTransaction("invalid or expired transaction_id");
-				if (!ready) {
-					await requireCurrentApproval();
-					return pending(false);
-				}
-			}
-
-			if (!isLive(verification))
-				invalidTransaction("invalid or expired transaction_id");
-			const owner = crypto.randomUUID();
-			const owned = [
-				{ field: "verificationId", value: verification.id },
-				{ field: "owner", value: owner },
-			];
-			if (cacheOnly) {
-				if (inFlight.has(identifier)) return pending(true);
-				inFlight.set(identifier, verification);
-			} else if (
-				!(await withCredentialStorage(() =>
-					claimLease(adapter, verification, owner),
-				))
+			const hasActiveLease = (record: ApprovalRecord, now: Date) =>
+				!!record.leaseTakeoverAt && record.leaseTakeoverAt > now;
+			if (
+				await decide(async (_, now, current) => hasActiveLease(current, now))
 			) {
-				await requireCurrentApproval();
 				return pending(true);
 			}
 
-			let leaseReleased = false;
-			const releaseLease = async () => {
-				try {
-					await adapter.deleteMany({ model: LEASE_MODEL, where: owned });
-					leaseReleased = true;
-				} catch (error) {
-					ctx.context.logger.error(
-						"Could not release the deferred credential lease",
-						error,
-					);
-				}
-			};
+			const ready = await options.deferredIssuance.isReady?.({
+				credentialConfigurationId: cfg.id,
+				userId,
+				clientId,
+			});
+			if (ready === false) {
+				await decide(async () => {});
+				return pending(false);
+			}
+			const claimed = await decide(async (adapter, now, current) => {
+				if (hasActiveLease(current, now)) return false;
+				const lease = await adapter.incrementOne<ApprovalRecord>({
+					model: APPROVAL_MODEL,
+					where: row,
+					increment: {},
+					set: {
+						leaseOwner: owner,
+						leaseTakeoverAt: new Date(leaseTakeoverAt(now, record.expiresAt)),
+					},
+				});
+				if (lease?.leaseOwner !== owner)
+					throw new Error("could not claim the deferred transaction");
+				return true;
+			});
+			if (!claimed) return pending(true);
 
+			let completed = false;
 			try {
-				if (!cacheOnly) await requireCurrentApproval();
 				const user = await withCredentialStorage(() =>
 					internalAdapter.findUserById(userId),
 				);
-				if (!user) {
+				if (!user)
 					throw new APIError("BAD_REQUEST", { message: "user not found" });
-				}
-
-				const approvals: IssuanceApproval[] = [
-					{ identifier, record: verification, reject: invalidTransaction },
-				];
-				const approvalIdentifier =
-					value.approvalIdentifier ??
-					(value.consumeCredentialIdentifier
-						? value.credentialIdentifier
-						: grant?.identifier);
-				if (approvalIdentifier) {
-					const key = await hashIssuerToken(
-						ctx,
-						approvalIdentifier,
-						"credential_identifier",
-					);
-					const record = await findIssuanceApproval(ctx, key);
-					if (!isLive(record))
-						invalidTransaction("invalid or expired credential identifier");
-					approvals.push({
-						identifier: key,
-						record,
-						reject: () =>
-							invalidTransaction("invalid or expired credential identifier"),
-					});
-				}
 				const credential = await issueCredential(ctx, options, {
 					cfg,
 					user,
 					binding: { jwk: value.jwk, extraCnf: value.extraCnf },
-					authorizationDetails,
+					requestedClaims: approval.value.requestedClaims,
 					credentialIdentifier: value.credentialIdentifier,
-					prepareCompletion: cacheOnly
-						? undefined
-						: async (txAdapter, publishBy) => {
-								if (!isLive(verification))
-									invalidTransaction("invalid or expired transaction_id");
-								const expiresAt = new Date(verification.expiresAt);
-								const completing = await txAdapter.incrementOne<DeferredLease>({
-									model: LEASE_MODEL,
-									where: [
-										...owned,
-										{ field: "expiresAt", operator: "gt", value: new Date() },
-									],
-									increment: {},
-									set: {
-										takeoverAt: new Date(
-											Math.min(
-												leaseTakeoverAt(Date.now(), expiresAt),
-												publishBy.getTime(),
-											),
-										),
-									},
-								});
-								if (completing?.owner === owner) return true;
-								const lease = await findLease(txAdapter, verification.id);
-								if (lease?.owner === owner) {
-									throw new APIError("INTERNAL_SERVER_ERROR", {
-										error: "server_error",
-										error_description:
-											"could not complete the deferred transaction",
-									});
-								}
-								return false;
+					prepareCompletion: async (current, now, publishBy) => {
+						if (!isLiveApproval(record, now))
+							invalidTransaction("invalid or expired transaction_id");
+						const renewed = await current.incrementOne<ApprovalRecord>({
+							model: APPROVAL_MODEL,
+							where: [
+								...owned,
+								{ field: "expiresAt", operator: "gt", value: now },
+							],
+							increment: {},
+							set: {
+								leaseTakeoverAt: new Date(
+									Math.min(
+										leaseTakeoverAt(now, record.expiresAt),
+										publishBy.getTime(),
+									),
+								),
 							},
-					approvals,
-					afterPublication: cacheOnly ? undefined : releaseLease,
+						});
+						if (renewed?.leaseOwner === owner) return true;
+						const lease = await current.findOne({
+							model: APPROVAL_MODEL,
+							where: owned,
+						});
+						if (lease)
+							throw new Error("could not complete the deferred transaction");
+						return false;
+					},
+					canPublish: async (current) =>
+						!!(await current.findOne({ model: APPROVAL_MODEL, where: owned })),
+					approvals: [{ record, reject: invalidTransaction }, approval],
 				});
-				if (credential !== null && credential !== quotaPending)
+				if (credential !== null && credential !== quotaPending) {
+					completed = true;
 					return ctx.json({ credentials: [{ credential }] });
-				await requireCurrentApproval();
+				}
+				await decide(async () => {});
 				return pending(true);
 			} finally {
-				if (cacheOnly) {
-					inFlight.delete(identifier);
-				} else if (!leaseReleased) {
-					await releaseLease();
+				if (!completed) {
+					try {
+						await withCredentialTransaction(ctx, (current) =>
+							current.updateMany({
+								model: APPROVAL_MODEL,
+								where: owned,
+								update: { leaseOwner: null, leaseTakeoverAt: null },
+							}),
+						);
+					} catch (error) {
+						ctx.context.logger.error(
+							"Could not release the deferred credential lease",
+							error,
+						);
+					}
 				}
 			}
 		},

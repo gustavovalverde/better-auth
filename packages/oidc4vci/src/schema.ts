@@ -53,29 +53,16 @@ export const schema = {
 			},
 		},
 	},
-	oidc4vciDeferredLease: {
-		modelName: "oidc4vciDeferredLease",
+	oidc4vciApproval: {
+		modelName: "oidc4vciApproval",
 		fields: {
-			verificationId: {
-				type: "string",
-				required: true,
-			},
-			owner: {
-				type: "string",
-				required: true,
-			},
-			takeoverAt: {
-				type: "date",
-				required: true,
-			},
-			expiresAt: {
-				type: "date",
-				required: true,
-				index: true,
-			},
+			identifier: { type: "string", required: true },
+			value: { type: "string", required: true },
+			expiresAt: { type: "date", required: true, index: true },
+			leaseOwner: { type: "string", required: false },
+			leaseTakeoverAt: { type: "date", required: false },
 		},
-		// MongoDB awaits table-level index creation before inserting a lease.
-		indexes: [{ fields: ["verificationId"], unique: true }],
+		indexes: [{ fields: ["identifier"], unique: true }],
 	},
 	oidc4vciCredentialQuota: {
 		modelName: "oidc4vciCredentialQuota",

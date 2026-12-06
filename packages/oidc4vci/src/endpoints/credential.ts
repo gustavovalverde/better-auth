@@ -3,27 +3,33 @@ import { APIError, createAuthEndpoint, isAPIError } from "better-auth/api";
 import type { JWK } from "jose";
 import { decodeProtectedHeader, importJWK, jwtVerify } from "jose";
 import * as z from "zod";
-import { SUPPORTED_PROOF_ALGS, VERIFICATION_TYPES } from "../constants";
+import type { ApprovalRecord } from "../approval";
 import {
-	throwBearerTokenError,
-	throwOidc4vciCredentialError,
-	withCredentialStorage,
-} from "../error";
+	APPROVAL_MODEL,
+	createIssuanceApproval,
+	isLiveApproval,
+} from "../approval";
+import { readCredentialClock } from "../clock";
+import { SUPPORTED_PROOF_ALGS, VERIFICATION_TYPES } from "../constants";
+import { throwOidc4vciCredentialError, withCredentialStorage } from "../error";
 import type { HolderBinding } from "../issuance";
 import { issueCredential, quotaPending } from "../issuance";
-import { credentialQuotaRetryError } from "../quota";
+import {
+	credentialQuotaRetryError,
+	ensureCredentialQuota,
+	withCredentialQuotaTransaction,
+} from "../quota";
 import type { Oidc4vciOptions } from "../types";
 import {
-	readCredentialAuthorization,
-	verifyCredentialAuthorization,
+	rejectCredentialConfiguration,
+	requireCredentialApproval,
 } from "../utils/credential-request";
 import { requireCredentialAccessToken } from "../utils/proof";
 import {
 	resolveCredentialEndpoint,
 	resolveCredentialIssuer,
 } from "../utils/resolvers";
-import type { IssuanceApproval } from "../utils/token";
-import { findIssuanceApproval, hashIssuerToken } from "../utils/token";
+import { hashIssuerToken } from "../utils/token";
 import { buildIssuerMetadataResult, getOpenid4vciIssuer } from "./metadata";
 
 const JWT_PROOF_TYP = "openid4vci-proof+jwt";
@@ -204,13 +210,6 @@ async function checkNonce(ctx: GenericEndpointContext, cNonce: string) {
 	return identifier;
 }
 
-type CredentialIdentifierValue = {
-	type?: string;
-	credentialConfigurationId?: unknown;
-	userId?: string;
-	clientId?: string;
-};
-
 function rejectIdentifier(): never {
 	throwOidc4vciCredentialError(
 		"unknown_credential_identifier",
@@ -255,9 +254,6 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				);
 			}
 
-			const { authorizationDetails, grant } = readCredentialAuthorization(
-				tokenPayload as Record<string, unknown>,
-			);
 			const requestedIdentifier =
 				typeof credentialIdentifier === "string" && credentialIdentifier
 					? credentialIdentifier
@@ -266,81 +262,41 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				typeof requestedConfigurationId === "string" && requestedConfigurationId
 					? requestedConfigurationId
 					: undefined;
-
-			const approvedIdentifier =
-				requestedIdentifier ??
-				(requestedConfiguration === grant?.configurationId
-					? grant?.identifier
-					: undefined);
-			let configurationId = requestedConfiguration;
-			let approval: IssuanceApproval | undefined;
-			if (approvedIdentifier) {
-				if (
-					requestedIdentifier &&
-					grant &&
-					requestedIdentifier !== grant.identifier
-				)
-					rejectIdentifier();
-				const identifier = await hashIssuerToken(
-					ctx,
-					approvedIdentifier,
-					"credential_identifier",
-				);
-				const verification = await findIssuanceApproval(ctx, identifier);
-				const value = verification
-					? parseJson<CredentialIdentifierValue>(verification.value)
-					: null;
-				if (
-					!verification?.expiresAt ||
-					verification.expiresAt <= new Date() ||
-					value?.type !== VERIFICATION_TYPES.CREDENTIAL_IDENTIFIER ||
-					typeof value.credentialConfigurationId !== "string" ||
-					(requestedConfiguration &&
-						requestedConfiguration !== value.credentialConfigurationId) ||
-					(value.userId && value.userId !== userId) ||
-					(value.clientId && clientId && value.clientId !== clientId)
-				)
-					rejectIdentifier();
-				configurationId = value.credentialConfigurationId;
-				approval = {
-					identifier,
-					record: verification,
-					reject: rejectIdentifier,
-				};
-			}
-			if (!configurationId) {
+			if (!requestedIdentifier && !requestedConfiguration) {
 				throwOidc4vciCredentialError(
 					"invalid_credential_request",
 					"credential_configuration_id or credential_identifier is required",
 				);
 			}
+			const approval = await requireCredentialApproval(
+				ctx,
+				tokenPayload as Record<string, unknown>,
+				userId,
+				clientId,
+				rejectIdentifier,
+			);
+			if (requestedIdentifier && requestedIdentifier !== approval.handle)
+				rejectIdentifier();
+			const configurationId = approval.value.credentialConfigurationId;
+			if (
+				requestedConfiguration &&
+				requestedConfiguration !== configurationId &&
+				options.credentialConfigurations.some(
+					({ id }) => id === requestedConfiguration,
+				)
+			)
+				rejectCredentialConfiguration();
 			const cfg = options.credentialConfigurations.find(
 				(candidate) => candidate.id === configurationId,
 			);
-			if (!cfg) {
+			if (
+				!cfg ||
+				(requestedConfiguration && requestedConfiguration !== configurationId)
+			) {
 				throwOidc4vciCredentialError(
 					"unknown_credential_configuration",
 					"unsupported credential configuration",
 				);
-			}
-
-			const authError = verifyCredentialAuthorization({
-				authorizationDetails,
-				grant,
-				credentialConfigurationId: cfg.id,
-				credentialIdentifier:
-					typeof credentialIdentifier === "string"
-						? credentialIdentifier
-						: undefined,
-				credentialScope: cfg.scope,
-				tokenPayload: tokenPayload as Record<string, unknown>,
-			});
-			if (authError) {
-				throwBearerTokenError({
-					status: "FORBIDDEN",
-					error: authError.error,
-					errorDescription: authError.errorDescription,
-				});
 			}
 
 			try {
@@ -386,39 +342,51 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 
 			const shouldDefer = options.deferredIssuance?.shouldDefer;
 			const defer = async (defaultInterval: number) => {
-				const now = new Date();
 				const transactionId = crypto.randomUUID().replaceAll("-", "");
 				const identifier = await hashIssuerToken(
 					ctx,
 					transactionId,
 					"transaction_id",
 				);
-				await withCredentialStorage(async () => {
-					const transaction =
-						await ctx.context.internalAdapter.createVerificationValue({
+				const key = await ensureCredentialQuota(ctx, {
+					userId,
+					credentialConfigurationId: cfg.id,
+				});
+				await withCredentialStorage(() =>
+					withCredentialQuotaTransaction(ctx, key, async (adapter) => {
+						const now = new Date((await readCredentialClock(options)).now);
+						const current = await adapter.findOne<ApprovalRecord>({
+							model: APPROVAL_MODEL,
+							where: [{ field: "id", value: approval.record.id }],
+						});
+						if (
+							!isLiveApproval(current, now) ||
+							current.value !== approval.record.value
+						)
+							rejectIdentifier();
+						await createIssuanceApproval(
+							adapter,
 							identifier,
-							value: JSON.stringify({
+							{
 								type: VERIFICATION_TYPES.DEFERRED_CREDENTIAL,
-								userId,
-								clientId,
-								credentialConfigurationId: cfg.id,
+								approvalId: approval.record.id,
 								credentialIdentifier: requestedIdentifier,
-								approvalIdentifier: approvedIdentifier,
 								jwk: binding.jwk,
 								extraCnf: binding.extraCnf,
-							}),
-							createdAt: now,
-							updatedAt: now,
-							expiresAt: new Date(
-								now.getTime() +
-									(options.deferredIssuance?.transactionExpiresInSeconds ??
-										3600) *
-										1000,
+							},
+							new Date(
+								Math.min(
+									approval.record.expiresAt.getTime(),
+									now.getTime() +
+										(options.deferredIssuance?.transactionExpiresInSeconds ??
+											3600) *
+											1000,
+								),
 							),
-						});
-					if (!transaction)
-						throw new Error("could not create the deferred transaction");
-				});
+						);
+					}),
+				);
+
 				ctx.setStatus(202);
 				return ctx.json({
 					transaction_id: transactionId,
@@ -441,9 +409,9 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 				cfg,
 				user,
 				binding,
-				authorizationDetails,
+				requestedClaims: approval.value.requestedClaims,
 				credentialIdentifier: requestedIdentifier,
-				approvals: approval ? [approval] : undefined,
+				approvals: [approval],
 			});
 			if (credential === null || credential === quotaPending) {
 				if (credential === null && typeof shouldDefer === "function")

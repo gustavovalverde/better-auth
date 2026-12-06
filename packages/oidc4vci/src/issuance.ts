@@ -4,6 +4,13 @@ import { APIError, isAPIError } from "better-auth/api";
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import type { User } from "better-auth/types";
 import type { JWK } from "jose";
+import type { IssuanceApproval } from "./approval";
+import {
+	commitIssuanceApprovals,
+	isLiveApproval,
+	restorePublicationApprovals,
+} from "./approval";
+import { readCredentialClock } from "./clock";
 import { credentialIssuanceContext } from "./constants";
 import { throwOidc4vciCredentialError, withCredentialStorage } from "./error";
 import {
@@ -26,13 +33,10 @@ import type {
 	CredentialConfiguration,
 	Oidc4vciCredentialFormat,
 	Oidc4vciOptions,
+	RequestedClaim,
 	ResolveClaimsResult,
 } from "./types";
-import {
-	filterClaimsForRequest,
-	resolveClaimsForUser,
-	resolveRequestedClaims,
-} from "./utils/claims";
+import { filterClaimsForRequest, resolveClaimsForUser } from "./utils/claims";
 import {
 	getStatusListUri,
 	requireSigningJwtPlugin,
@@ -45,19 +49,12 @@ import {
 	resolveLocalSigningKey,
 	resolvePublishedVerificationKey,
 } from "./utils/signing-key";
-import type { IssuanceApproval } from "./utils/token";
-import {
-	commitIssuanceApprovals,
-	evictPublishedCacheApprovals,
-	restorePublicationApprovals,
-} from "./utils/token";
 
 export type HolderBinding = {
 	jwk: JWK;
 	extraCnf?: Record<string, unknown>;
 };
 
-const CREDENTIAL_CLOCK_TIMEOUT_MS = 5_000;
 const issuancePending = Symbol("credential issuance pending");
 export const quotaPending = Symbol("credential quota reserved");
 
@@ -77,23 +74,21 @@ export async function issueCredential(
 		cfg: CredentialConfiguration;
 		user: User;
 		binding: HolderBinding;
-		authorizationDetails: Record<string, unknown>[];
+		requestedClaims: RequestedClaim[] | null;
 		credentialIdentifier?: string;
 		prepareCompletion?: (
 			adapter: DBTransactionAdapter,
+			now: Date,
 			publishBy: Date,
 		) => Promise<boolean>;
-		approvals?: IssuanceApproval[];
-		afterPublication?: () => Promise<void>;
+		canPublish?: (adapter: DBTransactionAdapter) => Promise<boolean>;
+		approvals: IssuanceApproval[];
 	},
 ): Promise<string | null | typeof quotaPending> {
 	const { cfg, user, binding } = input;
 	const jwtPlugin = requireSigningJwtPlugin(ctx);
 
-	const requestedClaims = resolveRequestedClaims(input.authorizationDetails, {
-		credentialConfigurationId: cfg.id,
-		credentialIdentifier: input.credentialIdentifier,
-	});
+	const { requestedClaims, approvals } = input;
 	const resolvedClaims = await resolveClaimsForUser(options, {
 		user,
 		credentialConfigurationId: cfg.id,
@@ -138,14 +133,25 @@ export async function issueCredential(
 		{ field: "status", operator: "lt" as const, value: 0 },
 	];
 	try {
-		const { now } = await readCredentialClock(options);
-		const reservation = await reserveCredentialQuota(
+		const { reservation, now } = await withCredentialQuotaTransaction(
 			ctx,
-			options,
-			scope,
 			key,
-			entry.id,
-			new Date(Math.max(now, signedNotBefore?.getTime() ?? now)),
+			async (adapter) => {
+				const { now } = await readCredentialClock(options);
+				const sampled = new Date(now);
+				for (const { record, reject } of approvals) {
+					if (!isLiveApproval(record, sampled)) reject();
+				}
+				const reservation = await reserveCredentialQuota(
+					adapter,
+					options,
+					scope,
+					entry.id,
+					new Date(Math.max(now, signedNotBefore?.getTime() ?? now)),
+					sampled,
+				);
+				return { reservation, now };
+			},
 		);
 		if (reservation === "full") denyCredentialQuota();
 		if (reservation === "reserved") throw quotaPending;
@@ -198,21 +204,23 @@ export async function issueCredential(
 		const publishBy = new Date(
 			Math.min(
 				entry.quotaReservationExpiresAt.getTime(),
-				Date.now() + signingFreshness.remainingTime(),
+				signedExpiresAt.getTime(),
 			),
 		);
 		await withCredentialQuotaTransaction(ctx, key, async (adapter) => {
-			if (!signingFreshness.isFresh() || publishBy <= new Date())
+			const now = new Date((await readCredentialClock(options)).now);
+			if (!signingFreshness.isFresh() || publishBy <= now)
 				throw issuancePending;
 			if (
 				input.prepareCompletion &&
-				!(await input.prepareCompletion(adapter, publishBy))
-			) {
+				!(await input.prepareCompletion(adapter, now, publishBy))
+			)
 				throw issuancePending;
-			}
 			const updated = await adapter.updateMany({
 				model: ISSUED_CREDENTIAL_MODEL,
-				where: [...liveCredentialReservation(entry.id, PROVISIONAL_STATUS)],
+				where: [
+					...liveCredentialReservation(entry.id, PROVISIONAL_STATUS, now),
+				],
 				update: {
 					status: PREPARED_STATUS,
 					quotaReservationExpiresAt: publishBy,
@@ -221,23 +229,22 @@ export async function issueCredential(
 			if (updated !== 1 || !signingFreshness.isFresh()) throw issuancePending;
 		});
 
-		// The status transaction deliberately commits a provisional row. Only a
-		// fresh sample taken after that commit can authorize publication.
-		const freshness = await assertFutureCredentialExpiry(options, exp, true);
-		const isFresh = () =>
-			signingFreshness.isFresh() &&
-			freshness.isFresh() &&
-			new Date() < publishBy;
-		if (!isFresh()) throw issuancePending;
-		const approvals = input.approvals ?? [];
-		const consumed = await withCredentialQuotaTransaction(
+		const isFresh = await withCredentialQuotaTransaction(
 			ctx,
 			key,
 			async (adapter) => {
-				if (!isFresh()) throw issuancePending;
-				const clockNow = signedExpiresAt.getTime() - freshness.remainingTime();
+				const freshness = await assertFutureCredentialExpiry(
+					options,
+					exp,
+					true,
+				);
+				const now = new Date(freshness.now);
+				const isFresh = () => signingFreshness.isFresh() && freshness.isFresh();
+				if (!isFresh() || publishBy <= now) throw issuancePending;
+				if (input.canPublish && !(await input.canPublish(adapter)))
+					throw issuancePending;
 				const startsAt = new Date(
-					Math.max(clockNow, signedNotBefore?.getTime() ?? clockNow),
+					Math.max(freshness.now, signedNotBefore?.getTime() ?? freshness.now),
 				);
 				if (
 					!(await remainingCredentialQuota(
@@ -247,11 +254,12 @@ export async function issueCredential(
 						startsAt,
 						signedExpiresAt,
 					))
-				)
+				) {
 					denyCredentialQuota();
+				}
 				const published = await adapter.updateMany({
 					model: ISSUED_CREDENTIAL_MODEL,
-					where: [...liveCredentialReservation(entry.id, PREPARED_STATUS)],
+					where: [...liveCredentialReservation(entry.id, PREPARED_STATUS, now)],
 					update: {
 						status: 0,
 						quotaReservationExpiresAt: null,
@@ -260,12 +268,11 @@ export async function issueCredential(
 					},
 				});
 				if (published !== 1 || !isFresh()) throw issuancePending;
-				const records = await commitIssuanceApprovals(ctx, adapter, approvals);
+				await commitIssuanceApprovals(adapter, approvals, now);
 				if (!isFresh()) throw issuancePending;
-				return records;
+				return isFresh;
 			},
 		);
-		await input.afterPublication?.();
 		try {
 			await assertFutureCredentialExpiry(options, exp, true);
 			if (!isFresh()) throw issuancePending;
@@ -275,11 +282,10 @@ export async function issueCredential(
 					model: ISSUED_CREDENTIAL_MODEL,
 					where: [{ field: "id", value: entry.id }],
 				});
-				await restorePublicationApprovals(ctx, adapter, approvals, consumed);
+				await restorePublicationApprovals(adapter, approvals);
 			});
 			throw error;
 		}
-		await evictPublishedCacheApprovals(ctx, approvals);
 		return credential;
 	} catch (error) {
 		try {
@@ -309,38 +315,6 @@ export async function issueCredential(
 	}
 }
 
-export async function readCredentialClock(options: Oidc4vciOptions) {
-	const startedAt = performance.now();
-	if (!options.credentialClock) {
-		return { now: Date.now(), startedAt };
-	}
-
-	let timeout: ReturnType<typeof setTimeout> | undefined;
-	try {
-		const deadline = new Promise<never>((_, reject) => {
-			timeout = setTimeout(
-				() => reject(new Error("credential clock timed out")),
-				CREDENTIAL_CLOCK_TIMEOUT_MS,
-			);
-		});
-		const now = await Promise.race([options.credentialClock(), deadline]);
-		if (
-			!Number.isFinite(now) ||
-			performance.now() - startedAt >= CREDENTIAL_CLOCK_TIMEOUT_MS
-		) {
-			throw new Error("invalid credential clock reading");
-		}
-		return { now, startedAt };
-	} catch {
-		throw new APIError("INTERNAL_SERVER_ERROR", {
-			error: "server_error",
-			error_description: "could not read the credential clock",
-		});
-	} finally {
-		clearTimeout(timeout);
-	}
-}
-
 function denyExpiredCredential(): never {
 	throwOidc4vciCredentialError(
 		"credential_request_denied",
@@ -360,16 +334,11 @@ async function assertFutureCredentialExpiry(
 		denyExpiredCredential();
 	}
 	// The sample could have been taken at any point in the clock read.
-	const remainingTime = () =>
-		Math.min(
-			deadline - now - (performance.now() - startedAt),
-			options.credentialClock ? Infinity : deadline - Date.now(),
-		);
-	const isFresh = () => remainingTime() > 0;
+	const isFresh = () => deadline - now > performance.now() - startedAt;
 	if (!isFresh()) {
 		throw issuancePending;
 	}
-	return { isFresh, remainingTime };
+	return { now, isFresh };
 }
 
 async function signCredential(
@@ -381,7 +350,7 @@ async function signCredential(
 		format: Oidc4vciCredentialFormat;
 		claims: ResolveClaimsResult;
 		binding: HolderBinding;
-		requestedClaims: ReturnType<typeof resolveRequestedClaims>;
+		requestedClaims: RequestedClaim[] | null;
 		iat: number;
 		exp: number;
 		nbf?: number;

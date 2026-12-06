@@ -293,7 +293,7 @@ for (const { name, enabled } of quotaDatabases) {
 				expect(await update(1)).toMatchObject({ status: 1 });
 				const checkout = vi.spyOn(adapter, "transaction");
 				expect(await update(0)).toMatchObject({ status: 0 });
-				expect(checkout).not.toHaveBeenCalled();
+				expect(checkout).toHaveBeenCalledOnce();
 			} finally {
 				vi.useRealTimers();
 			}
@@ -520,7 +520,7 @@ it("restores a credential outside its quota window without checking the guard", 
 			body: { credential_id: expired.id, status: 0 },
 		}),
 	).resolves.toMatchObject({ status: 0 });
-	expect(transaction).not.toHaveBeenCalled();
+	expect(transaction).toHaveBeenCalledOnce();
 	expect(await adapter.count({ model: "oidc4vciCredentialQuota" })).toBe(0);
 });
 
@@ -536,7 +536,7 @@ it("rejects an adapter that commits writes from a rejected transaction callback"
 	expect(refused.status).toBe(500);
 	expect(await refused.json()).toMatchObject({
 		error: "server_error",
-		error_description: expect.stringContaining("rollback"),
+		error_description: expect.stringContaining("roll back"),
 	});
 	expect(await adapter.count({ model })).toBe(0);
 });
@@ -577,27 +577,17 @@ it("gives a newly inserted provisional entry a maintenance deadline before claim
 	}
 });
 
-it("reports an adapter whose transactions cannot serialize quota claims", async () => {
-	const issuer = await createIssuer({
-		database: (options) =>
-			memoryAdapter(
-				Object.fromEntries(
-					Object.keys(getAuthTables(options)).map((model) => [model, []]),
-				),
-			)(options),
-	});
-	const { headers } = await issuer.signInWithTestUser();
-	const clientId = await issuer.createWalletClient(headers);
-	const { code } = await issuer.createOffer(headers, {
-		client_id: clientId,
-		credential_configuration_id: CONFIG_ID,
-	});
-	const response = await issuer.redeem({ code, clientId });
-	expect(response.status).toBe(500);
-	expect(await response.json()).toMatchObject({
-		error: "server_error",
-		error_description: expect.stringContaining("serialize writes"),
-	});
+it("reports an adapter without serialized transactions at startup", async () => {
+	await expect(
+		createIssuer({
+			database: (options) =>
+				memoryAdapter(
+					Object.fromEntries(
+						Object.keys(getAuthTables(options)).map((model) => [model, []]),
+					),
+				)(options),
+		}),
+	).rejects.toThrow("serialize concurrent writes");
 });
 
 it("lets another wallet retry its identifier while a slow commit can still fail", async () => {
@@ -606,12 +596,13 @@ it("lets another wallet retry its identifier while a slow commit can still fail"
 	const issuer = await createIssuer({
 		oidc4vci: {
 			maxValidCredentialsPerUser: 1,
-			credentialClock: () => (++reads === 4 ? deadline - 2 : deadline - 10_000),
+			credentialClock: () => (++reads === 7 ? deadline - 2 : deadline - 10_000),
 			resolveCredentialExpiry: () => new Date(deadline),
 		},
 	});
 	const first = await issuer.issueAccessToken();
 	const second = await issuer.issueAccessToken();
+	reads = 2;
 	const firstRequest = await prepareRequest(issuer, first.tokens.access_token);
 	const requestSecond = async () => {
 		const { proofJwt } = await createJwtProof({ nonce: await issuer.nonce() });
@@ -630,7 +621,7 @@ it("lets another wallet retry its identifier while a slow commit can still fail"
 	let delayed = false;
 	vi.spyOn(adapter, "transaction").mockImplementation(async (fn) => {
 		const result = await transaction(fn);
-		if (!delayed && reads === 4) {
+		if (!delayed && reads === 8) {
 			delayed = true;
 			committed.resolve();
 			await release.promise;

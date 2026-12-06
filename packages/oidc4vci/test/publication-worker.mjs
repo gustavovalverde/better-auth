@@ -151,7 +151,7 @@ if (mode === "setup") {
 } else {
 	const state = JSON.parse(readFileSync(0, "utf8"));
 	if (mode === "crash") {
-		const { adapter, internalAdapter } = await auth.$context;
+		const { adapter } = await auth.$context;
 		const create = adapter.create.bind(adapter);
 		adapter.create = async (query) => {
 			const row = await create(query);
@@ -159,22 +159,22 @@ if (mode === "setup") {
 				process.exit(71);
 			return row;
 		};
-		const consume =
-			internalAdapter.consumeVerificationValue.bind(internalAdapter);
-		internalAdapter.consumeVerificationValue = async (identifier) => {
-			const approved = await consume(identifier);
-			if (
-				checkpoint === "authorization" &&
-				approved?.value.includes(
-					timing === "deferred"
-						? "oidc4vci_deferred_credential"
-						: "oidc4vci_credential_identifier",
-				)
-			)
-				process.exit(71);
-			return approved;
-		};
 		function intercept(target, onWrite) {
+			const consume = target.consumeOne.bind(target);
+			target.consumeOne = async (query) => {
+				const approved = await consume(query);
+				if (
+					checkpoint === "authorization" &&
+					query.model === "oidc4vciApproval" &&
+					approved?.value.includes(
+						timing === "deferred"
+							? "oidc4vci_deferred_credential"
+							: "oidc4vci_credential_identifier",
+					)
+				)
+					process.exit(71);
+				return approved;
+			};
 			const update = target.updateMany.bind(target);
 			target.updateMany = async (query) => {
 				const status = query.model === model ? query.update.status : undefined;

@@ -209,13 +209,10 @@ export type Oidc4vciOptions = {
 	 */
 	credentialExpiresInSeconds?: number;
 	/**
-	 * Read the issuer's current time in Unix milliseconds. One reading sets
-	 * the credential's `iat` and default `exp`. The plugin reads the clock
-	 * again before and after signing, and after the publication transaction
-	 * commits. A later delay, including cache eviction or HTTP delivery,
-	 * can outlast the signed expiry.
-	 * Each reading has a five-second timeout. A thrown error, rejection,
-	 * timeout, or non-finite result aborts issuance with `server_error`.
+	 * Time authority for issuance approvals, quota, and signed validity. Return
+	 * the current Unix time in milliseconds. Use a shared database clock when
+	 * issuer instances share a database. The issuer samples it inside the
+	 * transactions that check expiry and update quota.
 	 *
 	 * @default Date.now
 	 */

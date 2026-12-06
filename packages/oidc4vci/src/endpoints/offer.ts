@@ -9,7 +9,13 @@ import {
 	symmetricEncrypt,
 } from "better-auth/crypto";
 import * as z from "zod";
+import { APPROVAL_MODEL, createIssuanceApproval } from "../approval";
+import { readCredentialClock } from "../clock";
 import { VERIFICATION_TYPES } from "../constants";
+import {
+	requireCredentialTransactions,
+	withCredentialTransaction,
+} from "../quota";
 import type { Oidc4vciOptions } from "../types";
 import {
 	resolveAuthorizationServers,
@@ -69,9 +75,7 @@ export function createCredentialOfferEndpoint(options: Oidc4vciOptions) {
 				throw new APIError("BAD_REQUEST", { message: "user not found" });
 			}
 
-			const now = new Date();
 			const expiresInSeconds = ctx.body.expires_in ?? 600;
-			const expiresAt = new Date(now.getTime() + expiresInSeconds * 1000);
 
 			const clientId = ctx.body.client_id ?? options.defaultWalletClientId;
 			if (!clientId) {
@@ -117,25 +121,6 @@ export function createCredentialOfferEndpoint(options: Oidc4vciOptions) {
 					]
 				: undefined;
 
-			await ctx.context.internalAdapter.createVerificationValue({
-				identifier,
-				value: JSON.stringify({
-					type: VERIFICATION_TYPES.PRE_AUTH_CODE,
-					clientId,
-					userId: user.id,
-					credentialConfigurationId: cfg.id,
-					issuerState: ctx.body.issuer_state,
-					txCodeHash,
-					authorizationDetails,
-					credentialAudience:
-						options.credentialAudience ??
-						resolveCredentialEndpoint(ctx, options),
-				}),
-				createdAt: now,
-				updatedAt: now,
-				expiresAt,
-			});
-
 			const encrypted = await symmetricEncrypt({
 				key: ctx.context.secret,
 				data: preAuthorizedCode,
@@ -148,20 +133,47 @@ export function createCredentialOfferEndpoint(options: Oidc4vciOptions) {
 				? (ctx.body.tx_code_length ?? ctx.body.tx_code.length)
 				: undefined;
 
-			const offer = await ctx.context.adapter.create({
-				model: "oidc4vciOffer",
-				data: {
-					walletClientId: clientId,
-					userId: user.id,
-					credentialConfigurationId: cfg.id,
-					preAuthorizedCodeEncrypted: encrypted,
-					txCodeHash,
-					txCodeInputMode,
-					txCodeLength,
-					issuerState: ctx.body.issuer_state,
+			await requireCredentialTransactions(ctx, userId);
+			const offer = await withCredentialTransaction(ctx, async (adapter) => {
+				const now = new Date((await readCredentialClock(options)).now);
+				const expiresAt = new Date(now.getTime() + expiresInSeconds * 1000);
+
+				await createIssuanceApproval(
+					adapter,
+					identifier,
+					{
+						type: VERIFICATION_TYPES.PRE_AUTH_CODE,
+						clientId,
+						userId,
+						credentialConfigurationId: cfg.id,
+						issuerState: ctx.body.issuer_state,
+						txCodeHash,
+						authorizationDetails,
+						credentialAudience:
+							options.credentialAudience ??
+							resolveCredentialEndpoint(ctx, options),
+					},
 					expiresAt,
-					createdAt: now,
-				},
+				);
+				await adapter.deleteMany({
+					model: APPROVAL_MODEL,
+					where: [{ field: "expiresAt", operator: "lte", value: now }],
+				});
+				return adapter.create({
+					model: "oidc4vciOffer",
+					data: {
+						walletClientId: clientId,
+						userId,
+						credentialConfigurationId: cfg.id,
+						preAuthorizedCodeEncrypted: encrypted,
+						txCodeHash,
+						txCodeInputMode,
+						txCodeLength,
+						issuerState: ctx.body.issuer_state,
+						expiresAt,
+						createdAt: now,
+					},
+				});
 			});
 
 			const issuerIdentifier = resolveCredentialIssuer(ctx, options);
@@ -212,25 +224,28 @@ export function createGetCredentialOfferEndpoint(options: Oidc4vciOptions) {
 			query: offerQuerySchema,
 		},
 		async (ctx) => {
-			const offer = await ctx.context.adapter.findOne<{
-				id: string;
-				walletClientId: string;
-				userId: string;
-				credentialConfigurationId: string;
-				preAuthorizedCodeEncrypted: string;
-				txCodeHash?: string | null;
-				txCodeInputMode?: string | null;
-				txCodeLength?: number | null;
-				issuerState?: string | null;
-				expiresAt: Date;
-			}>({
-				model: "oidc4vciOffer",
-				where: [{ field: "id", value: ctx.query.offer_id }],
+			const offer = await withCredentialTransaction(ctx, async (adapter) => {
+				const stored = await adapter.findOne<{
+					id: string;
+					walletClientId: string;
+					userId: string;
+					credentialConfigurationId: string;
+					preAuthorizedCodeEncrypted: string;
+					txCodeHash?: string | null;
+					txCodeInputMode?: string | null;
+					txCodeLength?: number | null;
+					issuerState?: string | null;
+					expiresAt: Date;
+				}>({
+					model: "oidc4vciOffer",
+					where: [{ field: "id", value: ctx.query.offer_id }],
+				});
+				const { now } = await readCredentialClock(options);
+				if (!stored || stored.expiresAt.getTime() <= now) {
+					throw new APIError("NOT_FOUND");
+				}
+				return stored;
 			});
-
-			if (!offer || offer.expiresAt < new Date()) {
-				throw new APIError("NOT_FOUND");
-			}
 
 			const preAuthorizedCode = await symmetricDecrypt({
 				key: ctx.context.secret,

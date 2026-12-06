@@ -1,127 +1,62 @@
-type AuthorizationDetail = Record<string, unknown>;
+import type { GenericEndpointContext } from "@better-auth/core";
+import type { CredentialApprovalValue } from "../approval";
+import { findIssuanceApproval, parseApproval } from "../approval";
+import { VERIFICATION_TYPES } from "../constants";
+import { throwBearerTokenError, withCredentialStorage } from "../error";
+import { hashIssuerToken } from "./token";
 
-type CredentialGrant = { configurationId: string; identifier: string };
-
-export function readCredentialAuthorization(
-	tokenPayload: Record<string, unknown>,
-) {
-	const authorizationDetails: AuthorizationDetail[] = Array.isArray(
-		tokenPayload.authorization_details,
-	)
-		? tokenPayload.authorization_details
-		: [];
-	const configurationId = tokenPayload.credential_configuration_id;
-	let grant: CredentialGrant | undefined;
-	if (typeof configurationId === "string") {
-		const detail = authorizationDetails.find(
-			(detail) =>
-				detail?.type === "openid_credential" &&
-				detail.credential_configuration_id === configurationId &&
-				Array.isArray(detail.credential_identifiers),
-		);
-		const identifier = (
-			detail?.credential_identifiers as unknown[] | undefined
-		)?.find(
-			(value): value is string => typeof value === "string" && value.length > 0,
-		);
-		if (identifier) grant = { configurationId, identifier };
-	}
-	return { authorizationDetails, grant };
+export function rejectCredentialConfiguration(): never {
+	throwBearerTokenError({
+		status: "FORBIDDEN",
+		error: "insufficient_scope",
+		errorDescription:
+			"access token not authorized for requested credential configuration",
+	});
 }
 
-type BearerTokenError = "invalid_token" | "insufficient_scope";
-
-type VerifyAuthorizationParams = {
-	authorizationDetails: AuthorizationDetail[];
-	grant?: CredentialGrant;
-	credentialConfigurationId: string;
-	credentialIdentifier?: string;
-	/** The configuration's OAuth scope, for scope-based authorization. */
-	credentialScope?: string;
-	tokenPayload: Record<string, unknown>;
-};
-
-/**
- * Verifies that the access token is authorized for the requested credential.
- *
- * Returns an error descriptor if unauthorized, null if authorized.
- */
-export function verifyCredentialAuthorization(
-	params: VerifyAuthorizationParams,
-): { error: BearerTokenError; errorDescription: string } | null {
-	const {
-		authorizationDetails,
-		grant,
-		credentialConfigurationId,
-		credentialIdentifier,
-		credentialScope,
-		tokenPayload,
-	} = params;
-
-	if (grant && grant.configurationId !== credentialConfigurationId) {
-		return {
-			error: "insufficient_scope",
-			errorDescription:
-				"access token not authorized for requested credential configuration",
-		};
-	}
-
-	// OID4VCI 1.0 §5.1.2: a token issued for the configuration's scope
-	// authorizes a credential_configuration_id request.
+/** Uses the provider's protected authorization details to locate the grant. */
+export async function requireCredentialApproval(
+	ctx: GenericEndpointContext,
+	tokenPayload: Record<string, unknown>,
+	userId: string,
+	clientId: string | undefined,
+	reject: () => never,
+) {
+	const details = Array.isArray(tokenPayload.authorization_details)
+		? tokenPayload.authorization_details.filter(
+				(detail) => detail?.type === "openid_credential",
+			)
+		: [];
+	const detail = details[0];
+	const handles = detail?.credential_identifiers;
+	const handle =
+		Array.isArray(handles) && handles.length === 1 ? handles[0] : null;
 	if (
-		credentialScope &&
-		typeof tokenPayload.scope === "string" &&
-		tokenPayload.scope.split(" ").includes(credentialScope)
+		details.length !== 1 ||
+		typeof handle !== "string" ||
+		detail.credential_configuration_id !==
+			tokenPayload.credential_configuration_id
 	) {
-		return null;
+		rejectCredentialConfiguration();
 	}
+	const identifier = await hashIssuerToken(
+		ctx,
+		handle,
+		"credential_identifier",
+	);
+	const record = await withCredentialStorage(() =>
+		findIssuanceApproval(ctx.context.adapter, identifier),
+	);
+	const value = parseApproval<CredentialApprovalValue>(record);
+	if (!record || value?.type !== VERIFICATION_TYPES.CREDENTIAL_IDENTIFIER)
+		reject();
+	if (
+		value.userId !== userId ||
+		value.clientId !== clientId ||
+		value.credentialConfigurationId !== detail.credential_configuration_id ||
+		value.issuerState !== tokenPayload.issuer_state
+	)
+		rejectCredentialConfiguration();
 
-	if (authorizationDetails.length) {
-		const isAuthorized = authorizationDetails.some((detail) => {
-			if (
-				!detail ||
-				typeof detail !== "object" ||
-				(detail as { type?: string }).type !== "openid_credential"
-			) {
-				return false;
-			}
-
-			if (
-				credentialIdentifier &&
-				detail.credential_identifiers &&
-				Array.isArray(detail.credential_identifiers) &&
-				detail.credential_identifiers.includes(credentialIdentifier)
-			) {
-				return true;
-			}
-
-			return (
-				typeof detail.credential_configuration_id === "string" &&
-				detail.credential_configuration_id === credentialConfigurationId
-			);
-		});
-
-		if (!isAuthorized) {
-			return {
-				error: "insufficient_scope",
-				errorDescription: credentialIdentifier
-					? "access token not authorized for requested credential identifier"
-					: "access token not authorized for requested credential configuration",
-			};
-		}
-	} else {
-		const authorizedConfigId = tokenPayload.credential_configuration_id;
-		if (
-			typeof authorizedConfigId !== "string" ||
-			authorizedConfigId !== credentialConfigurationId
-		) {
-			return {
-				error: "insufficient_scope",
-				errorDescription:
-					"access token not authorized for requested credential configuration",
-			};
-		}
-	}
-
-	return null;
+	return { record, value, handle, reject };
 }

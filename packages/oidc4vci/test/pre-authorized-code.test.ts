@@ -1,6 +1,7 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { decodeJwt } from "jose";
 import { describe, expect, it, vi } from "vitest";
+import { APPROVAL_MODEL, findIssuanceApproval } from "../src/approval";
 import { hashIssuerToken } from "../src/utils/token";
 import {
 	CONFIG_ID,
@@ -48,15 +49,18 @@ describe("oidc4vci - pre-authorized code grant", async () => {
 		expect(credential).not.toContain(user.id);
 	});
 
-	it("expires the credential identifier with the access token when the provider resolves its lifetime", async () => {
+	it("uses the provider token lifetime and the database time to set approval expiry", async () => {
+		const now = Math.floor(Date.now() / 1000) * 1000 + 60_000;
 		const shortLivedIssuer = await createIssuer({
 			accessTokenExpiresIn: () => 90,
+			oidc4vci: { credentialClock: () => now },
 		});
 		const { tokens } = await shortLivedIssuer.issueAccessToken();
 		const context = await shortLivedIssuer.auth.$context;
 		const handle =
 			tokens.authorization_details![0]!.credential_identifiers![0]!;
-		const identifier = await context.internalAdapter.findVerificationValue(
+		const identifier = await findIssuanceApproval(
+			context.adapter,
 			await hashIssuerToken(
 				{ context } as GenericEndpointContext,
 				handle,
@@ -64,82 +68,56 @@ describe("oidc4vci - pre-authorized code grant", async () => {
 			),
 		);
 		expect(tokens.expires_in).toBe(90);
-		expect(identifier?.expiresAt.getTime()).toBe(tokens.expires_at * 1000);
+		expect(identifier?.expiresAt.getTime()).toBe(now + 90_000);
 	});
 
-	it("rolls back token issuance and leaves the code redeemable if approval storage fails", async () => {
-		const fixture = await createIssuer({ disableOAuthJwt: true });
-		const { headers } = await fixture.signInWithTestUser();
-		const clientId = await fixture.createWalletClient(headers);
-		const { code } = await fixture.createOffer(headers, {
-			client_id: clientId,
-			credential_configuration_id: CONFIG_ID,
-		});
-		const { adapter } = await fixture.auth.$context;
-		const failed = vi.fn();
-		const intercept = (target: Pick<typeof adapter, "create">) => {
-			const create = target.create.bind(target);
-			vi.spyOn(target, "create").mockImplementation(async (query) => {
-				if (
-					query.model === "verification" &&
-					String(query.data.value).includes("oidc4vci_credential_identifier") &&
-					!failed.mock.calls.length
-				) {
-					failed();
-					throw new Error("test approval write failed");
-				}
-				return create(query);
+	it.each([false, true])(
+		"rolls back token issuance and leaves the code redeemable if approval storage fails (secondary storage=%s)",
+		async (withCache) => {
+			const fixture = await createIssuer({
+				disableOAuthJwt: true,
+				secondaryStorage: withCache ? createSecondaryStorage() : undefined,
 			});
-		};
-		intercept(adapter);
-		const transaction = adapter.transaction.bind(adapter);
-		vi.spyOn(adapter, "transaction").mockImplementation((callback) =>
-			transaction((tx) => {
-				intercept(tx);
-				return callback(tx);
-			}),
-		);
-		expect((await fixture.redeem({ code, clientId })).status).toBe(500);
-		expect(failed).toHaveBeenCalledOnce();
-		const retry = await fixture.redeem({ code, clientId });
-		expect(retry.status, await retry.clone().text()).toBe(200);
-		expect(await adapter.count({ model: "oauthAccessToken" })).toBe(1);
-		expect((await fixture.redeem({ code, clientId })).status).toBe(400);
-	});
-
-	it("leaves a cache-backed code redeemable when storing its approval fails", async () => {
-		const secondaryStorage = createSecondaryStorage();
-		const set = secondaryStorage.set.bind(secondaryStorage);
-		const failed = vi.fn();
-		vi.spyOn(secondaryStorage, "set").mockImplementation((key, value, ttl) => {
-			if (
-				key.startsWith("verification:") &&
-				value.includes("oidc4vci_credential_identifier") &&
-				!failed.mock.calls.length
-			) {
-				failed();
-				throw new Error("test cache approval write failed");
-			}
-			return set(key, value, ttl);
-		});
-		const fixture = await createIssuer({
-			disableOAuthJwt: true,
-			secondaryStorage,
-		});
-		const { headers } = await fixture.signInWithTestUser();
-		const clientId = await fixture.createWalletClient(headers);
-		const { code } = await fixture.createOffer(headers, {
-			client_id: clientId,
-			credential_configuration_id: CONFIG_ID,
-		});
-		expect((await fixture.redeem({ code, clientId })).status).toBe(500);
-		expect(failed).toHaveBeenCalledOnce();
-		const { adapter } = await fixture.auth.$context;
-		expect(await adapter.count({ model: "oauthAccessToken" })).toBe(0);
-		expect((await fixture.redeem({ code, clientId })).status).toBe(200);
-		expect(await adapter.count({ model: "oauthAccessToken" })).toBe(1);
-		expect((await fixture.redeem({ code, clientId })).status).toBe(400);
-	});
+			const { headers } = await fixture.signInWithTestUser();
+			const clientId = await fixture.createWalletClient(headers);
+			const { code } = await fixture.createOffer(headers, {
+				client_id: clientId,
+				credential_configuration_id: CONFIG_ID,
+			});
+			const { adapter } = await fixture.auth.$context;
+			const failed = vi.fn();
+			const intercept = (target: Pick<typeof adapter, "create">) => {
+				const create = target.create.bind(target);
+				vi.spyOn(target, "create").mockImplementation(async (query) => {
+					if (
+						query.model === APPROVAL_MODEL &&
+						String(query.data.value).includes(
+							"oidc4vci_credential_identifier",
+						) &&
+						!failed.mock.calls.length
+					) {
+						failed();
+						throw new Error("test approval write failed");
+					}
+					return create(query);
+				});
+			};
+			intercept(adapter);
+			const transaction = adapter.transaction.bind(adapter);
+			vi.spyOn(adapter, "transaction").mockImplementation((callback) =>
+				transaction((tx) => {
+					intercept(tx);
+					return callback(tx);
+				}),
+			);
+			expect((await fixture.redeem({ code, clientId })).status).toBe(500);
+			expect(failed).toHaveBeenCalledOnce();
+			const retry = await fixture.redeem({ code, clientId });
+			expect(retry.status, await retry.clone().text()).toBe(200);
+			expect(await adapter.count({ model: "oauthAccessToken" })).toBe(1);
+			expect((await fixture.redeem({ code, clientId })).status).toBe(400);
+		},
+	);
 
 	it("redeems a pre-authorized code once under concurrent requests", async () => {
 		const { headers } = await issuer.signInWithTestUser();
