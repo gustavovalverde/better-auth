@@ -37,6 +37,8 @@ export type HolderBinding = {
 	extraCnf?: Record<string, unknown>;
 };
 
+const CREDENTIAL_CLOCK_TIMEOUT_MS = 5_000;
+
 /**
  * Issues one SD-JWT VC bound to the holder key (`cnf.jwk`, as SD-JWT VC and
  * HAIP expect), allocates its status list entry, and records that entry
@@ -55,7 +57,7 @@ export async function issueCredential(
 		binding: HolderBinding;
 		authorizationDetails: Record<string, unknown>[];
 		credentialIdentifier?: string;
-		completeIssuance?: () => Promise<void>;
+		completeIssuance?: () => Promise<() => Promise<void>>;
 	},
 ) {
 	const { cfg, user, binding } = input;
@@ -96,7 +98,8 @@ export async function issueCredential(
 		format,
 	});
 	try {
-		const iat = Math.floor((await readCredentialClock(options)) / 1000);
+		const { now } = await readCredentialClock(options);
+		const iat = Math.floor(now / 1000);
 		let exp = iat + credentialLifetimeSeconds(options);
 		if (options.resolveCredentialExpiry) {
 			const expiry = await options.resolveCredentialExpiry({
@@ -113,6 +116,9 @@ export async function issueCredential(
 				});
 			}
 			exp = Math.min(exp, Math.floor(expiry.getTime() / 1000));
+		}
+		if (!(exp > iat)) {
+			denyExpiredCredential();
 		}
 		await assertFutureCredentialExpiry(options, exp);
 		const credential = await signCredential(ctx, options, {
@@ -131,8 +137,8 @@ export async function issueCredential(
 		});
 		await assertFutureCredentialExpiry(options, exp);
 		if (input.completeIssuance) {
-			await input.completeIssuance();
-			await assertFutureCredentialExpiry(options, exp);
+			const restoreTransaction = await input.completeIssuance();
+			await assertFutureCredentialExpiry(options, exp, restoreTransaction);
 		}
 		return credential;
 	} catch (error) {
@@ -182,26 +188,61 @@ function credentialLifetimeSeconds(options: Oidc4vciOptions) {
 }
 
 async function readCredentialClock(options: Oidc4vciOptions) {
-	const now = options.credentialClock
-		? await options.credentialClock()
-		: Date.now();
-	if (!Number.isFinite(now)) {
-		throw new APIError("INTERNAL_SERVER_ERROR", {
-			message: "credentialClock must return finite Unix milliseconds",
-		});
+	if (!options.credentialClock) {
+		return { now: Date.now(), elapsed: 0 };
 	}
-	return now;
+
+	const start = performance.now();
+	let timeout: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const deadline = new Promise<never>((_, reject) => {
+			timeout = setTimeout(
+				() => reject(new Error("credential clock timed out")),
+				CREDENTIAL_CLOCK_TIMEOUT_MS,
+			);
+		});
+		const now = await Promise.race([options.credentialClock(), deadline]);
+		const elapsed = performance.now() - start;
+		if (!Number.isFinite(now) || elapsed >= CREDENTIAL_CLOCK_TIMEOUT_MS) {
+			throw new Error("invalid credential clock reading");
+		}
+		return { now, elapsed };
+	} catch {
+		throw new APIError("INTERNAL_SERVER_ERROR", {
+			error: "server_error",
+			error_description: "could not read the credential clock",
+		});
+	} finally {
+		clearTimeout(timeout);
+	}
+}
+
+function denyExpiredCredential(): never {
+	throwOidc4vciCredentialError(
+		"credential_request_denied",
+		"credential expiry must be in the future",
+	);
 }
 
 async function assertFutureCredentialExpiry(
 	options: Oidc4vciOptions,
 	exp: number,
+	restoreTransaction?: () => Promise<void>,
 ) {
-	if (exp * 1000 <= (await readCredentialClock(options))) {
-		throwOidc4vciCredentialError(
-			"credential_request_denied",
-			"credential expiry must be in the future",
-		);
+	const { now, elapsed } = await readCredentialClock(options).catch(
+		async (error: unknown) => {
+			await restoreTransaction?.();
+			throw error;
+		},
+	);
+	const deadline = exp * 1000;
+	if (now + elapsed >= deadline) {
+		// Elapsed time bounds how stale the sample could be. Only the issuer's
+		// sample itself can establish that the deadline has passed.
+		if (now < deadline) {
+			await restoreTransaction?.();
+		}
+		denyExpiredCredential();
 	}
 }
 

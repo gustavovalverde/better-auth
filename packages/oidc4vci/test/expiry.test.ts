@@ -17,6 +17,10 @@ const expiryError = {
 	error: "credential_request_denied",
 	error_description: "credential expiry must be in the future",
 };
+const clockError = {
+	error: "server_error",
+	error_description: "could not read the credential clock",
+};
 
 describe.each(["immediate", "deferred"] as const)(
 	"%s credential expiry",
@@ -164,6 +168,65 @@ describe.each(["immediate", "deferred"] as const)(
 			expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
 		});
 
+		/** @see https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1.4 */
+		it("refuses an evidence cap at iat even if the clock steps back", async () => {
+			const issuedAt = Math.floor(Date.now() / 1000) * 1000;
+			const credentialClock = vi
+				.fn(() => issuedAt - 1_000)
+				.mockReturnValueOnce(issuedAt + 500);
+			const resolveCredentialHeaders = vi.fn(() => ({}));
+			const request = await prepareIssuance({
+				credentialClock,
+				resolveCredentialExpiry: () => new Date(issuedAt + 900),
+				resolveCredentialHeaders,
+			});
+
+			const response = await request.issue();
+			expect(response.status).toBe(400);
+			expect(await response.json()).toMatchObject(expiryError);
+			expect(resolveCredentialHeaders).not.toHaveBeenCalled();
+			const { adapter } = await request.issuer.auth.$context;
+			expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+		});
+
+		/** @see https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1.4 */
+		it("refuses a credential if its final clock sample arrives too late", async () => {
+			const deadline = (Math.floor(Date.now() / 1000) + 60) * 1000;
+			const finalRead = Promise.withResolvers<void>();
+			const delayedSample = Promise.withResolvers<number>();
+			const finalReadNumber = mode === "deferred" ? 5 : 4;
+			let reads = 0;
+			const request = await prepareIssuance({
+				credentialClock() {
+					if (++reads === finalReadNumber) {
+						finalRead.resolve();
+						return delayedSample.promise;
+					}
+					return deadline - 10_000;
+				},
+				resolveCredentialExpiry: () => new Date(deadline),
+			});
+			const { adapter } = await request.issuer.auth.$context;
+
+			vi.useFakeTimers({ toFake: ["performance"] });
+			try {
+				const response = request.issue();
+				await finalRead.promise;
+				vi.advanceTimersByTime(10);
+				delayedSample.resolve(deadline - 2);
+
+				const refused = await response;
+				expect(refused.status).toBe(400);
+				expect(await refused.json()).toMatchObject(expiryError);
+				expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+				if (mode === "deferred") {
+					expect((await request.issue()).status).toBe(200);
+				}
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
 		it.each(["before", "after"] as const)(
 			"checks the credential clock again %s signing",
 			async (when) => {
@@ -197,31 +260,95 @@ describe.each(["immediate", "deferred"] as const)(
 			},
 		);
 
-		it.each(["rejects", "returns NaN"] as const)(
-			"cleans up when the credential clock %s",
+		it.each(["throws", "rejects", "returns NaN"] as const)(
+			"returns a server error and cleans up when the credential clock %s",
 			async (failure) => {
 				const credentialClock =
 					vi.fn<NonNullable<Oidc4vciOptions["credentialClock"]>>();
 				const request = await prepareIssuance({ credentialClock });
 				const { adapter } = await request.issuer.auth.$context;
-				let allocatedCount: number | undefined;
-				credentialClock.mockImplementation(async () => {
-					allocatedCount = await adapter.count({
+				let allocatedCount: Promise<number> | undefined;
+				credentialClock.mockImplementation(() => {
+					allocatedCount = adapter.count({
 						model: issuedCredentialModel,
 					});
-					if (failure === "rejects") throw new Error("test clock unavailable");
+					if (failure === "throws") throw new Error("test clock unavailable");
+					if (failure === "rejects") {
+						return Promise.reject(new Error("test clock unavailable"));
+					}
 					return Number.NaN;
 				});
 
 				const response = await request.issue();
 				expect(response.status).toBe(500);
+				expect(await response.json()).toEqual(clockError);
 				expect(credentialClock).toHaveBeenCalledOnce();
-				expect(allocatedCount).toBe(1);
+				expect(await allocatedCount).toBe(1);
 				expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
 			},
 		);
 
+		it("times out a pending clock reading and removes its provisional row", async () => {
+			const clockStarted = Promise.withResolvers<void>();
+			const pendingClock = Promise.withResolvers<number>();
+			const request = await prepareIssuance({
+				credentialClock() {
+					clockStarted.resolve();
+					return pendingClock.promise;
+				},
+			});
+			const { adapter } = await request.issuer.auth.$context;
+
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const response = request.issue();
+			try {
+				await clockStarted.promise;
+				expect(await adapter.count({ model: issuedCredentialModel })).toBe(1);
+				await vi.advanceTimersByTimeAsync(5_000);
+
+				expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+				const refused = await response;
+				expect(refused.status).toBe(500);
+				expect(await refused.json()).toEqual(clockError);
+			} finally {
+				pendingClock.resolve(Date.now());
+				vi.useRealTimers();
+				await response;
+			}
+		});
+
 		if (mode === "deferred") {
+			/** @see https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#name-deferred-credential-endpoin */
+			it("allows retry after the final clock read fails after consuming the transaction", async () => {
+				let reads = 0;
+				const request = await prepareIssuance({
+					credentialClock() {
+						if (++reads === 5) {
+							return Promise.reject(new Error("test clock unavailable"));
+						}
+						return Date.now();
+					},
+				});
+				const { adapter, internalAdapter } = await request.issuer.auth.$context;
+				const consume = vi.spyOn(internalAdapter, "consumeVerificationValue");
+
+				const failed = await request.issue();
+				expect(failed.status).toBe(500);
+				expect(consume).toHaveBeenCalledOnce();
+				expect(await adapter.count({ model: issuedCredentialModel })).toBe(0);
+
+				const retried = await request.issue();
+				expect(retried.status).toBe(200);
+				expect(readCredential(await retried.json())).toBeTypeOf("string");
+				expect(await failed.json()).toEqual(clockError);
+				expect(await adapter.count({ model: issuedCredentialModel })).toBe(1);
+				const replay = await request.issue();
+				expect(replay.status).toBe(400);
+				expect(await replay.json()).toMatchObject({
+					error: "invalid_transaction_id",
+				});
+			});
+
 			it("checks the credential clock again after consuming the transaction", async () => {
 				const deadline = new Date(Date.now() + 60_000);
 				let now = deadline.getTime() - 10_000;

@@ -155,13 +155,25 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 				credentialIdentifier: value.credentialIdentifier,
 				async completeIssuance() {
 					// Only the winning poll may return its signed credential.
-					if (
-						!(await ctx.context.internalAdapter.consumeVerificationValue(
-							identifier,
-						))
-					) {
+					const { internalAdapter } = ctx.context;
+					const consumed =
+						await internalAdapter.consumeVerificationValue(identifier);
+					if (!consumed) {
 						invalidTransaction();
 					}
+					return async () => {
+						const restored = await internalAdapter.createVerificationValue({
+							identifier,
+							value: consumed.value,
+							expiresAt: consumed.expiresAt,
+						});
+						if (!restored) {
+							throw new APIError("INTERNAL_SERVER_ERROR", {
+								error: "server_error",
+								error_description: "could not restore the deferred transaction",
+							});
+						}
+					};
 				},
 			});
 			return ctx.json({ credentials: [{ credential }] });

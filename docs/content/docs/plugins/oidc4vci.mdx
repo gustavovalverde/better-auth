@@ -15,4 +15,6 @@ The plugin defaults to `Date.now()`. If your database determines when evidence e
 
 One reading sets the credential's `iat` in whole seconds and determines the default `exp` using `credentialExpiresInSeconds`. If you set `resolveCredentialExpiry`, the credential uses the earlier of the default expiry and the returned deadline, rounded down to whole seconds.
 
-The issuer reads the clock again before and after signing. For deferred issuance it also checks after consuming the transaction. If the effective expiry has been reached, issuance returns `credential_request_denied` and removes the provisional status entry. If the clock throws, rejects, or returns a non-finite value, issuance aborts and removes the provisional status entry.
+The issuer reads the clock again before and after signing. For deferred issuance it also checks after consuming the transaction. If the effective expiry has been reached, issuance returns `credential_request_denied` and removes the provisional status entry.
+
+Each clock reading has a five-second timeout. If the callback throws, rejects, times out, or returns a non-finite value, issuance returns HTTP 500 with a JSON `server_error` and removes the provisional status entry. The wallet can retry a deferred transaction after a clock failure until the transaction's original deadline.
