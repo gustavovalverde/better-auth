@@ -2,6 +2,11 @@ import {
 	extendOAuthProvider,
 	getOAuthProviderApi,
 } from "@better-auth/oauth-provider";
+import {
+	isCredentialAuthorizationGrant,
+	isCredentialAuthorizationRequest,
+	PRE_AUTH_GRANT_TYPE,
+} from "@better-auth/oidc4vci";
 import type { BetterAuthPlugin } from "better-auth";
 import {
 	APIError,
@@ -71,12 +76,6 @@ function requireWalletAuthentication(
 		});
 }
 
-const walletGrants = new Set([
-	"authorization_code",
-	"refresh_token",
-	"urn:ietf:params:oauth:grant-type:pre-authorized_code",
-]);
-
 export function haip(options?: HaipOptions) {
 	const walletAttestation = options?.walletAttestation;
 	const authenticateWalletAttestation = walletAttestation
@@ -103,9 +102,9 @@ export function haip(options?: HaipOptions) {
 			// there, where its endpoint and rate limit are configured.
 			const par =
 				ctx.getPlugin("oauth-provider")?.options.pushedAuthorizationRequests;
-			if (!par?.enabled || par.required !== true) {
+			if (!par?.enabled) {
 				throw new Error(
-					"@better-auth/haip requires pushed authorization requests. Set `pushedAuthorizationRequests: { enabled: true, required: true }` in oauthProvider().",
+					"@better-auth/haip requires pushed authorization requests. Set `pushedAuthorizationRequests: { enabled: true }` in oauthProvider().",
 				);
 			}
 
@@ -132,14 +131,23 @@ export function haip(options?: HaipOptions) {
 			extendOAuthProvider(ctx, {
 				clientMetadata: {
 					validate({ client }) {
-						if (client.grant_types?.some((grant) => walletGrants.has(grant)))
+						if (client.grant_types?.includes(PRE_AUTH_GRANT_TYPE))
 							requireWalletAuthentication(
 								client.token_endpoint_auth_method,
 								"invalid_client_metadata",
 							);
 					},
 				},
-				beforeAuthorization({ client, pushed }) {
+				async beforeAuthorization({ ctx, client, pushed, query }) {
+					if (
+						!oidc4vci ||
+						!(await isCredentialAuthorizationRequest(
+							ctx,
+							oidc4vci.options,
+							query,
+						))
+					)
+						return;
 					requireWalletAuthentication(client.tokenEndpointAuthMethod);
 					if (!pushed)
 						throw new APIError("BAD_REQUEST", {
@@ -147,8 +155,14 @@ export function haip(options?: HaipOptions) {
 							error_description: "HAIP requires a pushed authorization request",
 						});
 				},
-				beforeTokenIssuance({ client, confirmation, grantType }) {
-					if (!walletGrants.has(grantType)) return;
+				async beforeTokenIssuance(input) {
+					const { client, confirmation, grantType } = input;
+					if (
+						grantType !== PRE_AUTH_GRANT_TYPE &&
+						(!oidc4vci ||
+							!(await isCredentialAuthorizationGrant(oidc4vci.options, input)))
+					)
+						return;
 					requireWalletAuthentication(client.tokenEndpointAuthMethod);
 					if (!confirmation || !("jkt" in confirmation) || !confirmation.jkt)
 						throw new APIError("BAD_REQUEST", {
@@ -189,7 +203,17 @@ export function haip(options?: HaipOptions) {
 						// assertion supplies the ID. A public wallet must send client_id.
 						const clientId: unknown = ctx.body?.client_id;
 						const provider = ctx.context.getPlugin("oauth-provider");
-						if (provider && typeof clientId === "string") {
+						const issuer = ctx.context.getPlugin("oidc4vci");
+						if (
+							provider &&
+							issuer &&
+							typeof clientId === "string" &&
+							(await isCredentialAuthorizationRequest(
+								ctx,
+								issuer.options,
+								ctx.body,
+							))
+						) {
 							const client = await getOAuthProviderApi(
 								ctx,
 								provider.options,

@@ -1,0 +1,16 @@
+---
+icon: pluginsJWT
+sidebarTitle: HAIP
+title: High Assurance Interoperability Profile
+description: Enforce HAIP for credential issuance alongside ordinary OAuth clients.
+---
+
+The `@better-auth/haip` plugin profiles credential issuance and verification for OpenID for Verifiable Credentials. For issuance, configure it alongside the [OAuth Provider](/docs/plugins/oauth-provider), [JWT](/docs/plugins/jwt), and [OIDC4VCI](/docs/plugins/oidc4vci) plugins.
+
+## Credential authorization
+
+Enable pushed authorization requests (PAR) in `oauthProvider()` with `pushedAuthorizationRequests: { enabled: true }`. Set an OAuth `scope` on each credential configuration.
+
+A wallet must push its authorization request when it sends an `openid_credential` detail, requests a credential configuration's scope, or names the credential audience as a resource. The wallet must authenticate as an OAuth client and use DPoP when exchanging or refreshing a credential grant. Pre-authorized code clients must also authenticate and use DPoP at redemption.
+
+Ordinary OAuth clients follow the provider's registration, PAR, and DPoP policies. To require PAR server-wide, set `pushedAuthorizationRequests.required: true`. The provider's discovery document reflects that server-wide setting. Wallets should push credential requests even when discovery leaves `require_pushed_authorization_requests` unset.

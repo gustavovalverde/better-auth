@@ -1,11 +1,12 @@
 import type { AuthContext, BetterAuthOptions } from "@better-auth/core";
-import type { OAuthOptions } from "@better-auth/oauth-provider";
+import type { OAuthOptions, Scope } from "@better-auth/oauth-provider";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import type { Oidc4vciOptions } from "@better-auth/oidc4vci";
 import { oidc4vci } from "@better-auth/oidc4vci";
 import type { Oidc4vpOptions } from "@better-auth/oidc4vp";
 import { oidc4vp } from "@better-auth/oidc4vp";
 import { setGlobalConfig } from "@openid4vc/oauth2";
+import { getMigrations } from "better-auth/db/migration";
 import type { JwtOptions } from "better-auth/plugins/jwt";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
@@ -103,6 +104,9 @@ export async function createJwtProof(nonce: string) {
 
 export async function createHaipServer(input?: {
 	haip?: HaipOptions | false;
+	database?: BetterAuthOptions["database"];
+	migrateDatabase?: boolean;
+	oauth?: Partial<OAuthOptions<Scope[]>>;
 	dpop?: OAuthOptions["dpop"];
 	jwt?: JwtOptions;
 	oidc4vci?: Partial<Oidc4vciOptions>;
@@ -112,6 +116,7 @@ export async function createHaipServer(input?: {
 	const configuration = { id: CONFIG_ID, vct: VCT, scope: "profile" };
 	const authOptions = {
 		baseURL: BASE_URL,
+		...(input?.database && { database: input.database }),
 		plugins: [
 			jwt({ jwt: { issuer: BASE_URL }, ...input?.jwt }),
 			oauthProvider({
@@ -123,6 +128,7 @@ export async function createHaipServer(input?: {
 				grantTypes: ["authorization_code", "client_credentials", PRE_AUTH],
 				pushedAuthorizationRequests: { enabled: true, required: true },
 				dpop: input?.dpop ?? { signingAlgorithms: ["ES256"] },
+				...input?.oauth,
 			}),
 			oidc4vci({
 				credentialConfigurations: [configuration],
@@ -143,6 +149,8 @@ export async function createHaipServer(input?: {
 		],
 	} satisfies BetterAuthOptions;
 
+	if (input?.migrateDatabase)
+		await (await getMigrations(authOptions)).runMigrations();
 	const instance = await getTestInstance(authOptions);
 	fetcher = instance.customFetchImpl as typeof fetch;
 	const api = requireApi(instance.auth.api, [
@@ -273,6 +281,7 @@ export async function createHaipServer(input?: {
 
 	return {
 		auth: instance.auth as unknown as TestAuth,
+		handler: instance.auth.handler,
 		customFetchImpl: fetcher,
 		signInWithTestUser: instance.signInWithTestUser,
 		createClient,

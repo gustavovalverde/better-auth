@@ -21,6 +21,7 @@
     "---OAuth & OIDC Providers---",
     "oauth-provider",
     "oidc4vci",
+    "haip",
     "mcp",
     "device-authorization",
     "ciba",

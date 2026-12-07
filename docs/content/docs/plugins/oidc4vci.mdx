@@ -13,7 +13,7 @@ Set `revocableJwtAccessTokens: true` in `oauthProvider()` and keep JWT signing e
 
 Use durable verification storage, which holds the provider's revocation markers. If you configure secondary storage, set `verification.storeInDatabase: true`. The plugin checks this setting and the provider's revocable JWT setting at startup.
 
-HAIP requires `pushedAuthorizationRequests: { enabled: true, required: true }` in `oauthProvider()`. This makes PAR mandatory server-wide. Wallets must authenticate as OAuth clients. Credential endpoints require DPoP-bound tokens even when you configure custom DPoP signing algorithms. Configure an OAuth scope on every advertised credential configuration.
+With [HAIP](/docs/plugins/haip), enable PAR with `pushedAuthorizationRequests: { enabled: true }` in `oauthProvider()`. Credential authorization requests must be pushed. A server-wide PAR requirement is optional. Configure an OAuth scope on every advertised credential configuration. Wallets must authenticate as OAuth clients, and credential endpoints require DPoP-bound tokens even when you configure custom DPoP signing algorithms.
 
 ## Signing key publication
 

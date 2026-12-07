@@ -156,13 +156,13 @@ const hash = createHash("sha256")
 	.update(JSON.stringify({ sections: sectionIcons, pages: pageIcons }))
 	.digest("hex");
 const expectedHash =
-	"65c22c0ee03837787eb735661d0cb12b2ccd543be4227c0965af3038b85426f7";
+	"dadd163e03f629903fea4bf5a75a5d2f7fed8508f10a8a58164581862bd774a6";
 
 if (sectionIcons.length !== 10) {
 	errors.push(`expected 10 section icons, received ${sectionIcons.length}`);
 }
-if (pageIcons.length !== 174) {
-	errors.push(`expected 174 page icons, received ${pageIcons.length}`);
+if (pageIcons.length !== 175) {
+	errors.push(`expected 175 page icons, received ${pageIcons.length}`);
 }
 if (hash !== expectedHash) {
 	errors.push(

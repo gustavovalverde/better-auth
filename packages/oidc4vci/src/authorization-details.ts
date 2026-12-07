@@ -64,7 +64,7 @@ function decodeDetails(raw: unknown) {
 	}
 }
 
-function containsCredentialDetails(value: unknown) {
+export function containsCredentialDetails(value: unknown) {
 	return (
 		Array.isArray(value) &&
 		value.some(
@@ -169,6 +169,37 @@ function selectsCredentialResource(
 	);
 }
 
+function classifyCredentialAuthorizationRequest(
+	ctx: GenericEndpointContext,
+	options: Oidc4vciOptions,
+	request: object,
+) {
+	const details = decodeDetails(Reflect.get(request, "authorization_details"));
+	const scopes = parseScopes(Reflect.get(request, "scope"));
+	return {
+		details,
+		scopes,
+		hasDetails: containsCredentialDetails(details),
+		hasScope: options.credentialConfigurations.some(
+			({ scope }) => scope && scopes.includes(scope),
+		),
+		hasResource: selectsCredentialResource(ctx, options, request),
+	};
+}
+
+/** Recognizes credential authorization by details, configuration scope, or resource. */
+export async function isCredentialAuthorizationRequest(
+	ctx: GenericEndpointContext,
+	options: Oidc4vciOptions,
+	request: Record<string, unknown>,
+) {
+	const parameters = { ...request };
+	if (ctx.path === "/oauth2/par") await readFormResources(ctx, parameters);
+	const { hasDetails, hasScope, hasResource } =
+		classifyCredentialAuthorizationRequest(ctx, options, parameters);
+	return hasDetails || hasScope || hasResource;
+}
+
 async function readFormResources(
 	ctx: GenericEndpointContext,
 	parameters: Record<string, unknown>,
@@ -200,9 +231,18 @@ export function adaptCredentialAuthorizationRequest(options: Oidc4vciOptions) {
 		if (!parameters || (!pushed && parameters.request_uri !== undefined))
 			return;
 		await readFormResources(ctx, parameters);
-		const raw = decodeDetails(parameters.authorization_details);
-		const hasDetails = containsCredentialDetails(raw);
-		if (!hasDetails && !selectsCredentialResource(ctx, options, parameters))
+		const {
+			details,
+			scopes: suppliedScopes,
+			hasDetails,
+			hasScope,
+			hasResource,
+		} = classifyCredentialAuthorizationRequest(ctx, options, parameters);
+		if (
+			!hasDetails &&
+			!hasResource &&
+			(!hasScope || parameters.resource !== undefined)
+		)
 			return;
 		if (
 			parameters[DETAILS] !== undefined ||
@@ -213,14 +253,9 @@ export function adaptCredentialAuthorizationRequest(options: Oidc4vciOptions) {
 			invalidDetails("unexpected credential authorization parameters");
 
 		const explicit = hasDetails
-			? parseCredentialDetails(ctx, options, raw)
+			? parseCredentialDetails(ctx, options, details)
 			: [];
-		const scope = parseScopes(parameters.scope);
-		const potentialScope = options.credentialConfigurations.some(
-			({ scope: value }) => value && scope.includes(value),
-		);
-		if (!hasDetails && !potentialScope && parameters.scope !== undefined)
-			return;
+		if (!hasDetails && !hasScope && parameters.scope !== undefined) return;
 		if (parameters.scope !== undefined && typeof parameters.scope !== "string")
 			throw new APIError("BAD_REQUEST", { error: "invalid_scope" });
 
@@ -242,7 +277,7 @@ export function adaptCredentialAuthorizationRequest(options: Oidc4vciOptions) {
 		const requestedScopes =
 			parameters.scope === undefined
 				? allowedScopes.filter((value) => !defaults || defaults.includes(value))
-				: scope;
+				: suppliedScopes;
 		const selections = new Map(
 			explicit.map((detail) => [detail.credential_configuration_id, detail]),
 		);
@@ -383,13 +418,13 @@ export async function requireCredentialConsent(
 		query,
 		clientId,
 	);
+	const { hasScope, hasResource } = classifyCredentialAuthorizationRequest(
+		ctx,
+		options,
+		query,
+	);
 	if (
-		(!selected &&
-			selectsCredentialResource(ctx, options, query) &&
-			options.credentialConfigurations.some(
-				({ scope }) =>
-					scope && parseScopes(Reflect.get(query, "scope")).includes(scope),
-			)) ||
+		(!selected && hasResource && hasScope) ||
 		(selected &&
 			!parseScopes(Reflect.get(query, "prompt")).includes("consent") &&
 			(await acceptedSelection.get()) !== selected.signature)

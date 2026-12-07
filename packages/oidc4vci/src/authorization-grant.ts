@@ -2,6 +2,7 @@ import type { GenericEndpointContext } from "@better-auth/core";
 import { defineRequestState } from "@better-auth/core/context";
 import type {
 	OAuthAuthorizationDetail,
+	OAuthBeforeTokenIssuanceInput,
 	OAuthProviderExtension,
 } from "@better-auth/oauth-provider";
 import { createHash } from "@better-auth/utils/hash";
@@ -9,6 +10,7 @@ import { createHMAC } from "@better-auth/utils/hmac";
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import type { ApprovedConfiguration } from "./authorization-details";
 import {
+	containsCredentialDetails,
 	credentialClaimPaths,
 	credentialLocations,
 	invalidDetails,
@@ -90,6 +92,47 @@ export function includesCredentialAudience(
 	resources?: string[],
 ) {
 	return resources?.includes(resolveCredentialAudience(ctx, options)) ?? false;
+}
+
+/** Recognizes token issuance for a credential resource or an approved credential selection. */
+export async function isCredentialAuthorizationGrant(
+	options: Oidc4vciOptions,
+	{
+		ctx,
+		grantType,
+		resources,
+		authorizationDetails,
+		verificationValue,
+		grantId,
+		user,
+		client,
+	}: OAuthBeforeTokenIssuanceInput,
+) {
+	if (grantType !== "authorization_code" && grantType !== "refresh_token")
+		return false;
+	if (
+		includesCredentialAudience(ctx, options, resources) ||
+		containsCredentialDetails(authorizationDetails)
+	)
+		return true;
+	if (verificationValue) {
+		const { query } = verificationValue;
+		const originalResources =
+			typeof query.resource === "string" ? [query.resource] : query.resource;
+		return (
+			includesCredentialAudience(ctx, options, originalResources) ||
+			!!(await readAuthorizationDetails(ctx, options, query, client.clientId))
+		);
+	}
+	return !!(
+		grantId &&
+		user &&
+		(await readGrantSelection(ctx, {
+			grantId,
+			userId: user.id,
+			clientId: client.clientId,
+		}))
+	);
 }
 
 export function credentialAuthorizationGrantExtension(

@@ -699,6 +699,53 @@ async function redeemReview(issuer, pushed, params = {}, headers) {
 	);
 }
 
+const haipReviewIssuer = (oauthOptions = {}) =>
+	createIssuer(
+		credentialScopes,
+		{},
+		{},
+		[haip()],
+		{ rateLimit: { enabled: false } },
+		{
+			pushedAuthorizationRequests: { enabled: true },
+			allowDynamicClientRegistration: true,
+			allowUnauthenticatedClientRegistration: true,
+			...oauthOptions,
+		},
+	);
+
+async function directHaipReview(issuer, wallet, parameters = {}) {
+	const verifier = randomBytes(48).toString("base64url");
+	const query = new URLSearchParams({
+		client_id: wallet.client_id,
+		redirect_uri: redirectUri,
+		response_type: "code",
+		scope: "openid offline_access",
+		resource: authURL,
+		code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+		code_challenge_method: "S256",
+		state: "haip-review",
+		...parameters,
+	});
+	if (parameters.resource === null) query.delete("resource");
+	const response = await issuer.fetch(`${authURL}/oauth2/authorize?${query}`, {
+		headers: issuer.headers,
+	});
+	assert.equal(response.status, 302);
+	const location = new URL(response.headers.get("location"), baseURL);
+	const token = (params) =>
+		issuer.fetch(`${authURL}/oauth2/token`, {
+			method: "POST",
+			body: new URLSearchParams({
+				client_id: wallet.client_id,
+				...(wallet.client_secret && { client_secret: wallet.client_secret }),
+				resource: authURL,
+				...params,
+			}),
+		});
+	return { location, verifier, token };
+}
+
 const packedReview = {
 	async "scope consent shows its default disclosures after claim-specific consent"() {
 		for (const skipConsent of [false, true]) {
@@ -1532,63 +1579,141 @@ const packedReview = {
 			400,
 		);
 	},
-	async "HAIP requires PAR and authenticated wallets"() {
-		const setup = (required) =>
-			createIssuer(
-				credentialScopes,
-				{},
-				{},
-				[haip()],
-				{
-					rateLimit: { enabled: false },
-				},
-				{ pushedAuthorizationRequests: { enabled: true, required } },
-			);
+	async "HAIP permits public DCR and ordinary bearer authorization and refresh with optional PAR"() {
 		await assert.rejects(
-			() => setup(false),
+			() =>
+				haipReviewIssuer({ pushedAuthorizationRequests: { enabled: false } }),
 			/requires pushed authorization requests/,
 		);
-		const issuer = await setup(true);
-		await assert.rejects(
-			() => reviewWallet(issuer),
-			(error) => error?.body?.error === "invalid_client_metadata",
+		const issuer = await haipReviewIssuer();
+		const metadata = await issuer.auth.api.getOAuthServerConfig();
+		assert.equal(
+			metadata.pushed_authorization_request_endpoint,
+			`${authURL}/oauth2/par`,
 		);
+		assert.notEqual(metadata.require_pushed_authorization_requests, true);
+		const registration = (grant_types) =>
+			issuer.fetch(`${authURL}/oauth2/register`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					redirect_uris: [redirectUri],
+					response_types: ["code"],
+					token_endpoint_auth_method: "none",
+					grant_types,
+					scope: "openid offline_access",
+				}),
+			});
+		const registered = await registration([
+			"authorization_code",
+			"refresh_token",
+		]);
+		assert.equal(registered.status, 201, await registered.clone().text());
+		const publicClient = await registered.json();
+		assert.equal(publicClient.token_endpoint_auth_method, "none");
+		const refused = await registration([
+			"authorization_code",
+			PRE_AUTH_GRANT_TYPE,
+		]);
+		assert.equal(refused.status, 400);
+		assert.equal((await refused.json()).error, "invalid_client_metadata");
+
+		const confidential = await reviewWallet(issuer, {
+			token_endpoint_auth_method: "client_secret_post",
+		});
+		for (const client of [publicClient, confidential]) {
+			const { location, verifier, token } = await directHaipReview(
+				issuer,
+				client,
+			);
+			const authorized =
+				location.pathname === "/consent"
+					? await consentReview(issuer, location)
+					: location;
+			const code = authorized.searchParams.get("code");
+			assert.ok(code, authorized.href);
+			const response = await token({
+				grant_type: "authorization_code",
+				code_verifier: verifier,
+				redirect_uri: redirectUri,
+				code,
+			});
+			assert.equal(response.status, 200);
+			const initial = await response.json();
+			assert.equal(initial.token_type, "Bearer");
+			assert.equal(typeof initial.refresh_token, "string");
+			const next = await token({
+				grant_type: "refresh_token",
+				refresh_token: initial.refresh_token,
+			});
+			assert.equal(next.status, 200);
+			const refreshed = await next.json();
+			assert.equal(refreshed.token_type, "Bearer");
+			assert.notEqual(refreshed.refresh_token, initial.refresh_token);
+		}
+	},
+	async "HAIP confines PAR and client authentication to credential requests"() {
+		const issuer = await haipReviewIssuer();
+		const publicClient = await reviewWallet(issuer);
+		const credentialRequests = [
+			{
+				authorization_details: JSON.stringify([
+					{
+						type: "openid_credential",
+						credential_configuration_id: classical.id,
+					},
+				]),
+				resource: null,
+			},
+			{ scope: "openid profile", resource: null },
+			{ resource: credentialURL },
+		];
+		for (const parameters of credentialRequests) {
+			const { location } = await directHaipReview(
+				issuer,
+				publicClient,
+				parameters,
+			);
+			assert.equal(location.origin + location.pathname, redirectUri);
+			assert.equal(location.searchParams.get("state"), "haip-review");
+			assert.equal(location.searchParams.get("error"), "invalid_client");
+		}
+		const ordinaryPar = await pushReview(issuer, publicClient, {
+			details: null,
+			scope: "openid offline_access",
+			resources: [authURL],
+		});
+		assert.equal(ordinaryPar.par.status, 201);
+		const walletPar = await pushReview(issuer, publicClient, {
+			details: null,
+			scope: "openid",
+			resources: [credentialURL, authURL],
+		});
+		assert.equal(walletPar.par.status, 400);
+		assert.equal((await walletPar.par.json()).error, "invalid_client");
+
 		const confidential = await reviewWallet(issuer, {
 			token_endpoint_auth_method: "client_secret_basic",
 		});
-		const query = new URLSearchParams({
-			client_id: confidential.client_id,
-			redirect_uri: redirectUri,
-			response_type: "code",
+		const { location } = await directHaipReview(issuer, confidential, {
 			scope: "openid profile",
 			resource: credentialURL,
-			code_challenge: createHash("sha256")
-				.update("x".repeat(48))
-				.digest("base64url"),
-			code_challenge_method: "S256",
 		});
-		const direct = await issuer.fetch(`${authURL}/oauth2/authorize?${query}`, {
-			headers: issuer.headers,
-		});
-		assert.equal(direct.status, 302);
-		assert.equal(
-			new URL(direct.headers.get("location"), baseURL).searchParams.get(
-				"error",
-			),
-			"invalid_request",
+		assert.equal(location.searchParams.get("error"), "invalid_request");
+		assert.match(
+			location.searchParams.get("error_description"),
+			/pushed authorization request/,
 		);
-		const { adapter } = await issuer.auth.$context;
-		await adapter.updateMany({
-			model: "oauthClient",
-			where: [{ field: "clientId", value: confidential.client_id }],
-			update: { tokenEndpointAuthMethod: "none", clientSecret: null },
-		});
-		const par = await issuer.fetch(`${authURL}/oauth2/par`, {
-			method: "POST",
-			body: query,
-		});
-		assert.equal(par.status, 400);
-		assert.equal((await par.json()).error, "invalid_client");
+
+		for (const resource of [credentialURL, authURL]) {
+			const pushed = await pushReview(issuer, confidential, {
+				details: null,
+				resources: [authURL, credentialURL],
+			});
+			const refused = await redeemReview(issuer, pushed, { resource });
+			assert.equal(refused.status, 400);
+			assert.equal((await refused.json()).error, "invalid_dpop_proof");
+		}
 	},
 	async "silent credential authorization redirects through the provider"() {
 		const issuer = await reviewIssuer();

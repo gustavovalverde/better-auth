@@ -43,6 +43,8 @@ declare module "@better-auth/core" {
 	}
 }
 
+export { isCredentialAuthorizationRequest } from "./authorization-details";
+export { isCredentialAuthorizationGrant } from "./authorization-grant";
 export { credentialIssuanceContext } from "./constants";
 export { PRE_AUTH_GRANT_TYPE } from "./grant-handler";
 export { schema } from "./schema";

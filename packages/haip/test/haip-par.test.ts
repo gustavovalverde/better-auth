@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
 	AUTH_BASE_URL,
+	CREDENTIAL_URL,
 	createHaipServer,
 	PRE_AUTH,
 	sha256,
@@ -70,6 +71,7 @@ describe("haip - pushed authorization requests", async () => {
 			PAR_URL,
 			authorizationParams(client.client_id, {
 				redirect_uri: "https://wallet.example/cb",
+				resource: CREDENTIAL_URL,
 			}),
 		);
 		expect(par.status).toBe(400);
@@ -86,7 +88,9 @@ describe("haip - pushed authorization requests", async () => {
 
 	it("refuses direct authorization without PAR", async () => {
 		const { headers, client } = await createConfidentialClient();
-		const query = new URLSearchParams(authorizationParams(client.client_id));
+		const query = new URLSearchParams(
+			authorizationParams(client.client_id, { resource: CREDENTIAL_URL }),
+		);
 		const response = await server.customFetchImpl(
 			`${AUTH_BASE_URL}/oauth2/authorize?${query}`,
 			{ headers, redirect: "manual" },
