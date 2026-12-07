@@ -6,7 +6,6 @@ import type {
 } from "@better-auth/oauth-provider";
 import { createHash } from "@better-auth/utils/hash";
 import { createHMAC } from "@better-auth/utils/hmac";
-import { createAuthMiddleware } from "better-auth/api";
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import type { ApprovedConfiguration } from "./authorization-details";
 import {
@@ -92,12 +91,21 @@ export function credentialAuthorizationGrantExtension(
 ): Pick<OAuthProviderExtension, "beforeAuthorization" | "beforeTokenIssuance"> {
 	return {
 		async beforeAuthorization({ ctx, query, client, session }) {
+			const prompts = parseScopes(query.prompt);
+			const freshSession =
+				session !== null &&
+				!prompts.includes("login") &&
+				!prompts.includes("create") &&
+				(query.max_age === undefined ||
+					(query.max_age > 0 &&
+						Date.now() - new Date(session.session.createdAt).getTime() <=
+							query.max_age * 1000));
 			await requireCredentialConsent(
 				ctx,
 				options,
 				query,
 				client.clientId,
-				!!session,
+				freshSession,
 			);
 		},
 		async beforeTokenIssuance({
@@ -184,55 +192,48 @@ export function credentialDetails(
 	);
 }
 
-export function finishCredentialAuthorization(options: Oidc4vciOptions) {
-	return createAuthMiddleware(async (ctx) => {
-		const response: unknown = ctx.context.returned;
-		if (
-			!response ||
-			typeof response !== "object" ||
-			!("access_token" in response) ||
-			typeof response.access_token !== "string"
-		)
-			return;
-		const selection = await codeSelection.get();
-		if (!selection) return;
-		const { grantId, configurations, credentialAudience } = selection;
-		const data: GrantSelection = {
-			grantKey: await grantKey(grantId),
-			ownerHash: await hmac.sign(ctx.context.secret, ownership(selection)),
-			configurations: await symmetricEncrypt({
-				key: ctx.context.secret,
-				data: JSON.stringify(configurations),
-			}),
-		};
-		await withCredentialTransaction(ctx, async (adapter) => {
-			const { now } = await readCredentialClock(options, adapter);
-			await adapter.create({
-				model: GRANT_SELECTION_MODEL,
-				data: { ...data, createdAt: new Date(now) },
-			});
-			if (options.grantSelectionRetentionSeconds !== undefined)
-				await adapter.deleteMany({
-					model: GRANT_SELECTION_MODEL,
-					where: [
-						{
-							field: "createdAt",
-							operator: "lte",
-							value: new Date(
-								now - options.grantSelectionRetentionSeconds * 1000,
-							),
-						},
-					],
-				});
+export async function finishCredentialAuthorization(
+	ctx: GenericEndpointContext,
+	options: Oidc4vciOptions,
+	response: Record<string, unknown>,
+) {
+	const selection = await codeSelection.get();
+	if (!selection) return;
+	const { grantId, configurations, credentialAudience } = selection;
+	const data: GrantSelection = {
+		grantKey: await grantKey(grantId),
+		ownerHash: await hmac.sign(ctx.context.secret, ownership(selection)),
+		configurations: await symmetricEncrypt({
+			key: ctx.context.secret,
+			data: JSON.stringify(configurations),
+		}),
+	};
+	await withCredentialTransaction(ctx, async (adapter) => {
+		const { now } = await readCredentialClock(options, adapter);
+		await adapter.create({
+			model: GRANT_SELECTION_MODEL,
+			data: { ...data, createdAt: new Date(now) },
 		});
-		if (!credentialAudience) return;
-		const details = credentialDetails(
+		if (options.grantSelectionRetentionSeconds !== undefined)
+			await adapter.deleteMany({
+				model: GRANT_SELECTION_MODEL,
+				where: [
+					{
+						field: "createdAt",
+						operator: "lte",
+						value: new Date(
+							now - options.grantSelectionRetentionSeconds * 1000,
+						),
+					},
+				],
+			});
+	});
+	if (credentialAudience) {
+		return credentialDetails(
 			ctx,
 			options,
 			configurations,
-			parseScopes(Reflect.get(response, "scope")),
+			parseScopes(response.scope),
 		);
-		if (details.length)
-			return ctx.json({ ...response, authorization_details: details });
-	});
+	}
 }

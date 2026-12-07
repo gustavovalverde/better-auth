@@ -5,15 +5,8 @@ export type Awaitable<T> = T | Promise<T>;
 
 export type HaipOptions = {
 	/**
-	 * Require DPoP-bound access tokens at the oidc4vci credential endpoints.
-	 * Applied to the oidc4vci plugin unless it configures `dpop` itself.
-	 *
-	 * @default true
-	 */
-	requireDpop?: boolean;
-	/**
 	 * JWS algorithms accepted for DPoP proofs at the oidc4vci credential
-	 * endpoints. Applied the same way as `requireDpop`.
+	 * endpoints when the issuer has not set its own signing algorithms.
 	 *
 	 * @default ["ES256"]
 	 */

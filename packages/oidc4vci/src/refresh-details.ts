@@ -1,9 +1,11 @@
+import type { GenericEndpointContext } from "@better-auth/core";
 import type { OAuthProviderExtension } from "@better-auth/oauth-provider";
 import { APIError, createAuthMiddleware, isAPIError } from "better-auth/api";
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import { invalidDetails } from "./authorization-details";
 import {
 	credentialDetails,
+	finishCredentialAuthorization,
 	includesCredentialAudience,
 	readGrantSelection,
 } from "./authorization-grant";
@@ -50,59 +52,63 @@ export function credentialRefreshResponseFields(
 	};
 }
 
-export const finishCredentialRefresh = createAuthMiddleware(async (ctx) => {
-	const returned: unknown = ctx.context.returned;
-	if (isAPIError(returned)) {
-		if (returned.body && Object.hasOwn(returned.body, CARRIER)) {
-			const { [CARRIER]: _carrier, ...body } = returned.body;
-			returned.body = body;
-		}
-		return;
-	}
-	const rawResponse = returned instanceof Response ? returned : undefined;
-	const response: unknown = rawResponse
-		? await rawResponse
-				.clone()
-				.json()
-				.catch(() => undefined)
-		: returned;
+function unexpectedTokenResponse(): never {
+	throw new APIError("INTERNAL_SERVER_ERROR", {
+		error: "server_error",
+		error_description: "could not process the token response",
+	});
+}
+
+async function normalizeTokenResponse(returned: unknown) {
+	const response = returned instanceof Response ? returned : undefined;
 	if (
-		!response ||
-		typeof response !== "object" ||
-		!Object.hasOwn(response, CARRIER)
+		response &&
+		!/^application\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i.test(
+			response.headers.get("content-type") ?? "",
+		)
 	)
-		return;
-	const { [CARRIER]: carrier, ...publicResponse } = response as Record<
-		string,
-		unknown
-	>;
-	if (rawResponse) {
-		const headers = new Headers(rawResponse.headers);
-		headers.delete("content-length");
-		ctx.context.returned = new Response(JSON.stringify(publicResponse), {
-			status: rawResponse.status,
-			headers,
+		return unexpectedTokenResponse();
+
+	let body: unknown = returned;
+	try {
+		if (response) body = await response.json();
+		else if (typeof returned === "string") body = JSON.parse(returned);
+	} catch {
+		return unexpectedTokenResponse();
+	}
+	if (
+		!body ||
+		typeof body !== "object" ||
+		![Object.prototype, null].includes(Object.getPrototypeOf(body))
+	)
+		return unexpectedTokenResponse();
+	return { body: body as Record<string, unknown>, response };
+}
+
+function separateCarrier(body: Record<string, unknown>) {
+	const { [CARRIER]: carrier, ...publicBody } = body;
+	try {
+		JSON.stringify(publicBody, (key, value: unknown) => {
+			if (key === CARRIER) throw new Error();
+			return value;
 		});
-		return;
+	} catch {
+		return unexpectedTokenResponse();
 	}
-	ctx.context.returned = publicResponse;
-	if (
-		ctx.body?.grant_type !== "refresh_token" ||
-		typeof publicResponse.access_token !== "string"
-	)
-		return;
-	if (ctx.body.authorization_details !== undefined)
-		invalidDetails(
-			"refresh uses the credential selection approved at code redemption",
-		);
+	return { carrier, publicBody };
+}
+
+async function readRefreshDetails(
+	ctx: GenericEndpointContext,
+	accessToken: string,
+	carrier: unknown,
+) {
 	try {
 		if (typeof carrier !== "string") throw new Error();
 		const data: unknown = JSON.parse(
 			await symmetricDecrypt({ key: ctx.context.secret, data: carrier }),
 		);
-		const payload = await getProviderApi(ctx).validateAccessToken(
-			publicResponse.access_token,
-		);
+		const payload = await getProviderApi(ctx).validateAccessToken(accessToken);
 		if (
 			!data ||
 			typeof data !== "object" ||
@@ -113,10 +119,7 @@ export const finishCredentialRefresh = createAuthMiddleware(async (ctx) => {
 			!Array.isArray(data.details)
 		)
 			throw new Error();
-		return ctx.json({
-			...publicResponse,
-			...(data.details.length && { authorization_details: data.details }),
-		});
+		return data.details;
 	} catch {
 		throw new APIError("BAD_REQUEST", {
 			error: "invalid_grant",
@@ -124,4 +127,49 @@ export const finishCredentialRefresh = createAuthMiddleware(async (ctx) => {
 				"could not verify refreshed credential authorization details",
 		});
 	}
-});
+}
+
+export function finishCredentialTokenResponse(options: Oidc4vciOptions) {
+	return createAuthMiddleware(async (ctx) => {
+		const returned: unknown = ctx.context.returned;
+		if (isAPIError(returned)) {
+			if (returned.body)
+				returned.body = separateCarrier(returned.body).publicBody;
+			return;
+		}
+
+		const refreshing = ctx.body?.grant_type === "refresh_token";
+		if (refreshing && ctx.body.authorization_details !== undefined)
+			invalidDetails(
+				"refresh uses the credential selection approved at code redemption",
+			);
+
+		const { body, response } = await normalizeTokenResponse(returned);
+		const { carrier, publicBody } = separateCarrier(body);
+		const hasCarrier = Object.hasOwn(body, CARRIER);
+		if ((!response || response.ok) && !("error" in publicBody)) {
+			const accessToken = publicBody.access_token;
+			if (hasCarrier && typeof accessToken !== "string")
+				unexpectedTokenResponse();
+			if (typeof accessToken === "string") {
+				const details = refreshing
+					? hasCarrier && (await readRefreshDetails(ctx, accessToken, carrier))
+					: await finishCredentialAuthorization(ctx, options, publicBody);
+				if (details && details.length)
+					publicBody.authorization_details = details;
+			}
+		}
+
+		if (response) {
+			const headers = new Headers(response.headers);
+			headers.delete("content-length");
+			ctx.context.returned = new Response(JSON.stringify(publicBody), {
+				status: response.status,
+				statusText: response.statusText,
+				headers,
+			});
+		} else {
+			ctx.context.returned = publicBody;
+		}
+	});
+}

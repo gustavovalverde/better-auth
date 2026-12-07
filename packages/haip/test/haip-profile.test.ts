@@ -1,5 +1,7 @@
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { oidc4vci } from "@better-auth/oidc4vci";
+import { betterAuth } from "better-auth";
+import { getMigrations } from "better-auth/db/migration";
 import { jwt } from "better-auth/plugins/jwt";
 import { getTestInstance } from "better-auth/test";
 import { decodeJwt, importX509, jwtVerify } from "jose";
@@ -9,6 +11,7 @@ import { certificatePublicJwk } from "../src/x5c";
 import {
 	AUTH_BASE_URL,
 	CONFIG_ID,
+	CREDENTIAL_URL,
 	createDpopKey,
 	createDpopProof,
 	createHaipServer,
@@ -181,6 +184,61 @@ describe("haip - profile", async () => {
 		expect(statusHeader.x5c).toEqual([leafCert, caCert]);
 		expect(statusHeader.kid).toBe("issuer-certificate");
 	});
+});
+
+it("requires DPoP for an existing bearer approval with custom issuer algorithms", async () => {
+	const issuer = await createHaipServer({
+		haip: false,
+		oidc4vci: { dpop: { signingAlgorithms: ["ES256"] } },
+	});
+	const { headers } = await issuer.signInWithTestUser();
+	const client = await issuer.createClient(headers);
+	const code = await issuer.createOffer(headers, client.client_id);
+	const tokens = await issuer.postForm(TOKEN_URL, {
+		grant_type: PRE_AUTH,
+		"pre-authorized_code": code,
+		client_id: client.client_id,
+		client_secret: client.client_secret!,
+	});
+	expect(tokens.status).toBe(200);
+	const { access_token } = await tokens.json();
+	expect(decodeJwt(access_token)).not.toHaveProperty("cnf");
+	const { proofJwt } = await createJwtProof(await issuer.nonce());
+
+	const context = await issuer.auth.$context;
+	const provider = oauthProvider({
+		...context.getPlugin("oauth-provider")!.options,
+		extensions: [],
+	});
+	const profiledIssuer = betterAuth({
+		...context.options,
+		plugins: [
+			...(context.options.plugins ?? []).map((plugin) =>
+				plugin.id === provider.id ? provider : plugin,
+			),
+			haip(),
+		],
+	});
+	await (await getMigrations(profiledIssuer.options)).runMigrations();
+	const refused = await profiledIssuer.handler(
+		new Request(CREDENTIAL_URL, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${access_token}`,
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({
+				credential_configuration_id: CONFIG_ID,
+				proofs: { jwt: [proofJwt] },
+			}),
+		}),
+	);
+	expect(refused.status).toBe(401);
+	expect(await refused.json()).toMatchObject({
+		error: "invalid_token",
+		error_description: "DPoP-bound access token required",
+	});
+	expect(refused.headers.get("www-authenticate")).toContain('algs="ES256"');
 });
 
 describe("haip - DPoP algorithms at the credential endpoint", async () => {

@@ -38,6 +38,7 @@ export type TestAuth = {
 	api: Record<
 		| "adminCreateOAuthClient"
 		| "adminUpdateOAuthClient"
+		| "adminUpdateOAuthResource"
 		| "deleteOAuthConsent"
 		| "getOAuthConsents"
 		| "requestPasswordReset"

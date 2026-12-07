@@ -60,7 +60,7 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 		{
 			method: "POST",
 			requireRequest: true,
-			body: z.record(z.string(), z.unknown()),
+			body: z.unknown(),
 			metadata: { noStore: true },
 		},
 		async (ctx) => {
@@ -73,7 +73,14 @@ export function createDeferredCredentialEndpoint(options: Oidc4vciOptions) {
 					options,
 					resolveDeferredEndpoint(ctx, options),
 				);
-			const requestBody = ctx.body;
+			const parsed = z.record(z.string(), z.unknown()).safeParse(ctx.body);
+			if (!parsed.success) {
+				throwOidc4vciCredentialError(
+					"invalid_credential_request",
+					"request body must be an object",
+				);
+			}
+			const requestBody = parsed.data;
 			try {
 				await getOpenid4vciIssuer().parseDeferredCredentialRequest({
 					deferredCredentialRequest: requestBody,

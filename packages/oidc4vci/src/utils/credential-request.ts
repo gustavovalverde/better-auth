@@ -65,7 +65,6 @@ export async function authorizeCredentialGrant(
 		ctx.headers?.get("authorization"),
 	);
 	const scheme = authorization?.scheme === "DPoP" ? "DPoP" : "Bearer";
-	// The provider reserves jti and only exposes it on a verified access JWT.
 	const invalidToken = () =>
 		throwAccessTokenError({
 			scheme,
@@ -74,10 +73,9 @@ export async function authorizeCredentialGrant(
 			errorDescription:
 				"credential issuance requires a revocable JWT access token",
 		});
-	if (!authorization || typeof tokenPayload.jti !== "string")
-		return invalidToken();
+	if (!authorization) return invalidToken();
 	const grantId = tokenPayload.grant_id;
-	if (typeof grantId === "string" && clientId) {
+	if (typeof grantId === "string" && grantId && clientId) {
 		const selection = await withCredentialStorage(() =>
 			readGrantSelection(ctx, { grantId, userId, clientId }),
 		);

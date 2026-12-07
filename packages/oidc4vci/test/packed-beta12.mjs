@@ -679,7 +679,7 @@ async function consentReview(issuer, location) {
 	assert.equal(response.status, 200, await response.clone().text());
 	return new URL((await response.json()).url, baseURL);
 }
-async function redeemReview(issuer, pushed, params = {}) {
+async function redeemReview(issuer, pushed, params = {}, headers) {
 	assert.equal(pushed.par.status, 201, await pushed.par.clone().text());
 	const location =
 		pushed.location.pathname === "/consent"
@@ -687,13 +687,16 @@ async function redeemReview(issuer, pushed, params = {}) {
 			: pushed.location;
 	const code = location.searchParams.get("code");
 	assert.ok(code, location.href);
-	return pushed.token({
-		grant_type: "authorization_code",
-		code_verifier: pushed.verifier,
-		redirect_uri: redirectUri,
-		code,
-		...params,
-	});
+	return pushed.token(
+		{
+			grant_type: "authorization_code",
+			code_verifier: pushed.verifier,
+			redirect_uri: redirectUri,
+			code,
+			...params,
+		},
+		headers,
+	);
 }
 
 const packedReview = {
@@ -1074,6 +1077,150 @@ const packedReview = {
 			/^DPoP .*insufficient_scope/,
 		);
 	},
+	async "wrapped JSON token responses preserve credential rights on redemption and refresh"() {
+		const issuer = await createIssuer(
+			credentialScopes,
+			{},
+			{ authorizationServers: [authURL] },
+			[],
+			{
+				rateLimit: { enabled: false },
+				hooks: {
+					after: createAuthMiddleware((ctx) => {
+						if (ctx.path !== "/oauth2/token") return;
+						const mode = ctx.headers?.get("x-test-wrap");
+						const body = ctx.context.returned;
+						if (mode === "response")
+							return Response.json(body, {
+								headers: { "x-test-wrapped": "yes", "content-length": "1" },
+							});
+						if (mode === "string") return JSON.stringify(body);
+					}),
+				},
+			},
+		);
+		for (const [index, mode] of ["response", "string"].entries()) {
+			const wallet = await reviewWallet(issuer);
+			const pushed = await pushReview(issuer, wallet);
+			const wrap = { "x-test-wrap": mode };
+			const initial = await redeemReview(issuer, pushed, {}, wrap);
+			assert.equal(initial.status, 200);
+			const original = await initial.json();
+			assert.equal(await countGrants(issuer), index + 1);
+			assert.ok(original.authorization_details?.[0]?.credential_identifiers[0]);
+			const refresh = await pushed.token(
+				{ grant_type: "refresh_token", refresh_token: original.refresh_token },
+				wrap,
+			);
+			assert.equal(refresh.status, 200);
+			assert.match(refresh.headers.get("content-type"), /^application\/json/);
+			if (mode === "response") {
+				assert.equal(refresh.headers.get("x-test-wrapped"), "yes");
+				assert.equal(refresh.headers.has("content-length"), false);
+			}
+			const raw = await refresh.text();
+			assert.equal(raw.includes(CARRIER), false);
+			const renewed = JSON.parse(raw);
+			assert.deepEqual(
+				renewed.authorization_details,
+				original.authorization_details,
+			);
+			const issued = await requestCredential(
+				issuer,
+				{
+					credential_identifier:
+						renewed.authorization_details[0].credential_identifiers[0],
+				},
+				false,
+				renewed.access_token,
+			);
+			assert.equal(issued.status, 200, await issued.clone().text());
+		}
+	},
+	async "unsafe token response shapes fail closed without leaking the carrier"() {
+		const issuer = await createIssuer(
+			credentialScopes,
+			{},
+			{ authorizationServers: [authURL] },
+			[],
+			{
+				rateLimit: { enabled: false },
+				hooks: {
+					after: createAuthMiddleware((ctx) => {
+						const mode = ctx.headers?.get("x-test-wrap");
+						if (!mode) return;
+						const body = ctx.context.returned;
+						assert.equal(typeof body[CARRIER], "string");
+						if (mode === "non-json") return new Response(JSON.stringify(body));
+						if (mode === "broken") return `${JSON.stringify(body)}!`;
+						if (mode === "nested") return { wrapped: body };
+						if (mode === "incomplete") return { [CARRIER]: body[CARRIER] };
+						if (mode === "error") {
+							return Response.json(
+								{ error: "invalid_grant", [CARRIER]: body[CARRIER] },
+								{ status: 400 },
+							);
+						}
+						return [body];
+					}),
+				},
+			},
+		);
+		for (const mode of [
+			"non-json",
+			"broken",
+			"array",
+			"nested",
+			"incomplete",
+			"error",
+		]) {
+			const wallet = await reviewWallet(issuer);
+			const pushed = await pushReview(issuer, wallet);
+			const initial = await redeemReview(issuer, pushed);
+			assert.equal(initial.status, 200);
+			const { refresh_token } = await initial.json();
+			const refresh = await pushed.token(
+				{ grant_type: "refresh_token", refresh_token },
+				{ "x-test-wrap": mode },
+			);
+			const raw = await refresh.text();
+			assert.equal(raw.includes(CARRIER), false, mode);
+			assert.equal(refresh.status, mode === "error" ? 400 : 500, mode);
+			assert.equal(
+				JSON.parse(raw).error,
+				mode === "error" ? "invalid_grant" : "server_error",
+			);
+		}
+	},
+	async "cached refresh for another resource rejects authorization_details"() {
+		const issuer = await reviewIssuer({ refreshTokenReuseInterval: 30 });
+		const wallet = await reviewWallet(issuer);
+		const pushed = await pushReview(issuer, wallet, {
+			resources: [credentialURL, authURL],
+		});
+		const initial = await redeemReview(issuer, pushed);
+		assert.equal(initial.status, 200);
+		const { refresh_token } = await initial.json();
+		const rotation = {
+			grant_type: "refresh_token",
+			refresh_token,
+			resource: authURL,
+		};
+		const normal = await pushed.token(rotation);
+		assert.equal(normal.status, 200, await normal.clone().text());
+		const original = await normal.json();
+		assert.equal(original.authorization_details, undefined);
+		assert.equal(
+			(await (await pushed.token(rotation)).json()).access_token,
+			original.access_token,
+		);
+		const refused = await pushed.token({
+			...rotation,
+			authorization_details: JSON.stringify([reviewDetail(["name"])]),
+		});
+		assert.equal(refused.status, 400);
+		assert.equal((await refused.json()).error, "invalid_authorization_details");
+	},
 	async "provider refresh revocation makes the approval inert"() {
 		const events = [];
 		const issuer = await reviewIssuer({
@@ -1191,12 +1338,15 @@ const packedReview = {
 		}
 	},
 	async "an opaque resource policy is refused at the credential endpoint"() {
-		const issuer = await reviewIssuer({
-			resources: [
-				authURL,
-				{ identifier: credentialURL, accessTokenFormat: "opaque" },
-			],
-		});
+		const issuer = await reviewIssuer(
+			{
+				resources: [
+					authURL,
+					{ identifier: credentialURL, accessTokenFormat: "opaque" },
+				],
+			},
+			{ deferredIssuance: { shouldDefer: () => true } },
+		);
 		const wallet = await reviewWallet(issuer);
 		const response = await redeemReview(
 			issuer,
@@ -1205,17 +1355,24 @@ const packedReview = {
 		assert.equal(response.status, 200);
 		const { access_token } = await response.json();
 		assert.equal(access_token.includes("."), false);
-		const refused = await requestCredential(
-			issuer,
-			classical.id,
-			false,
-			access_token,
-		);
-		assert.equal(refused.status, 401);
-		assert.match(
-			(await refused.json()).error_description,
-			/revocable JWT access token/,
-		);
+		for (const [suffix, body] of [
+			["", { format: "malformed" }],
+			["", []],
+			["/deferred", { transaction_id: "unknown-transaction" }],
+		]) {
+			const refused = await issuer.fetch(`${credentialURL}${suffix}`, {
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${access_token}`,
+					"content-type": "application/json",
+				},
+				body: JSON.stringify(body),
+			});
+			assert.equal(refused.status, 401, await refused.clone().text());
+			const error = await refused.json();
+			assert.equal(error.error, "invalid_token");
+			assert.match(error.error_description, /revocable JWT access token/);
+		}
 	},
 	async "beta.12 consent deletion leaves a non-refreshable authorization-code JWT active"() {
 		const issuer = await reviewIssuer();
@@ -1340,6 +1497,24 @@ const packedReview = {
 			);
 			assert.ok(location.searchParams.get("iss"));
 		}
+		params.set("max_age", "10");
+		mock.timers.enable({ apis: ["Date"], now: Date.now() + 90_000 });
+		try {
+			const response = await issuer.fetch(
+				`${authURL}/oauth2/authorize?${params}`,
+				{
+					headers: issuer.headers,
+				},
+			);
+			assert.equal(response.status, 302);
+			const location = new URL(response.headers.get("location"), baseURL);
+			assert.equal(location.origin + location.pathname, redirectUri);
+			assert.equal(location.searchParams.get("state"), "silent-test");
+			assert.equal(location.searchParams.get("error"), "login_required");
+		} finally {
+			mock.timers.reset();
+		}
+		params.delete("max_age");
 		params.set("redirect_uri", "https://unregistered.example");
 		const bad = await issuer.fetch(`${authURL}/oauth2/authorize?${params}`, {
 			headers: issuer.headers,

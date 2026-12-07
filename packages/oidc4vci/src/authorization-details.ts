@@ -375,7 +375,7 @@ export async function requireCredentialConsent(
 	options: Oidc4vciOptions,
 	query: object,
 	clientId: string,
-	signedIn: boolean,
+	freshSession: boolean,
 ) {
 	const selected = await readAuthorizationDetails(
 		ctx,
@@ -395,8 +395,10 @@ export async function requireCredentialConsent(
 			(await acceptedSelection.get()) !== selected.signature)
 	) {
 		throw new APIError("BAD_REQUEST", {
-			error: signedIn ? "consent_required" : "login_required",
-			error_description: "credential authorization requires fresh consent",
+			error: freshSession ? "consent_required" : "login_required",
+			error_description: freshSession
+				? "credential authorization requires fresh consent"
+				: "authentication required",
 		});
 	}
 }

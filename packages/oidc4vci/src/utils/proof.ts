@@ -103,6 +103,24 @@ export async function requireCredentialAccessToken(
 		});
 	}
 
+	// Pre-authorized approvals bind the exact JWT in authorizeCredentialGrant.
+	const preAuthorized =
+		typeof tokenPayload.credential_configuration_id === "string" &&
+		Array.isArray(tokenPayload.authorization_details);
+	if (
+		typeof tokenPayload.jti !== "string" ||
+		(!(typeof tokenPayload.grant_id === "string" && tokenPayload.grant_id) &&
+			!preAuthorized)
+	) {
+		throwAccessTokenError({
+			scheme: dpopBound ? "DPoP" : "Bearer",
+			status: "UNAUTHORIZED",
+			error: "invalid_token",
+			errorDescription:
+				"credential issuance requires a revocable JWT access token",
+		});
+	}
+
 	if (options.accessTokenValidator && ctx.request) {
 		await options.accessTokenValidator({
 			request: ctx.request,

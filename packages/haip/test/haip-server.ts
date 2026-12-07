@@ -102,7 +102,7 @@ export async function createJwtProof(nonce: string) {
 }
 
 export async function createHaipServer(input?: {
-	haip?: HaipOptions;
+	haip?: HaipOptions | false;
 	dpop?: OAuthOptions["dpop"];
 	jwt?: JwtOptions;
 	oidc4vci?: Partial<Oidc4vciOptions>;
@@ -139,7 +139,7 @@ export async function createHaipServer(input?: {
 				statusListFetch: async (uri) => (await fetcher!(uri)).text(),
 				...input?.oidc4vp,
 			}),
-			haip(input?.haip),
+			...(input?.haip === false ? [] : [haip(input?.haip)]),
 		],
 	} satisfies BetterAuthOptions;
 

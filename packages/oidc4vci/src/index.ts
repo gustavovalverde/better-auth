@@ -4,10 +4,7 @@ import {
 	adaptCredentialAuthorizationRequest,
 	recordCredentialConsent,
 } from "./authorization-details";
-import {
-	credentialAuthorizationGrantExtension,
-	finishCredentialAuthorization,
-} from "./authorization-grant";
+import { credentialAuthorizationGrantExtension } from "./authorization-grant";
 import { MAX_STATUS_LIST_SIZE, PROTECTED_CREDENTIAL_CLAIMS } from "./constants";
 import { createCredentialEndpoint } from "./endpoints/credential";
 import { createDeferredCredentialEndpoint } from "./endpoints/deferred";
@@ -31,7 +28,7 @@ import {
 } from "./quota";
 import {
 	credentialRefreshResponseFields,
-	finishCredentialRefresh,
+	finishCredentialTokenResponse,
 } from "./refresh-details";
 import { schema } from "./schema";
 import type { Oidc4vciOptions } from "./types";
@@ -170,11 +167,7 @@ export function oidc4vci(options: Oidc4vciOptions) {
 			after: [
 				{
 					matcher: ({ path }) => path === "/oauth2/token",
-					handler: finishCredentialRefresh,
-				},
-				{
-					matcher: ({ path }) => path === "/oauth2/token",
-					handler: finishCredentialAuthorization(options),
+					handler: finishCredentialTokenResponse(options),
 				},
 			],
 		},

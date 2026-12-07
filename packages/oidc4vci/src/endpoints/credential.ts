@@ -220,7 +220,7 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 		{
 			method: "POST",
 			requireRequest: true,
-			body: z.record(z.string(), z.unknown()),
+			body: z.unknown(),
 			metadata: { noStore: true },
 		},
 		async (ctx) => {
@@ -230,7 +230,14 @@ export function createCredentialEndpoint(options: Oidc4vciOptions) {
 					options,
 					resolveCredentialEndpoint(ctx, options),
 				);
-			const requestBody = ctx.body;
+			const parsed = z.record(z.string(), z.unknown()).safeParse(ctx.body);
+			if (!parsed.success) {
+				throwOidc4vciCredentialError(
+					"invalid_credential_request",
+					"request body must be an object",
+				);
+			}
+			const requestBody = parsed.data;
 
 			if (requestBody.format !== undefined) {
 				throwOidc4vciCredentialError(

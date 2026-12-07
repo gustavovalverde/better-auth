@@ -124,19 +124,52 @@ type WalletDetail = {
 	credential_identifiers?: string[];
 };
 
+type WalletTransport = {
+	customFetchImpl: (url: string, init?: RequestInit) => Promise<Response>;
+};
+
+type WalletSelection = {
+	details?: WalletDetail[];
+	narrow?: WalletDetail[];
+	show: WalletDetail[];
+};
+
 async function authorizeWallet(
-	issuer: {
-		customFetchImpl: (url: string, init?: RequestInit) => Promise<Response>;
-	},
+	issuer: WalletTransport,
 	headers: Headers,
 	clientId: string,
 	scope = "openid profile",
-	resource = CREDENTIAL_URL,
-	selection?: {
-		details?: WalletDetail[];
-		narrow?: WalletDetail[];
-		show: WalletDetail[];
-	},
+	resource: string | string[] = CREDENTIAL_URL,
+	selection?: WalletSelection,
+	tokenResource = resource,
+) {
+	const response = await redeemWalletCode(
+		issuer,
+		headers,
+		clientId,
+		scope,
+		resource,
+		selection,
+		tokenResource,
+	);
+	expect(response.status, await response.clone().text()).toBe(200);
+	const tokens = await response.json();
+	expect(tokens.scope.split(" ")).toContain("profile");
+	return tokens as {
+		access_token: string;
+		refresh_token?: string;
+		authorization_details?: WalletDetail[];
+	};
+}
+
+async function redeemWalletCode(
+	issuer: WalletTransport,
+	headers: Headers,
+	clientId: string,
+	scope: string,
+	resource: string | string[],
+	selection?: WalletSelection,
+	tokenResource = resource,
 ) {
 	const verifier = randomBytes(48).toString("base64url");
 	const redirectUri = "https://wallet.example/cb";
@@ -145,11 +178,12 @@ async function authorizeWallet(
 		redirect_uri: redirectUri,
 		response_type: "code",
 		scope,
-		resource,
 		state: "wallet",
 		code_challenge: createHash("sha256").update(verifier).digest("base64url"),
 		code_challenge_method: "S256",
 	});
+	for (const audience of typeof resource === "string" ? [resource] : resource)
+		query.append("resource", audience);
 	if (selection?.details)
 		query.set("authorization_details", JSON.stringify(selection.details));
 	const authorization = await issuer.customFetchImpl(
@@ -186,32 +220,24 @@ async function authorizeWallet(
 	}
 	const code = location.searchParams.get("code");
 	expect(code).toBeTruthy();
-	const response = await issuer.customFetchImpl(
-		`${AUTH_BASE_URL}/oauth2/token`,
-		{
-			method: "POST",
-			headers: { "content-type": "application/x-www-form-urlencoded" },
-			body: new URLSearchParams({
-				grant_type: "authorization_code",
-				code: code!,
-				code_verifier: verifier,
-				client_id: clientId,
-				redirect_uri: redirectUri,
-				resource,
-				...(selection?.narrow && {
-					authorization_details: JSON.stringify(selection.narrow),
-				}),
-			}).toString(),
-		},
-	);
-	expect(response.status, await response.clone().text()).toBe(200);
-	const tokens = await response.json();
-	expect(tokens.scope.split(" ")).toContain("profile");
-	return tokens as {
-		access_token: string;
-		refresh_token?: string;
-		authorization_details?: WalletDetail[];
-	};
+	const body = new URLSearchParams({
+		grant_type: "authorization_code",
+		code: code!,
+		code_verifier: verifier,
+		client_id: clientId,
+		redirect_uri: redirectUri,
+		...(selection?.narrow && {
+			authorization_details: JSON.stringify(selection.narrow),
+		}),
+	});
+	for (const audience of typeof tokenResource === "string"
+		? [tokenResource]
+		: tokenResource)
+		body.append("resource", audience);
+	return issuer.customFetchImpl(`${AUTH_BASE_URL}/oauth2/token`, {
+		method: "POST",
+		body,
+	});
 }
 
 it.each([false, true])(
@@ -470,6 +496,164 @@ it("spends each authorization-code grant and configuration once", async () => {
 });
 
 for (const { name, enabled } of quotaDatabases) {
+	const profile = {
+		id: CONFIG_ID,
+		vct: "urn:example:profile",
+		scope: "profile",
+		sdJwt: { disclosures: ["name"] },
+	};
+	const nameDetail: WalletDetail = {
+		type: "openid_credential",
+		credential_configuration_id: CONFIG_ID,
+		locations: [BASE_URL],
+		claims: [{ path: ["name"] }],
+	};
+
+	async function createCodeIssuer(
+		customAccessTokenClaims?: NonNullable<
+			Parameters<typeof createIssuer>[0]
+		>["customAccessTokenClaims"],
+	) {
+		const {
+			databases: [database],
+			migrate,
+		} = await createQuotaDatabases(name);
+		return createIssuer({
+			database,
+			migrateDatabase: migrate,
+			customAccessTokenClaims,
+			oidc4vci: {
+				authorizationServers: [AUTH_BASE_URL],
+				credentialConfigurations: [profile],
+			},
+		});
+	}
+
+	it.runIf(enabled)(
+		`issues from both multi-resource audience orders on ${name}`,
+		async () => {
+			const issuer = await createCodeIssuer();
+			const { headers } = await issuer.signInWithTestUser();
+			const clientId = await issuer.createWalletClient(headers);
+			for (const resources of [
+				[AUTH_BASE_URL, CREDENTIAL_URL],
+				[CREDENTIAL_URL, AUTH_BASE_URL],
+			]) {
+				const token = await authorizeWallet(
+					issuer,
+					headers,
+					clientId,
+					"openid profile",
+					resources,
+				);
+				const audiences = decodeJwt(token.access_token).aud;
+				expect(
+					Array.isArray(audiences) && audiences.slice(0, resources.length),
+				).toEqual(resources);
+				expect((await issue(issuer, token.access_token)).status).toBe(200);
+			}
+		},
+	);
+
+	it.runIf(enabled)(
+		`retains a credential grant after redemption for another resource on ${name}`,
+		async () => {
+			const issuer = await createCodeIssuer();
+			const { headers } = await issuer.signInWithTestUser();
+			const clientId = await issuer.createWalletClient(headers);
+			const token = await authorizeWallet(
+				issuer,
+				headers,
+				clientId,
+				"openid profile offline_access",
+				[AUTH_BASE_URL, CREDENTIAL_URL],
+				{ details: [nameDetail], show: [nameDetail] },
+				AUTH_BASE_URL,
+			);
+			expect(token.authorization_details).toBeUndefined();
+			expect(token.refresh_token).toBeTypeOf("string");
+			expect((await issue(issuer, token.access_token)).status).toBe(401);
+
+			const response = await issuer.customFetchImpl(
+				`${AUTH_BASE_URL}/oauth2/token`,
+				{
+					method: "POST",
+					body: new URLSearchParams({
+						grant_type: "refresh_token",
+						client_id: clientId,
+						refresh_token: token.refresh_token!,
+						resource: CREDENTIAL_URL,
+					}),
+				},
+			);
+			expect(response.status, await response.clone().text()).toBe(200);
+			const refreshed = await response.json();
+			expect(refreshed.authorization_details).toMatchObject([nameDetail]);
+			const { proofJwt } = await createJwtProof({
+				nonce: await issuer.nonce(),
+			});
+			const credential = await issuer.requestCredential({
+				accessToken: refreshed.access_token,
+				body: {
+					credential_identifier:
+						refreshed.authorization_details[0].credential_identifiers[0],
+					proofs: { jwt: [proofJwt] },
+				},
+			});
+			expect(credential.status).toBe(200);
+		},
+	);
+
+	it.runIf(enabled)(
+		`protects the provider grant ID from deployment and resource claims on ${name}`,
+		async () => {
+			const issuer = await createCodeIssuer(() => ({
+				grant_id: "deployment-value",
+			}));
+			const { headers } = await issuer.signInWithTestUser();
+			await issuer.auth.api.adminUpdateOAuthResource({
+				headers,
+				params: { identifier: CREDENTIAL_URL },
+				body: { customClaims: { grant_id: "resource-value" } },
+			});
+			const clientId = await issuer.createWalletClient(headers);
+			const token = await authorizeWallet(issuer, headers, clientId);
+			const { grant_id: grantId } = decodeJwt(token.access_token);
+			expect(grantId).toBeTypeOf("string");
+			expect(["deployment-value", "resource-value"]).not.toContain(grantId);
+			expect((await issue(issuer, token.access_token)).status).toBe(200);
+		},
+	);
+
+	it.runIf(enabled)(
+		`refuses missing and foreign locations at code redemption on ${name}`,
+		async () => {
+			const issuer = await createCodeIssuer();
+			const { headers } = await issuer.signInWithTestUser();
+			const clientId = await issuer.createWalletClient(headers);
+			for (const locations of [undefined, ["https://other.example"]]) {
+				const denied = await redeemWalletCode(
+					issuer,
+					headers,
+					clientId,
+					"openid profile",
+					CREDENTIAL_URL,
+					{
+						details: [nameDetail],
+						show: [nameDetail],
+						narrow: [{ ...nameDetail, locations }],
+					},
+				);
+				expect(denied.status, await denied.clone().text()).toBe(400);
+				expect(await denied.json()).toMatchObject({
+					error: "invalid_authorization_details",
+				});
+			}
+			const { adapter } = await issuer.auth.$context;
+			expect(await adapter.count({ model: "oidc4vciGrantSelection" })).toBe(0);
+		},
+	);
+
 	for (const direct of [false, true]) {
 		it.runIf(enabled)(
 			`refuses tokens for a deleted OAuth client on ${name} (direct=${direct})`,
