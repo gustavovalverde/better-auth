@@ -78,6 +78,8 @@ The issuer keeps `iss`, `iat`, `nbf`, `exp`, `cnf`, `status`, `vct`, and `vct#in
 
 The issuer supports authorization-code and pre-authorized code grants. For authorization-code issuance, set `scope` on each credential configuration and allow that scope in the OAuth provider and wallet client. The wallet requests the scope in its authorization request and names the configuration at the credential endpoint. The HAIP plugin requires a scope on every advertised configuration.
 
+Use a scope dedicated to each configuration. A request for a configured scope without a `resource` targets the credential issuer and requires fresh consent, with or without HAIP. A shared scope such as `profile` would turn ordinary sign-ins into credential requests.
+
 A wallet can select a configuration by requesting its OAuth scope for the credential resource, or by sending `authorization_details` with `type: "openid_credential"` and a `credential_configuration_id`. If the wallet supplies `claims`, it must list at least one top-level claim. Include the issuer identifier in each detail's `locations` when issuer metadata advertises authorization servers.
 
 Both selection methods require fresh consent. On your consent page, show the configurations and claims in `oidc4vci_authorization_details` from the signed OAuth query. For scope selections, the query contains the default disclosures the wallet will receive. When a scope and a detail select the same configuration, show the detail's selection. Submit the original signed query when recording the decision. If the wallet requests `prompt=none`, the provider redirects to the validated callback with `consent_required` or `login_required`, the request state, and the issuer identifier.
