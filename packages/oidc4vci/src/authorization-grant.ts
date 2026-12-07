@@ -33,13 +33,19 @@ type GrantSelection = {
 	configurations: string;
 };
 
+type PendingCredentialSelection = GrantOwner & {
+	configurations: ApprovedConfiguration[];
+	credentialAudience: boolean;
+};
+
 const codeSelection = defineRequestState<
-	| (GrantOwner & {
-			configurations: ApprovedConfiguration[];
-			credentialAudience: boolean;
-	  })
-	| undefined
+	PendingCredentialSelection | undefined
 >(() => undefined);
+
+export function readPendingCredentialSelection() {
+	return codeSelection.get();
+}
+
 const hmac = createHMAC("SHA-256", "base64urlnopad");
 
 function grantKey(grantId: string) {
@@ -119,15 +125,10 @@ export function credentialAuthorizationGrantExtension(
 		}) {
 			if (!user || !grantId) return;
 			const owner = { grantId, userId: user.id, clientId: client.clientId };
-			const credentialAudience = includesCredentialAudience(
-				ctx,
-				options,
-				resources,
-			);
 			if (grantType === "refresh_token") {
 				if (
 					ctx.body?.authorization_details !== undefined &&
-					(credentialAudience || (await readGrantSelection(ctx, owner)))
+					(await readGrantSelection(ctx, owner))
 				)
 					invalidDetails(
 						"refresh uses the credential selection approved at code redemption",
@@ -135,6 +136,11 @@ export function credentialAuthorizationGrantExtension(
 				return;
 			}
 			if (grantType !== "authorization_code" || !verificationValue) return;
+			const credentialAudience = includesCredentialAudience(
+				ctx,
+				options,
+				resources,
+			);
 			const { query } = verificationValue;
 			const originalResources =
 				typeof query.resource === "string" ? [query.resource] : query.resource;
@@ -195,10 +201,9 @@ export function credentialDetails(
 export async function finishCredentialAuthorization(
 	ctx: GenericEndpointContext,
 	options: Oidc4vciOptions,
-	response: Record<string, unknown>,
+	selection: PendingCredentialSelection,
+	scope: unknown,
 ) {
-	const selection = await codeSelection.get();
-	if (!selection) return;
 	const { grantId, configurations, credentialAudience } = selection;
 	const data: GrantSelection = {
 		grantKey: await grantKey(grantId),
@@ -229,11 +234,6 @@ export async function finishCredentialAuthorization(
 			});
 	});
 	if (credentialAudience) {
-		return credentialDetails(
-			ctx,
-			options,
-			configurations,
-			parseScopes(response.scope),
-		);
+		return credentialDetails(ctx, options, configurations, parseScopes(scope));
 	}
 }

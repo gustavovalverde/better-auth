@@ -1,5 +1,8 @@
 import type { GenericEndpointContext } from "@better-auth/core";
-import type { OAuthProviderExtension } from "@better-auth/oauth-provider";
+import type {
+	OAuthAuthorizationDetail,
+	OAuthProviderExtension,
+} from "@better-auth/oauth-provider";
 import { APIError, createAuthMiddleware, isAPIError } from "better-auth/api";
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import { invalidDetails } from "./authorization-details";
@@ -8,6 +11,7 @@ import {
 	finishCredentialAuthorization,
 	includesCredentialAudience,
 	readGrantSelection,
+	readPendingCredentialSelection,
 } from "./authorization-grant";
 import type { Oidc4vciOptions } from "./types";
 import { getProviderApi } from "./utils/token";
@@ -71,7 +75,7 @@ async function normalizeTokenResponse(returned: unknown) {
 
 	let body: unknown = returned;
 	try {
-		if (response) body = await response.json();
+		if (response) body = await response.clone().json();
 		else if (typeof returned === "string") body = JSON.parse(returned);
 	} catch {
 		return unexpectedTokenResponse();
@@ -129,37 +133,67 @@ async function readRefreshDetails(
 	}
 }
 
+async function rejectRefreshDetailsForCredentialGrant(
+	ctx: GenericEndpointContext,
+	accessToken: string,
+) {
+	const { active, grant_id, sub, client_id } =
+		await getProviderApi(ctx).validateAccessToken(accessToken);
+	if (
+		active === true &&
+		typeof grant_id === "string" &&
+		typeof sub === "string" &&
+		typeof client_id === "string" &&
+		(await readGrantSelection(ctx, {
+			grantId: grant_id,
+			userId: sub,
+			clientId: client_id,
+		}))
+	)
+		invalidDetails(
+			"refresh uses the credential selection approved at code redemption",
+		);
+}
+
 export function finishCredentialTokenResponse(options: Oidc4vciOptions) {
 	return createAuthMiddleware(async (ctx) => {
+		const refreshing = ctx.body?.grant_type === "refresh_token";
+		const pending = await readPendingCredentialSelection();
+		if (!refreshing && !pending) return;
+
 		const returned: unknown = ctx.context.returned;
 		if (isAPIError(returned)) {
-			if (returned.body)
+			if (refreshing && returned.body)
 				returned.body = separateCarrier(returned.body).publicBody;
 			return;
 		}
-
-		const refreshing = ctx.body?.grant_type === "refresh_token";
-		if (refreshing && ctx.body.authorization_details !== undefined)
-			invalidDetails(
-				"refresh uses the credential selection approved at code redemption",
-			);
+		if (!refreshing && returned instanceof Response && !returned.ok) return;
 
 		const { body, response } = await normalizeTokenResponse(returned);
 		const { carrier, publicBody } = separateCarrier(body);
 		const hasCarrier = Object.hasOwn(body, CARRIER);
+		let details: OAuthAuthorizationDetail[] | undefined;
 		if ((!response || response.ok) && !("error" in publicBody)) {
 			const accessToken = publicBody.access_token;
-			if (hasCarrier && typeof accessToken !== "string")
-				unexpectedTokenResponse();
-			if (typeof accessToken === "string") {
-				const details = refreshing
-					? hasCarrier && (await readRefreshDetails(ctx, accessToken, carrier))
-					: await finishCredentialAuthorization(ctx, options, publicBody);
-				if (details && details.length)
-					publicBody.authorization_details = details;
+			if (typeof accessToken !== "string" || !accessToken.trim()) {
+				if (pending || hasCarrier) unexpectedTokenResponse();
+			} else if (pending) {
+				details = await finishCredentialAuthorization(
+					ctx,
+					options,
+					pending,
+					publicBody.scope,
+				);
+			} else if (refreshing) {
+				if (ctx.body.authorization_details !== undefined)
+					await rejectRefreshDetailsForCredentialGrant(ctx, accessToken);
+				if (hasCarrier)
+					details = await readRefreshDetails(ctx, accessToken, carrier);
 			}
 		}
 
+		if (!hasCarrier && !details?.length) return;
+		if (details?.length) publicBody.authorization_details = details;
 		if (response) {
 			const headers = new Headers(response.headers);
 			headers.delete("content-length");

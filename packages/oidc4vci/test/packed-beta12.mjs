@@ -849,6 +849,14 @@ const packedReview = {
 			const refusal = await changed.json();
 			assert.equal(refusal.error, "invalid_authorization_details");
 			assert.equal(CARRIER in refusal, false);
+			const retry = await pushed.token(params);
+			assert.equal(retry.status, 200);
+			const afterRefusal = await retry.json();
+			assert.equal(afterRefusal.refresh_token, replayed.refresh_token);
+			assert.deepEqual(
+				afterRefusal.authorization_details,
+				replayed.authorization_details,
+			);
 			assert.deepEqual(writes, []);
 		} finally {
 			release.resolve();
@@ -1137,6 +1145,116 @@ const packedReview = {
 			assert.equal(issued.status, 200, await issued.clone().text());
 		}
 	},
+	async "code redemption requires a top-level access token only for pending credential selections"() {
+		const issuer = await createIssuer(
+			credentialScopes,
+			{},
+			{ authorizationServers: [authURL] },
+			[],
+			{
+				rateLimit: { enabled: false },
+				hooks: {
+					after: createAuthMiddleware((ctx) => {
+						if (ctx.path !== "/oauth2/token") return;
+						const mode = ctx.headers?.get("x-test-wrap");
+						if (mode === "nested") return { data: ctx.context.returned };
+						if (mode === "empty")
+							return { ...ctx.context.returned, access_token: " " };
+						if (mode === "text") return new Response("application response");
+					}),
+				},
+			},
+		);
+		const wallet = await reviewWallet(issuer);
+		for (const mode of ["nested", "empty"]) {
+			const refused = await redeemReview(
+				issuer,
+				await pushReview(issuer, wallet),
+				{},
+				{ "x-test-wrap": mode },
+			);
+			assert.equal(refused.status, 500, mode);
+			assert.equal((await refused.json()).error, "server_error");
+			assert.equal(await countGrants(issuer), 0);
+		}
+		const unrelated = await redeemReview(
+			issuer,
+			await pushReview(issuer, wallet, {
+				details: null,
+				resources: [authURL],
+				defaultTokenResource: authURL,
+			}),
+			{},
+			{ "x-test-wrap": "text" },
+		);
+		assert.equal(unrelated.status, 200);
+		assert.equal(await unrelated.text(), "application response");
+		assert.equal(await countGrants(issuer), 0);
+	},
+	async "reports-only refresh retains a usable rotated token without a credential selection"() {
+		const issuer = await reviewIssuer({ refreshTokenReuseInterval: 0 });
+		const wallet = await reviewWallet(issuer);
+		for (const resource of [authURL, credentialURL]) {
+			const pushed = await pushReview(issuer, wallet, {
+				scope:
+					resource === authURL
+						? "openid profile offline_access"
+						: "openid offline_access",
+				details: null,
+				resources: [resource],
+				defaultTokenResource: resource,
+			});
+			const initial = await redeemReview(issuer, pushed);
+			assert.equal(initial.status, 200);
+			const original = await initial.json();
+			assert.equal(typeof original.refresh_token, "string");
+			assert.equal(await countGrants(issuer), 0);
+			const response = await pushed.token({
+				grant_type: "refresh_token",
+				refresh_token: original.refresh_token,
+				authorization_details: JSON.stringify([
+					{ type: "reports", actions: ["read"] },
+				]),
+			});
+			assert.equal(response.status, 200, resource);
+			const rotated = await response.json();
+			assert.equal(typeof rotated.refresh_token, "string");
+			assert.notEqual(rotated.refresh_token, original.refresh_token);
+			assert.equal(rotated.authorization_details, undefined);
+			const next = await pushed.token({
+				grant_type: "refresh_token",
+				refresh_token: rotated.refresh_token,
+			});
+			assert.equal(next.status, 200);
+		}
+		assert.equal(await countGrants(issuer), 0);
+	},
+	async "a fresh credential refresh can retry without authorization_details"() {
+		const issuer = await reviewIssuer({ refreshTokenReuseInterval: 0 });
+		const wallet = await reviewWallet(issuer);
+		const pushed = await pushReview(issuer, wallet);
+		const initial = await redeemReview(issuer, pushed);
+		assert.equal(initial.status, 200);
+		const original = await initial.json();
+		const rotation = {
+			grant_type: "refresh_token",
+			refresh_token: original.refresh_token,
+		};
+		const refused = await pushed.token({
+			...rotation,
+			authorization_details: JSON.stringify([reviewDetail(["name"])]),
+		});
+		assert.equal(refused.status, 400);
+		assert.equal((await refused.json()).error, "invalid_authorization_details");
+		const retry = await pushed.token(rotation);
+		assert.equal(retry.status, 200);
+		const rotated = await retry.json();
+		assert.notEqual(rotated.refresh_token, original.refresh_token);
+		assert.deepEqual(
+			rotated.authorization_details,
+			original.authorization_details,
+		);
+	},
 	async "unsafe token response shapes fail closed without leaking the carrier"() {
 		const issuer = await createIssuer(
 			credentialScopes,
@@ -1220,6 +1338,12 @@ const packedReview = {
 		});
 		assert.equal(refused.status, 400);
 		assert.equal((await refused.json()).error, "invalid_authorization_details");
+		const retry = await pushed.token(rotation);
+		assert.equal(retry.status, 200);
+		const replayed = await retry.json();
+		assert.equal(replayed.access_token, original.access_token);
+		assert.equal(replayed.refresh_token, original.refresh_token);
+		assert.equal(replayed.authorization_details, undefined);
 	},
 	async "provider refresh revocation makes the approval inert"() {
 		const events = [];
