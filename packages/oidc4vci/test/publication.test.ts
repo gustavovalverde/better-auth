@@ -71,7 +71,6 @@ it.each([false, true])(
 		);
 		let published = true;
 		const issuer = await createIssuer({
-			disableOAuthJwt: true,
 			jwt: {
 				jwt: { issuer: "http://localhost:3000" },
 				jwks: {

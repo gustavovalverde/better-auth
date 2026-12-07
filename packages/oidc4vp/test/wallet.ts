@@ -18,6 +18,7 @@ type KeyPair = Awaited<ReturnType<typeof generateKeyPair>>;
 
 /** The test auth instance, typed loosely so the helper stays portable. */
 export type TestAuth = {
+	handler: (request: Request) => Promise<Response>;
 	api: Record<"getJwks", (input?: any) => Promise<any>>;
 	$context: Promise<AuthContext>;
 };
@@ -56,6 +57,7 @@ export async function createVerifier(overrides?: Partial<Oidc4vpOptions>) {
 		plugins: [
 			jwt({ jwt: { issuer: BASE_URL } }),
 			oauthProvider({
+				revocableJwtAccessTokens: true,
 				loginPage: "/login",
 				consentPage: "/consent",
 				enforcePerClientResources: false,

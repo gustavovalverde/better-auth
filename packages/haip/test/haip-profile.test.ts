@@ -43,7 +43,11 @@ describe("haip - plugin setup", () => {
 				baseURL: "http://localhost:3000",
 				plugins: [
 					jwt(),
-					oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+					oauthProvider({
+						revocableJwtAccessTokens: true,
+						loginPage: "/login",
+						consentPage: "/consent",
+					}),
 					oidc4vci({ credentialConfigurations: [{ id: "c", vct: "v" }] }),
 					haip(),
 				],
@@ -125,7 +129,7 @@ describe("haip - profile", async () => {
 		expect(metadata).not.toHaveProperty("challenge_endpoint");
 	});
 
-	it("requires DPoP-bound tokens at the credential endpoint", async () => {
+	it("refuses a token exchange without DPoP", async () => {
 		const { headers } = await server.signInWithTestUser();
 		const client = await server.createClient(headers);
 		const code = await server.createOffer(headers, client.client_id);
@@ -133,20 +137,10 @@ describe("haip - profile", async () => {
 			grant_type: "urn:ietf:params:oauth:grant-type:pre-authorized_code",
 			"pre-authorized_code": code,
 			client_id: client.client_id,
+			client_secret: client.client_secret!,
 		});
-		const { access_token } = (await tokenRes.json()) as {
-			access_token: string;
-		};
-		const { proofJwt } = await createJwtProof(await server.nonce());
-		const res = await server.requestCredential({
-			accessToken: access_token,
-			body: {
-				credential_configuration_id: CONFIG_ID,
-				proofs: { jwt: [proofJwt] },
-			},
-		});
-		expect(res.status).toBe(401);
-		expect((await res.json()).error).toBe("invalid_token");
+		expect(tokenRes.status, await tokenRes.clone().text()).toBe(400);
+		expect((await tokenRes.json()).error).toBe("invalid_dpop_proof");
 	});
 
 	it("issues credentials with authorization_details and x5c headers", async () => {
@@ -207,6 +201,7 @@ describe("haip - DPoP algorithms at the credential endpoint", async () => {
 				grant_type: PRE_AUTH,
 				"pre-authorized_code": code,
 				client_id: client.client_id,
+				client_secret: client.client_secret!,
 			},
 			{ dpop: await createDpopProof(dpop, { url: TOKEN_URL }) },
 		);

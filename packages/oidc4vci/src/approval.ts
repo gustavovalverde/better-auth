@@ -1,6 +1,7 @@
 import type { DBTransactionAdapter } from "@better-auth/core/db/adapter";
 import { createHash } from "@better-auth/utils/hash";
 import { APIError } from "better-auth/api";
+import type { ApprovedConfiguration } from "./authorization-details";
 
 export const APPROVAL_MODEL = "oidc4vciApproval";
 
@@ -15,6 +16,8 @@ export type ApprovalRecord = {
 
 export type CredentialApprovalValue = {
 	type: "oidc4vci_credential_identifier";
+	tokenHash: string;
+	configuration: ApprovedConfiguration;
 	issuerState?: string;
 };
 

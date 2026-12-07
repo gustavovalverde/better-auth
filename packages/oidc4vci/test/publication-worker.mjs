@@ -29,10 +29,10 @@ const options = {
 			jwt: { issuer: new URL(url).origin },
 		}),
 		oauthProvider({
+			revocableJwtAccessTokens: true,
 			loginPage: "/login",
 			consentPage: "/consent",
 			enforcePerClientResources: false,
-			disableJwtPlugin: true,
 			resources: [url, credentialUrl],
 			grantTypes: ["authorization_code", PRE_AUTH_GRANT_TYPE],
 		}),

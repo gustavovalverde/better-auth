@@ -2,15 +2,16 @@ import { createHash, randomBytes } from "node:crypto";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { betterAuth } from "better-auth";
 import { decodeJwt } from "jose";
-import type { Kysely } from "kysely";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
 	AUTH_BASE_URL,
+	BASE_URL,
 	CONFIG_ID,
 	CREDENTIAL_URL,
 	createIssuer,
 	createJwtProof,
 	DEFERRED_URL,
+	PRE_AUTH_GRANT_TYPE,
 	readCredential,
 } from "./issuer";
 
@@ -115,6 +116,14 @@ it.each([false, true])(
 	},
 );
 
+type WalletDetail = {
+	type: "openid_credential";
+	credential_configuration_id: string;
+	locations?: string[];
+	claims: { path: string[] }[];
+	credential_identifiers?: string[];
+};
+
 async function authorizeWallet(
 	issuer: {
 		customFetchImpl: (url: string, init?: RequestInit) => Promise<Response>;
@@ -123,6 +132,11 @@ async function authorizeWallet(
 	clientId: string,
 	scope = "openid profile",
 	resource = CREDENTIAL_URL,
+	selection?: {
+		details?: WalletDetail[];
+		narrow?: WalletDetail[];
+		show: WalletDetail[];
+	},
 ) {
 	const verifier = randomBytes(48).toString("base64url");
 	const redirectUri = "https://wallet.example/cb";
@@ -136,6 +150,8 @@ async function authorizeWallet(
 		code_challenge: createHash("sha256").update(verifier).digest("base64url"),
 		code_challenge_method: "S256",
 	});
+	if (selection?.details)
+		query.set("authorization_details", JSON.stringify(selection.details));
 	const authorization = await issuer.customFetchImpl(
 		`${AUTH_BASE_URL}/oauth2/authorize?${query}`,
 		{ headers, redirect: "manual" },
@@ -144,6 +160,12 @@ async function authorizeWallet(
 		authorization.headers.get("location") ?? "",
 		AUTH_BASE_URL,
 	);
+	if (selection) {
+		expect(location.pathname).toBe("/consent");
+		expect(
+			JSON.parse(location.searchParams.get("oidc4vci_authorization_details")!),
+		).toEqual(selection.show);
+	}
 	if (location.pathname === "/consent") {
 		const consentHeaders = new Headers(headers);
 		consentHeaders.set("content-type", "application/json");
@@ -176,13 +198,20 @@ async function authorizeWallet(
 				client_id: clientId,
 				redirect_uri: redirectUri,
 				resource,
+				...(selection?.narrow && {
+					authorization_details: JSON.stringify(selection.narrow),
+				}),
 			}).toString(),
 		},
 	);
 	expect(response.status, await response.clone().text()).toBe(200);
 	const tokens = await response.json();
 	expect(tokens.scope.split(" ")).toContain("profile");
-	return tokens as { access_token: string; refresh_token?: string };
+	return tokens as {
+		access_token: string;
+		refresh_token?: string;
+		authorization_details?: WalletDetail[];
+	};
 }
 
 it.each([false, true])(
@@ -250,7 +279,6 @@ it("clears the encrypted offer copy when redeeming the code", async () => {
 
 it("rejects a legacy access token and a refresh derived from the legacy grant", async () => {
 	const issuer = await createIssuer({
-		disableOAuthJwt: true,
 		oidc4vci: {
 			credentialConfigurations: [
 				{ id: CONFIG_ID, vct: "urn:example:profile", scope: "profile" },
@@ -362,158 +390,406 @@ it("passes a separate deep-frozen introspection result to access-token validator
 	expect(response.status, await response.clone().text()).toBe(200);
 });
 
-it.each([false, true])(
-	"spends each authorization-code grant and configuration once (opaque=%s)",
-	async (disableOAuthJwt) => {
-		const configurations = [
-			{
-				id: CONFIG_ID,
-				vct: "urn:example:profile",
-				scope: "profile",
-				sdJwt: { disclosures: ["email"] },
-			},
-			{ id: "secondary", vct: "urn:example:email", scope: "email" },
-		];
-		const issuer = await createIssuer({
-			disableOAuthJwt,
-			customAccessTokenClaims: () => ({
-				authorization_details: [
-					{
-						type: "openid_credential",
-						credential_configuration_id: CONFIG_ID,
-						claims: [{ path: ["internalNote"], mandatory: true }],
-					},
-				],
+it("spends each authorization-code grant and configuration once", async () => {
+	const configurations = [
+		{
+			id: CONFIG_ID,
+			vct: "urn:example:profile",
+			scope: "profile",
+			sdJwt: { disclosures: ["email"] },
+		},
+		{ id: "secondary", vct: "urn:example:email", scope: "email" },
+	];
+	const issuer = await createIssuer({
+		customAccessTokenClaims: () => ({
+			authorization_details: [
+				{
+					type: "openid_credential",
+					credential_configuration_id: CONFIG_ID,
+					claims: [{ path: ["internalNote"], mandatory: true }],
+				},
+			],
+		}),
+		oidc4vci: {
+			credentialConfigurations: configurations,
+			resolveClaims: () => ({
+				email: "holder@example.com",
+				internalNote: "private",
 			}),
-			oidc4vci: {
-				credentialConfigurations: configurations,
-				resolveClaims: () => ({
-					email: "holder@example.com",
-					internalNote: "private",
-				}),
-			},
-		});
-		const { headers } = await issuer.signInWithTestUser();
-		const client = await issuer.auth.api.adminCreateOAuthClient({
-			headers,
-			body: {
-				redirect_uris: ["https://wallet.example/cb"],
-				token_endpoint_auth_method: "none",
-				grant_types: ["authorization_code", "refresh_token"],
-				skip_consent: true,
-			},
-		});
-		const token = await authorizeWallet(
-			issuer,
-			headers,
-			client.client_id,
-			"openid profile email offline_access",
-		);
-		expect(token.refresh_token).toBeTypeOf("string");
-		const issued = await issue(issuer, token.access_token);
-		expect(issued.status, await issued.clone().text()).toBe(200);
-		const [jwt, disclosure] = readCredential(await issued.json()).split("~");
-		expect(decodeJwt(jwt!)).not.toHaveProperty("internalNote");
-		expect(
-			JSON.parse(Buffer.from(disclosure!, "base64url").toString()).slice(1),
-		).toEqual(["email", "holder@example.com"]);
-		const refresh = await issuer.customFetchImpl(
-			`${AUTH_BASE_URL}/oauth2/token`,
-			{
-				method: "POST",
-				headers: { "content-type": "application/x-www-form-urlencoded" },
-				body: new URLSearchParams({
-					grant_type: "refresh_token",
-					refresh_token: token.refresh_token!,
-					client_id: client.client_id,
-					resource: CREDENTIAL_URL,
-				}).toString(),
-			},
-		);
-		expect(refresh.status, await refresh.clone().text()).toBe(200);
-		const refreshed = (await refresh.json()).access_token;
-		const denied = await issue(issuer, refreshed);
-		expect(denied.status).toBe(400);
-		expect(await denied.json()).toMatchObject({
-			error: "credential_request_denied",
-		});
-		expect((await issue(issuer, refreshed, "secondary")).status).toBe(200);
-		const nextGrant = await authorizeWallet(issuer, headers, client.client_id);
-		expect((await issue(issuer, nextGrant.access_token)).status).toBe(200);
-		const { adapter } = await issuer.auth.$context;
-		expect(await adapter.count({ model: "oidc4vciCredentialSpend" })).toBe(3);
-	},
-);
+		},
+	});
+	const { headers } = await issuer.signInWithTestUser();
+	const client = await issuer.auth.api.adminCreateOAuthClient({
+		headers,
+		body: {
+			redirect_uris: ["https://wallet.example/cb"],
+			token_endpoint_auth_method: "none",
+			grant_types: ["authorization_code", "refresh_token"],
+			skip_consent: true,
+		},
+	});
+	const token = await authorizeWallet(
+		issuer,
+		headers,
+		client.client_id,
+		"openid profile email offline_access",
+	);
+	expect(token.refresh_token).toBeTypeOf("string");
+	const issued = await issue(issuer, token.access_token);
+	expect(issued.status, await issued.clone().text()).toBe(200);
+	const [jwt, disclosure] = readCredential(await issued.json()).split("~");
+	expect(decodeJwt(jwt!)).not.toHaveProperty("internalNote");
+	expect(
+		JSON.parse(Buffer.from(disclosure!, "base64url").toString()).slice(1),
+	).toEqual(["email", "holder@example.com"]);
+	const refresh = await issuer.customFetchImpl(
+		`${AUTH_BASE_URL}/oauth2/token`,
+		{
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams({
+				grant_type: "refresh_token",
+				refresh_token: token.refresh_token!,
+				client_id: client.client_id,
+				resource: CREDENTIAL_URL,
+			}).toString(),
+		},
+	);
+	expect(refresh.status, await refresh.clone().text()).toBe(200);
+	const refreshed = (await refresh.json()).access_token;
+	const denied = await issue(issuer, refreshed);
+	expect(denied.status).toBe(400);
+	expect(await denied.json()).toMatchObject({
+		error: "credential_request_denied",
+	});
+	expect((await issue(issuer, refreshed, "secondary")).status).toBe(200);
+	const nextGrant = await authorizeWallet(issuer, headers, client.client_id);
+	expect((await issue(issuer, nextGrant.access_token)).status).toBe(200);
+	const { adapter } = await issuer.auth.$context;
+	expect(await adapter.count({ model: "oidc4vciCredentialSpend" })).toBe(3);
+});
 
 for (const { name, enabled } of quotaDatabases) {
+	for (const direct of [false, true]) {
+		it.runIf(enabled)(
+			`refuses tokens for a deleted OAuth client on ${name} (direct=${direct})`,
+			async () => {
+				const {
+					databases: [database],
+					migrate,
+				} = await createQuotaDatabases(name);
+				const issuer = await createIssuer({
+					database,
+					migrateDatabase: migrate,
+				});
+				const { clientId, headers, tokens } = await issuer.issueAccessToken();
+				const { adapter } = await issuer.auth.$context;
+				if (direct) {
+					await adapter.delete({
+						model: "oauthClient",
+						where: [{ field: "clientId", value: clientId }],
+					});
+				} else {
+					const deleted = await issuer.customFetchImpl(
+						`${AUTH_BASE_URL}/oauth2/delete-client`,
+						{
+							method: "POST",
+							headers: new Headers([
+								...headers,
+								["content-type", "application/json"],
+								["origin", new URL(AUTH_BASE_URL).origin],
+							]),
+							body: JSON.stringify({ client_id: clientId }),
+						},
+					);
+					expect(deleted.status, await deleted.clone().text()).toBe(200);
+				}
+				expect((await issue(issuer, tokens.access_token)).status).toBe(401);
+			},
+		);
+	}
+
 	it.runIf(enabled)(
-		`removes a deleted OAuth client's credential grant and token binding on ${name}`,
+		`preserves consent, narrowing, and the zero-write refresh on ${name}`,
 		async () => {
 			const {
 				databases: [database],
 				migrate,
 			} = await createQuotaDatabases(name);
-			const issuer = await createIssuer({ database, migrateDatabase: migrate });
-			if (name === "MySQL") {
-				// MySQL ignores inline REFERENCES in the built-in Kysely migration.
-				// Apply the table-level constraint as documented for this adapter.
-				await (database as { db: Kysely<unknown> }).db.schema
-					.alterTable("oidc4vciAuthorizationGrant")
-					.addForeignKeyConstraint(
-						"oidc4vci_grant_client_fk",
-						["clientId"],
-						"oauthClient",
-						["clientId"],
-					)
-					.onDelete("cascade")
-					.execute();
-				await (database as { db: Kysely<unknown> }).db.schema
-					.alterTable("oidc4vciToken")
-					.addForeignKeyConstraint(
-						"oidc4vci_token_grant_fk",
-						["grantId"],
-						"oidc4vciAuthorizationGrant",
-						["id"],
-					)
-					.onDelete("cascade")
-					.execute();
+			const issuer = await createIssuer({
+				database,
+				migrateDatabase: migrate,
+				oauth: { refreshTokenExpiresIn: 30, refreshTokenReuseInterval: 30 },
+				oidc4vci: {
+					authorizationServers: [AUTH_BASE_URL],
+					credentialConfigurations: [
+						{
+							id: CONFIG_ID,
+							vct: "urn:example:profile",
+							scope: "profile",
+							sdJwt: { disclosures: ["name", "email"] },
+						},
+						{
+							id: "secondary",
+							vct: "urn:example:email",
+							scope: "email",
+							sdJwt: { disclosures: ["email"] },
+						},
+					],
+				},
+			});
+			const { headers } = await issuer.signInWithTestUser();
+			const clientId = await issuer.createWalletClient(headers);
+			const detail = (names: string[], id = CONFIG_ID): WalletDetail => ({
+				type: "openid_credential",
+				credential_configuration_id: id,
+				locations: [BASE_URL],
+				claims: names.map((claim) => ({ path: [claim] })),
+			});
+			const nameOnly = detail(["name"]);
+			const defaults = detail(["name", "email"]);
+			const { code } = await issuer.createOffer(headers, {
+				client_id: clientId,
+				credential_configuration_id: CONFIG_ID,
+				claims: defaults.claims,
+			});
+			const preAuthorized = (authorizationDetails: WalletDetail[]) =>
+				issuer.customFetchImpl(`${AUTH_BASE_URL}/oauth2/token`, {
+					method: "POST",
+					body: new URLSearchParams({
+						grant_type: PRE_AUTH_GRANT_TYPE,
+						"pre-authorized_code": code,
+						client_id: clientId,
+						authorization_details: JSON.stringify(authorizationDetails),
+					}),
+				});
+			for (const bad of [
+				detail([]),
+				detail(["address"]),
+				{ ...nameOnly, locations: undefined },
+				{ ...nameOnly, locations: ["https://other.example"] },
+			]) {
+				const denied = await preAuthorized([bad]);
+				expect(denied.status, await denied.clone().text()).toBe(400);
+				expect((await denied.json()).error).toBe(
+					"invalid_authorization_details",
+				);
 			}
-			const { clientId, headers } = await issuer.issueAccessToken();
+			const offered = await preAuthorized([nameOnly]);
+			expect(offered.status, await offered.clone().text()).toBe(200);
+			expect((await offered.json()).authorization_details).toMatchObject([
+				nameOnly,
+			]);
+
+			await authorizeWallet(
+				issuer,
+				headers,
+				clientId,
+				"openid profile",
+				CREDENTIAL_URL,
+				{
+					details: [nameOnly],
+					show: [nameOnly],
+				},
+			);
+			await authorizeWallet(
+				issuer,
+				headers,
+				clientId,
+				"openid profile",
+				CREDENTIAL_URL,
+				{
+					show: [defaults],
+				},
+			);
+			const start = Math.floor(Date.now() / 1000) * 1000;
 			const { adapter } = await issuer.auth.$context;
-			expect(await adapter.count({ model: "oidc4vciAuthorizationGrant" })).toBe(
-				1,
-			);
-			expect(await adapter.count({ model: "oidc4vciAuthorizationToken" })).toBe(
-				1,
-			);
-			if (name === "MongoDB") {
-				const deleted = await issuer.customFetchImpl(
-					`${AUTH_BASE_URL}/oauth2/delete-client`,
+			vi.useFakeTimers({ toFake: ["Date"] });
+			try {
+				vi.setSystemTime(start);
+				const original = await authorizeWallet(
+					issuer,
+					headers,
+					clientId,
+					"openid profile email offline_access",
+					CREDENTIAL_URL,
 					{
-						method: "POST",
-						headers: new Headers([
-							...headers,
-							["content-type", "application/json"],
-							["origin", new URL(AUTH_BASE_URL).origin],
-						]),
-						body: JSON.stringify({ client_id: clientId }),
+						details: [defaults],
+						narrow: [nameOnly],
+						show: [defaults, detail(["email"], "secondary")],
 					},
 				);
-				expect(deleted.status, await deleted.clone().text()).toBe(200);
-			} else {
-				await adapter.delete({
-					model: "oauthClient",
-					where: [{ field: "clientId", value: clientId }],
+				expect(original.authorization_details).toMatchObject([nameOnly]);
+				const model = "oidc4vciGrantSelection";
+				const selections = await adapter.findMany({
+					model,
+					sortBy: { field: "id", direction: "asc" },
 				});
+				vi.setSystemTime(start + 29_990);
+				const refresh = () =>
+					issuer.customFetchImpl(`${AUTH_BASE_URL}/oauth2/token`, {
+						method: "POST",
+						body: new URLSearchParams({
+							grant_type: "refresh_token",
+							client_id: clientId,
+							refresh_token: original.refresh_token!,
+							resource: CREDENTIAL_URL,
+						}),
+					});
+				const [first, second] = await Promise.all([refresh(), refresh()]);
+				for (const response of [first, second])
+					expect(response.status, await response.clone().text()).toBe(200);
+				const token = await first.json();
+				const replay = await second.json();
+				expect(token.access_token).toBe(replay.access_token);
+				expect(token.authorization_details).toEqual(
+					original.authorization_details,
+				);
+				expect(replay.authorization_details).toEqual(
+					token.authorization_details,
+				);
+				expect(
+					await adapter.findMany({
+						model,
+						sortBy: { field: "id", direction: "asc" },
+					}),
+				).toEqual(selections);
+				expect(
+					(await issue(issuer, token.access_token, "secondary")).status,
+				).toBe(200);
+			} finally {
+				vi.useRealTimers();
 			}
-			expect(await adapter.count({ model: "oidc4vciAuthorizationGrant" })).toBe(
-				0,
-			);
-			expect(await adapter.count({ model: "oidc4vciAuthorizationToken" })).toBe(
-				0,
-			);
 		},
 	);
+
+	it.runIf(enabled)(`honors provider grant lifecycle on ${name}`, async () => {
+		const {
+			databases: [database],
+			migrate,
+		} = await createQuotaDatabases(name);
+		let passwordResetToken: string | undefined;
+		const issuer = await createIssuer({
+			database,
+			migrateDatabase: migrate,
+			emailAndPassword: {
+				enabled: true,
+				revokeSessionsOnPasswordReset: true,
+				async sendResetPassword({ token }) {
+					passwordResetToken = token;
+				},
+			},
+			oidc4vci: {
+				credentialConfigurations: [
+					{ id: CONFIG_ID, vct: "urn:example:profile", scope: "profile" },
+				],
+			},
+		});
+		const { adapter } = await issuer.auth.$context;
+		const request = (path: string, values: Record<string, string>) =>
+			issuer.customFetchImpl(`${AUTH_BASE_URL}/oauth2/${path}`, {
+				method: "POST",
+				body: new URLSearchParams(values),
+			});
+		const protectedClient = (clientId: string) => [
+			{ field: "clientId", value: clientId },
+		];
+		for (const event of [
+			"access revoke",
+			"refresh revoke",
+			"refresh reuse",
+			"consent delete",
+			"session end",
+			"disable endpoint",
+			"disable direct",
+			"password reset",
+		] as const) {
+			const { headers, user } = await issuer.signInWithTestUser();
+			const clientId = await issuer.createWalletClient(headers);
+			const tokens = await authorizeWallet(
+				issuer,
+				headers,
+				clientId,
+				"openid profile offline_access",
+			);
+			expect(tokens.refresh_token, event).toBeTypeOf("string");
+			const access = tokens.access_token;
+			const refresh = () =>
+				request("token", {
+					grant_type: "refresh_token",
+					client_id: clientId,
+					refresh_token: tokens.refresh_token!,
+					resource: CREDENTIAL_URL,
+				});
+			switch (event) {
+				case "access revoke":
+				case "refresh revoke": {
+					const accessOnly = event === "access revoke";
+					const revoked = await request("revoke", {
+						client_id: clientId,
+						token: accessOnly ? access : tokens.refresh_token!,
+						token_type_hint: accessOnly ? "access_token" : "refresh_token",
+					});
+					expect(revoked.status, await revoked.clone().text()).toBe(200);
+					break;
+				}
+				case "refresh reuse": {
+					const first = await refresh();
+					expect(first.status, await first.clone().text()).toBe(200);
+					const repeated = await refresh();
+					expect(repeated.status, await repeated.clone().text()).toBe(400);
+					expect((await repeated.json()).error).toBe("invalid_grant");
+					break;
+				}
+				case "consent delete": {
+					const consents: { clientId: string; id: string }[] =
+						await issuer.auth.api.getOAuthConsents({ headers });
+					const consent = consents.find((row) => row.clientId === clientId);
+					expect(consent).toBeDefined();
+					await issuer.auth.api.deleteOAuthConsent({
+						headers,
+						body: { id: consent!.id },
+					});
+					break;
+				}
+				case "session end":
+					await issuer.auth.api.signOut({ headers });
+					break;
+				case "disable endpoint":
+					await issuer.auth.api.adminUpdateOAuthClient({
+						headers,
+						body: { client_id: clientId, update: { disabled: true } },
+					});
+					break;
+				case "disable direct":
+					await adapter.updateMany({
+						model: "oauthClient",
+						where: protectedClient(clientId),
+						update: { disabled: true },
+					});
+					break;
+				case "password reset":
+					await issuer.auth.api.requestPasswordReset({
+						body: { email: user.email },
+					});
+					await vi.waitFor(() => expect(passwordResetToken).toBeDefined());
+					await issuer.auth.api.resetPassword({
+						body: {
+							token: passwordResetToken,
+							newPassword: "new-password-value",
+						},
+					});
+					break;
+			}
+			const denied = await issue(issuer, access);
+			expect(denied.status, `${event}: ${await denied.clone().text()}`).toBe(
+				401,
+			);
+			expect((await denied.json()).error, event).toBe("invalid_token");
+			if (event === "access revoke") expect((await refresh()).status).toBe(200);
+		}
+		expect(await adapter.count({ model: "oidc4vciGrantSelection" })).toBe(8);
+	});
 
 	it.runIf(enabled)(
 		`publishes one credential when immediate and deferred requests race on ${name}`,
@@ -535,7 +811,12 @@ for (const { name, enabled } of quotaDatabases) {
 			});
 			const { headers } = await issuer.signInWithTestUser();
 			const clientId = await issuer.createWalletClient(headers);
-			const grant = await authorizeWallet(issuer, headers, clientId);
+			const grant = await authorizeWallet(
+				issuer,
+				headers,
+				clientId,
+				"openid profile offline_access",
+			);
 			const other = await authorizeWallet(issuer, headers, clientId);
 			const deferred = await issue(issuer, grant.access_token);
 			expect(deferred.status, await deferred.clone().text()).toBe(202);
@@ -555,10 +836,24 @@ for (const { name, enabled } of quotaDatabases) {
 				error: "invalid_transaction_id",
 			});
 
+			const rotation = await issuer.customFetchImpl(
+				`${AUTH_BASE_URL}/oauth2/token`,
+				{
+					method: "POST",
+					body: new URLSearchParams({
+						grant_type: "refresh_token",
+						refresh_token: grant.refresh_token!,
+						client_id: clientId,
+						resource: CREDENTIAL_URL,
+					}),
+				},
+			);
+			expect(rotation.status, await rotation.clone().text()).toBe(200);
+			const rotated = await rotation.json();
 			defer = false;
 			const responses = await Promise.all([
 				issue(issuer, grant.access_token),
-				poll(grant.access_token),
+				poll(rotated.access_token),
 			]);
 			expect(responses.map(({ status }) => status).sort()).toEqual([200, 400]);
 			const duplicate = responses.find(({ status }) => status === 400)!;

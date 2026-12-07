@@ -5,7 +5,15 @@ title: OpenID for Verifiable Credential Issuance
 description: Configure the quota, clock, and expiry for SD-JWT credentials.
 ---
 
-The `@better-auth/oidc4vci` plugin issues SD-JWT verifiable credentials. Use the plugin with the [OAuth Provider](/docs/plugins/oauth-provider) and [JWT](/docs/plugins/jwt) plugins.
+The `@better-auth/oidc4vci` plugin issues SD-JWT verifiable credentials. Configure the [OAuth Provider](/docs/plugins/oauth-provider) and [JWT](/docs/plugins/jwt) plugins for issuance. Issuer metadata can be served without the OAuth provider.
+
+## Access token requirements
+
+Set `revocableJwtAccessTokens: true` in `oauthProvider()` and keep JWT signing enabled. Register the credential endpoint as an OAuth resource with a JWT access token policy. A persisted resource policy can override the configured default. The immediate and deferred credential endpoints return HTTP 401 with `invalid_token` for opaque tokens.
+
+Use durable verification storage, which holds the provider's revocation markers. If you configure secondary storage, set `verification.storeInDatabase: true`. The plugin checks this setting and the provider's revocable JWT setting at startup.
+
+HAIP requires `pushedAuthorizationRequests: { enabled: true, required: true }` in `oauthProvider()`. This makes PAR mandatory server-wide. Wallets must authenticate as OAuth clients and obtain DPoP-bound tokens. Configure an OAuth scope on every advertised credential configuration.
 
 ## Signing key publication
 
@@ -46,7 +54,7 @@ const credentialClock: NonNullable<Oidc4vciOptions["credentialClock"]> =
   };
 ```
 
-Pass `credentialClock` to `oidc4vci()`. The callback also receives an adapter between transactions, such as for the final clock check after publication.
+Pass `credentialClock` to `oidc4vci()`. The issuer uses the callback for credential timing and approvals.
 
 One reading sets the credential's `iat` in whole seconds and determines the default `exp` using `credentialExpiresInSeconds`. If you set `resolveCredentialExpiry`, the credential uses the earlier of the default expiry and the returned deadline, rounded down to whole seconds.
 
@@ -72,35 +80,27 @@ The issuer supports authorization-code and pre-authorized code grants. For autho
 
 A wallet can select a configuration by requesting its OAuth scope for the credential resource, or by sending `authorization_details` with `type: "openid_credential"` and a `credential_configuration_id`. If the wallet supplies `claims`, it must list at least one top-level claim. Include the issuer identifier in each detail's `locations` when issuer metadata advertises authorization servers.
 
-Both selection methods require fresh consent. On your consent page, show the configurations and claims in `oidc4vci_authorization_details` from the signed OAuth query. For scope selections, the query contains the default disclosures the wallet will receive. When a scope and a detail select the same configuration, show the detail's selection. Submit the original signed query when recording the decision.
+Both selection methods require fresh consent. On your consent page, show the configurations and claims in `oidc4vci_authorization_details` from the signed OAuth query. For scope selections, the query contains the default disclosures the wallet will receive. When a scope and a detail select the same configuration, show the detail's selection. Submit the original signed query when recording the decision. If the wallet requests `prompt=none`, the provider redirects to the validated callback with `consent_required` or `login_required`, the request state, and the issuer identifier.
 
 At redemption, a wallet can narrow either type of code grant by sending `authorization_details`. The selection must fit the authorization or offer. The token response includes credential identifiers for detail-selected and pre-authorized configurations. Those details include the issuer location if issuer metadata advertises authorization servers. Refresh returns the same credential identifiers for the scopes the new token carries. A scope-only grant uses the configuration ID.
 
-The issuer stores a single authorization record for either grant type in `oidc4vciAuthorizationGrant` after token issuance. The `oidc4vciToken` table binds verified access tokens to the authorization record. The issuer reserves `oidc4vci_grant` and refuses credential tokens that carry it. A grant can publish one credential per configuration. The publication transaction writes the valid status and a unique spend row in `oidc4vciCredentialSpend`. An authorization-code grant keeps the same reference across access token refreshes. Include the credential endpoint in the requested resources. The spend persists after credential expiry and status changes.
+The OAuth provider verifies token activity, audience, and sender binding on every credential request and deferred poll. For an authorization-code grant, the issuer stores the encrypted approved selection in `oidc4vciGrantSelection` under a digest of the provider's grant ID. The row carries a keyed ownership check and creation time. Refresh reads this selection without writing it. A refresh request that includes new credential authorization details is refused.
 
-The issuer uses the provider's access token expiry and configured `refreshTokenExpiresIn` to retain grant records. The actual refresh token may expire sooner under a resource policy. The provider verifies token activity before issuance and reports grant revocations from explicit revocation and detected reuse. Revocations outside those notifications follow the provider's token-verification policy, including its `revocableJwtAccessTokens` setting.
+Set `grantSelectionRetentionSeconds` to delete selections by creation age during code redemption. You can also schedule deletion by `createdAt`. An active token whose selection has been deleted requires fresh authorization. Client deletion and grant revocation take effect through the provider independently of this cleanup.
 
-On SQL databases, deleting an OAuth client cascades to its grants and token bindings through foreign keys. MySQL ignores the inline `REFERENCES` clauses from the built-in SQL migration. On MySQL, use the generated Drizzle or Prisma migration, or add both table-level foreign keys after the built-in migration:
+A grant can publish one credential per configuration. The publication transaction writes the valid status and a unique spend in `oidc4vciCredentialSpend`. An authorization-code grant keeps the same spend across refreshes. Include the credential endpoint in the requested resources. Spend rows persist after credential expiry and status changes.
 
-```sql
-ALTER TABLE oidc4vciAuthorizationGrant
-  ADD CONSTRAINT oidc4vci_grant_client_fk
-  FOREIGN KEY (clientId) REFERENCES oauthClient (clientId) ON DELETE CASCADE;
-
-ALTER TABLE oidc4vciToken
-  ADD CONSTRAINT oidc4vci_token_grant_fk
-  FOREIGN KEY (grantId) REFERENCES oidc4vciAuthorizationGrant (id) ON DELETE CASCADE;
-```
-
-MongoDB applies this cleanup when you use the provider's client-deletion endpoint. If you delete a client directly in MongoDB, delete the matching `oidc4vciAuthorizationGrant` and `oidc4vciToken` documents by `clientId` in the same transaction.
-
-The issuer consumes the pre-authorized code in the transaction that creates the token exchange and its credential approval. A storage failure before commit lets the wallet redeem the same code again. The issuer saves the configuration and approved claim selection from the grant's authorization details. The wallet can request the approved credential using its configuration ID or credential identifier. Either form spends the same approval when the credential is published.
+The issuer consumes the pre-authorized code in the transaction that creates the token exchange and its credential approval. A storage failure before commit lets the wallet redeem the same code again. The issuer binds the narrowed selection to the exact access token in the one-time approval. Pre-authorized exchanges issue no refresh token. The wallet can request the approved credential using its configuration ID or credential identifier. Either form spends the same approval when the credential is published.
 
 Pre-authorized codes, their approvals, and deferred transactions use the database table `oidc4vciApproval`. Secondary storage can still hold other Better Auth state. `oidc4vciOffer` holds an encrypted copy of the code for offer-URI retrieval. Redemption clears that copy and the transaction-code verifier in the token exchange transaction. A later request to the offer URI returns HTTP 410 with `credential offer already redeemed`. Responses carrying offer codes or credentials use `Cache-Control: no-store`.
 
 Before upgrading, move policies that depended on verification delete-before hooks. Those hooks no longer see OIDC4VCI approvals because the issuer consumes approvals in its own transaction. You can enforce policies during offer authorization with `authorizeCredentialOffer` or during claims resolution with `resolveClaims`. If a policy requires a veto inside publication, revise the policy before upgrading.
 
-Complete or discard pending deferred transactions before upgrading. Apply the updated schema, reissue outstanding offers, and have wallets re-authorize. Pre-upgrade user access tokens and user tokens refreshed from pre-upgrade grants lack the credential grant reference and receive HTTP 403 with `insufficient_scope`.
+Complete or discard pending deferred transactions before upgrading. Apply the updated schema, reissue outstanding offers, and have wallets re-authorize. Pre-upgrade authorization-code grants lack the encrypted credential selection, including after refresh. Their JWTs receive HTTP 403 with `insufficient_scope`. Pre-upgrade opaque tokens receive HTTP 401 with `invalid_token`. If you ran a preview with `oidc4vciAuthorizationGrant` and `oidc4vciToken`, remove those obsolete tables after reauthorization.
+
+If a worker exits after the provider redeems an authorization code and before the issuer stores its selection, the wallet must reauthorize. Rotating the Better Auth secret also requires reauthorization. A publication already in progress can finish after token verification succeeds and the token is subsequently revoked. The access token lifetime bounds that window.
+
+With OAuth Provider beta.12, deleting consent leaves authorization-code JWTs without a refresh token active until they expire. Session-less pre-authorized JWTs can also outlive a password reset. Both grants remain limited to one publication per approved configuration.
 
 ## Credential quota
 

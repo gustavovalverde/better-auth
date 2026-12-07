@@ -250,7 +250,6 @@ describe("oidc4vci - status list entries", () => {
 				return base64url.encode(new Uint8Array(signature));
 			});
 			const issuer = await createIssuer({
-				disableOAuthJwt: true,
 				jwt: {
 					disableSettingJwtHeader: true,
 					jwt: { issuer: BASE_URL },

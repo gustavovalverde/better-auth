@@ -108,7 +108,6 @@ it("allows retry after a signer failure and releases only one credential to conc
 	signer.mockRejectedValueOnce(new Error("offline test signer"));
 
 	const issuer = await createIssuer({
-		disableOAuthJwt: true,
 		jwt: {
 			disableSettingJwtHeader: true,
 			jwt: { issuer: BASE_URL },
@@ -186,7 +185,7 @@ it("allows retry after a signer failure and releases only one credential to conc
 
 async function startDeferred(
 	options?: Partial<Oidc4vciOptions>,
-	storage: "database" | "database and cache" | "cache only" = "database",
+	storage: "database" | "database and cache" = "database",
 ) {
 	const {
 		databases: [database, secondDatabase],
@@ -204,7 +203,7 @@ async function startDeferred(
 		secondaryStorage:
 			storage === "database" ? undefined : createSecondaryStorage(),
 		verification: {
-			storeInDatabase: storage !== "cache only",
+			storeInDatabase: true,
 			storeIdentifier: "hashed",
 		},
 	});
@@ -409,7 +408,7 @@ it.each(["database", "database and cache"] as const)(
 	},
 );
 
-it.each(["database", "cache only"] as const)(
+it.each(["database", "database and cache"] as const)(
 	"returns invalid_transaction_id when the approved transaction expires during a poll using %s",
 	async (storage) => {
 		const { poll } = await startDeferred(
@@ -438,7 +437,7 @@ it.each(["database", "cache only"] as const)(
 	},
 );
 
-it.each(["database", "cache only"] as const)(
+it.each(["database", "database and cache"] as const)(
 	"rejects an expired transaction after isReady resolves false using %s",
 	async (storage) => {
 		const isReady = vi.fn(async () => {

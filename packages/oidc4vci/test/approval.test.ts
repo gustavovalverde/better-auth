@@ -28,11 +28,10 @@ it("stores approval state durably even when secondary storage is configured", as
 	const writes = vi.spyOn(secondaryStorage, "set");
 	const issuer = await createIssuer({
 		secondaryStorage,
-		disableOAuthJwt: true,
 	});
 	const { tokens } = await issuer.issueAccessToken();
 	const { adapter } = await issuer.auth.$context;
-	expect(await adapter.count({ model: "oauthAccessToken" })).toBe(1);
+	expect(await adapter.count({ model: "oauthAccessToken" })).toBe(0);
 	expect(
 		writes.mock.calls.some(([, value]) =>
 			/oidc4vci_(pre_authorized_code|credential_identifier)/.test(value),

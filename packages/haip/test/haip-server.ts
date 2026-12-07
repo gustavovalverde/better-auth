@@ -115,6 +115,7 @@ export async function createHaipServer(input?: {
 		plugins: [
 			jwt({ jwt: { issuer: BASE_URL }, ...input?.jwt }),
 			oauthProvider({
+				revocableJwtAccessTokens: true,
 				loginPage: "/login",
 				consentPage: "/consent",
 				enforcePerClientResources: false,
@@ -157,7 +158,7 @@ export async function createHaipServer(input?: {
 			headers,
 			body: {
 				redirect_uris: ["https://wallet.example/cb"],
-				token_endpoint_auth_method: "none",
+				token_endpoint_auth_method: "client_secret_post",
 				grant_types: ["authorization_code", PRE_AUTH],
 				skip_consent: true,
 				...body,
@@ -209,6 +210,7 @@ export async function createHaipServer(input?: {
 				grant_type: PRE_AUTH,
 				"pre-authorized_code": code,
 				client_id: client.client_id,
+				client_secret: client.client_secret!,
 			},
 			{ dpop: await createDpopProof(dpop, { url: TOKEN_URL }) },
 		);

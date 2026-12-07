@@ -25,8 +25,6 @@ export const PROTECTED_CREDENTIAL_CLAIMS = new Set([
 	"vct#integrity",
 ]);
 
-export const CREDENTIAL_GRANT_CLAIM = "oidc4vci_grant";
-
 export const SD_HASH_ALG = "sha-256";
 
 export const DEFAULT_STATUS_LIST_ID = "default";

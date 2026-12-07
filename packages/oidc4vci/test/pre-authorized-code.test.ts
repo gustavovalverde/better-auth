@@ -68,14 +68,13 @@ describe("oidc4vci - pre-authorized code grant", async () => {
 			),
 		);
 		expect(tokens.expires_in).toBe(90);
-		expect(identifier?.expiresAt.getTime()).toBe(now + 90_000);
+		expect(identifier?.expiresAt.getTime()).toBe(tokens.expires_at * 1000);
 	});
 
 	it.each([false, true])(
 		"rolls back token issuance and leaves the code redeemable if approval storage fails (secondary storage=%s)",
 		async (withCache) => {
 			const fixture = await createIssuer({
-				disableOAuthJwt: true,
 				secondaryStorage: withCache ? createSecondaryStorage() : undefined,
 			});
 			const { headers } = await fixture.signInWithTestUser();
@@ -117,7 +116,7 @@ describe("oidc4vci - pre-authorized code grant", async () => {
 			).toBe(200);
 			const retry = await fixture.redeem({ code, clientId });
 			expect(retry.status, await retry.clone().text()).toBe(200);
-			expect(await adapter.count({ model: "oauthAccessToken" })).toBe(1);
+			expect(await adapter.count({ model: "oauthAccessToken" })).toBe(0);
 			expect((await fixture.redeem({ code, clientId })).status).toBe(400);
 		},
 	);

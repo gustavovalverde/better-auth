@@ -1,6 +1,13 @@
-import { extendOAuthProvider } from "@better-auth/oauth-provider";
+import {
+	extendOAuthProvider,
+	getOAuthProviderApi,
+} from "@better-auth/oauth-provider";
 import type { BetterAuthPlugin } from "better-auth";
-import { APIError, createAuthEndpoint } from "better-auth/api";
+import {
+	APIError,
+	createAuthEndpoint,
+	createAuthMiddleware,
+} from "better-auth/api";
 import * as z from "zod";
 import { HAIP_DPOP_SIGNING_ALGORITHMS } from "./dpop";
 import { schema } from "./schema";
@@ -53,6 +60,23 @@ const REQUIRED_PEER_PLUGINS = ["oauth-provider", "jwt", "oidc4vci"] as const;
 const CHALLENGE_PATH = "/oauth2/attestation-challenge";
 const REQUEST_OBJECT_PATH = "/haip/vp/request-object";
 
+function requireWalletAuthentication(
+	method?: string | null,
+	error = "invalid_client",
+) {
+	if (method === "none")
+		throw new APIError("BAD_REQUEST", {
+			error,
+			error_description: "HAIP requires wallet client authentication",
+		});
+}
+
+const walletGrants = new Set([
+	"authorization_code",
+	"refresh_token",
+	"urn:ietf:params:oauth:grant-type:pre-authorized_code",
+]);
+
 export function haip(options?: HaipOptions) {
 	const walletAttestation = options?.walletAttestation;
 	const authenticateWalletAttestation = walletAttestation
@@ -77,10 +101,9 @@ export function haip(options?: HaipOptions) {
 			}
 			// HAIP §4.1 requires PAR. The provider serves it, so it must be enabled
 			// there, where its endpoint and rate limit are configured.
-			if (
-				!ctx.getPlugin("oauth-provider")?.options.pushedAuthorizationRequests
-					?.enabled
-			) {
+			const par =
+				ctx.getPlugin("oauth-provider")?.options.pushedAuthorizationRequests;
+			if (!par?.enabled || par.required !== true) {
 				throw new Error(
 					"@better-auth/haip requires pushed authorization requests. Set `pushedAuthorizationRequests: { enabled: true, required: true }` in oauthProvider().",
 				);
@@ -106,6 +129,32 @@ export function haip(options?: HaipOptions) {
 			}
 
 			extendOAuthProvider(ctx, {
+				clientMetadata: {
+					validate({ client }) {
+						if (client.grant_types?.some((grant) => walletGrants.has(grant)))
+							requireWalletAuthentication(
+								client.token_endpoint_auth_method,
+								"invalid_client_metadata",
+							);
+					},
+				},
+				beforeAuthorization({ client, pushed }) {
+					requireWalletAuthentication(client.tokenEndpointAuthMethod);
+					if (!pushed)
+						throw new APIError("BAD_REQUEST", {
+							error: "invalid_request",
+							error_description: "HAIP requires a pushed authorization request",
+						});
+				},
+				beforeTokenIssuance({ client, confirmation, grantType }) {
+					if (!walletGrants.has(grantType)) return;
+					requireWalletAuthentication(client.tokenEndpointAuthMethod);
+					if (!confirmation || !("jkt" in confirmation) || !confirmation.jkt)
+						throw new APIError("BAD_REQUEST", {
+							error: "invalid_dpop_proof",
+							error_description: "HAIP requires a DPoP-bound token",
+						});
+				},
 				metadata: ({ ctx: endpointCtx }) => ({
 					authorization_details_types_supported: ["openid_credential"],
 					...(walletAttestation
@@ -129,6 +178,26 @@ export function haip(options?: HaipOptions) {
 						}
 					: {}),
 			});
+		},
+		hooks: {
+			before: [
+				{
+					matcher: ({ path }) => path === "/oauth2/par",
+					handler: createAuthMiddleware(async (ctx) => {
+						// The provider authenticates the wallet, including when Basic or an
+						// assertion supplies the ID. A public wallet must send client_id.
+						const clientId: unknown = ctx.body?.client_id;
+						const provider = ctx.context.getPlugin("oauth-provider");
+						if (provider && typeof clientId === "string") {
+							const client = await getOAuthProviderApi(
+								ctx,
+								provider.options,
+							).getClient(clientId);
+							requireWalletAuthentication(client?.tokenEndpointAuthMethod);
+						}
+					}),
+				},
+			],
 		},
 		endpoints: {
 			/**

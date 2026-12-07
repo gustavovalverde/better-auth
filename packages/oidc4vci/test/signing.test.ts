@@ -139,7 +139,6 @@ it("issues a verifiable credential when the raw signer owns the private key", as
 		return base64url.encode(new Uint8Array(signature));
 	});
 	const issuer = await createIssuer({
-		disableOAuthJwt: true,
 		jwt: {
 			disableSettingJwtHeader: true,
 			jwt: { issuer: BASE_URL },
@@ -197,7 +196,6 @@ it.each([
 		};
 		const credentialSigner = vi.fn(async () => "unused");
 		const issuer = await createIssuer({
-			disableOAuthJwt: true,
 			jwt: {
 				disableSettingJwtHeader: true,
 				jwt: { issuer: BASE_URL },
@@ -257,7 +255,6 @@ it("uses the key selected for the credential headers even if the key rotates bef
 	let selectedKid: string | undefined;
 	let replacementKid: string | undefined;
 	const issuer = await createIssuer({
-		disableOAuthJwt: true,
 		jwt: {
 			adapter,
 			disableSettingJwtHeader: true,
@@ -284,7 +281,7 @@ it("uses the key selected for the credential headers even if the key rotates bef
 	});
 
 	const credential = await issue(issuer, CONFIG_ID, () => {
-		expect(rows).toHaveLength(0);
+		expect(rows).toHaveLength(1);
 	});
 	expect(replacementKid).toBeDefined();
 	expect(selectedKid).not.toBe(replacementKid);
@@ -325,7 +322,6 @@ it("refuses an undeclared non-primary local signing algorithm at init", async ()
 it("refuses a signing key removed from the JWT key set before signing", async () => {
 	const { adapter, rows } = await createEncryptedKeyring();
 	const issuer = await createIssuer({
-		disableOAuthJwt: true,
 		jwt: {
 			adapter,
 			disableSettingJwtHeader: true,
@@ -367,7 +363,6 @@ it("refuses a signing key removed from the JWT key set before signing", async ()
 it("refuses to provision a signing key beyond the JWKS row limit", async () => {
 	const { publicWebKey } = await generateExportedKeyPair();
 	const issuer = await createIssuer({
-		disableOAuthJwt: true,
 		defaultFindManyLimit: 1,
 		jwt: { disableSettingJwtHeader: true, jwt: { issuer: BASE_URL } },
 	});
@@ -392,7 +387,9 @@ it("refuses to provision a signing key beyond the JWKS row limit", async () => {
 			createdAt: new Date(),
 		},
 	});
-	const res = await requestCredential(issuer, CONFIG_ID);
+	const res = await issuer.customFetchImpl(
+		`${AUTH_BASE_URL}/oidc4vci/status-list`,
+	);
 	expect(res.status).toBe(500);
 	expect(await res.json()).toMatchObject({
 		message: "credential signing key is not available in the published JWKS",
@@ -444,7 +441,6 @@ it("rejects signing keys absent from the anonymous advertised JWKS", async () =>
 			: [tenantKey],
 	);
 	const issuer = await createIssuer({
-		disableOAuthJwt: true,
 		jwt: {
 			disableSettingJwtHeader: true,
 			jwt: { issuer: BASE_URL },
@@ -485,7 +481,6 @@ it("checks the anonymous JWKS for headers-only status-list calls", async () => {
 	const publicKey = await createKeyRow("public");
 	const tenantKey = await createKeyRow("tenant");
 	const issuer = await createIssuer({
-		disableOAuthJwt: true,
 		jwt: {
 			jwks: { disablePrivateKeyEncryption: true },
 			adapter: {
@@ -519,7 +514,6 @@ it("uses the registered JWT publisher after another plugin replaces it during in
 	const replacement = await createKeyRow("replacement");
 	const replacementReads = vi.fn(async () => [replacement]);
 	const issuer = await createIssuer({
-		disableOAuthJwt: true,
 		jwt: {
 			jwks: { disablePrivateKeyEncryption: true },
 			adapter: { getJwks: async () => [registered] },
@@ -581,7 +575,7 @@ it.each(["before", "after"] as const)(
 			},
 		};
 		const provider = oauthProvider({
-			disableJwtPlugin: true,
+			revocableJwtAccessTokens: true,
 			loginPage: "/login",
 			consentPage: "/consent",
 		});
@@ -664,7 +658,11 @@ it.each(["static", "dynamic"] as const)(
 						jwks: { disablePrivateKeyEncryption: true },
 						adapter: { getJwks },
 					}),
-					oauthProvider({ loginPage: "/login", consentPage: "/consent" }),
+					oauthProvider({
+						revocableJwtAccessTokens: true,
+						loginPage: "/login",
+						consentPage: "/consent",
+					}),
 					oidc4vci({
 						credentialConfigurations: [
 							{ id: CONFIG_ID, vct: "urn:example:kyc:v1" },
@@ -740,7 +738,6 @@ it("aborts a stalled local adapter read at the JWKS deadline", async () => {
 	const blocked = Promise.withResolvers<void>();
 	let reads = 0;
 	const issuer = await createIssuer({
-		disableOAuthJwt: true,
 		jwt: {
 			jwks: { disablePrivateKeyEncryption: true },
 			adapter: {
@@ -780,7 +777,6 @@ it("aborts a stalled local adapter read at the JWKS deadline", async () => {
 
 it("keeps the public JWKS quota separate from signing lookups", async () => {
 	const issuer = await createIssuer({
-		disableOAuthJwt: true,
 		rateLimit: {
 			enabled: true,
 			customRules: { "/jwks": { window: 10, max: 1 } },
@@ -852,7 +848,7 @@ it("uses the JWT key set when an earlier init changes the plugin list", async ()
 });
 
 /** @see https://www.rfc-editor.org/rfc/rfc7515.html#section-5.2 */
-it("rejects credentials and status lists signed with a mismatched private key", async () => {
+it("rejects status lists signed with a mismatched private key", async () => {
 	const { publicWebKey } = await generateExportedKeyPair();
 	const { privateWebKey } = await generateExportedKeyPair();
 	const row: Jwk = {
@@ -863,7 +859,6 @@ it("rejects credentials and status lists signed with a mismatched private key", 
 		createdAt: new Date(),
 	};
 	const issuer = await createIssuer({
-		disableOAuthJwt: true,
 		jwt: {
 			disableSettingJwtHeader: true,
 			jwt: { issuer: BASE_URL },
@@ -875,11 +870,6 @@ it("rejects credentials and status lists signed with a mismatched private key", 
 	expect(await jwks.json()).toMatchObject({
 		keys: [{ ...publicWebKey, kid: row.id }],
 	});
-
-	const res = await requestCredential(issuer, CONFIG_ID);
-	expect(res.status).toBe(500);
-	const { adapter } = await issuer.auth.$context;
-	expect(await adapter.count({ model: "oidc4vciIssuedCredential" })).toBe(0);
 
 	const statusList = await issuer.customFetchImpl(
 		`${AUTH_BASE_URL}/oidc4vci/status-list`,
@@ -899,7 +889,6 @@ it("times out a stalled JWKS lookup and removes the status entry", async () => {
 			publishedJwks.promise,
 	);
 	const issuer = await createIssuer({
-		disableOAuthJwt: true,
 		jwt: {
 			disableSettingJwtHeader: true,
 			jwt: { issuer: BASE_URL },
@@ -946,11 +935,10 @@ it.each([
 	{ key_ops: ["encrypt"] },
 	{ alg: "ES256" },
 ] satisfies Partial<JWK>[])(
-	"refuses a published key that cannot verify the credential (%j)",
+	"refuses a published key that cannot verify the signature (%j)",
 	async (override) => {
 		const { publicWebKey, privateWebKey } = await generateExportedKeyPair();
 		const issuer = await createIssuer({
-			disableOAuthJwt: true,
 			jwt: {
 				disableSettingJwtHeader: true,
 				jwt: { issuer: BASE_URL },
@@ -967,7 +955,9 @@ it.each([
 				createdAt: new Date(),
 			},
 		});
-		const res = await requestCredential(issuer, CONFIG_ID);
+		const res = await issuer.customFetchImpl(
+			`${AUTH_BASE_URL}/oidc4vci/status-list`,
+		);
 		expect(res.status).toBe(500);
 		expect(await res.json()).toMatchObject({
 			message: "credential signing key is not available in the published JWKS",
@@ -1013,7 +1003,6 @@ it.skipIf(!supportsMlDsa)(
 			.mockReturnValueOnce({ keys: [{ ...publicJwk, kid: row.id }] });
 		const remoteUrl = `${BASE_URL}/keys`;
 		const issuer = await createIssuer({
-			disableOAuthJwt: true,
 			jwt: {
 				disableSettingJwtHeader: true,
 				jwt: { issuer: BASE_URL },
@@ -1029,9 +1018,7 @@ it.skipIf(!supportsMlDsa)(
 				resolvePublishedJwks,
 			},
 		});
-		const fetch = vi.fn(() => {
-			throw new Error("publisher has no HTTP listener");
-		});
+		const fetch = vi.fn(globalThis.fetch.bind(globalThis));
 		vi.stubGlobal("fetch", fetch);
 		try {
 			const unpublished = await requestCredential(issuer, CONFIG_ID);
@@ -1049,7 +1036,9 @@ it.skipIf(!supportsMlDsa)(
 			expect(credentialSigner).toHaveBeenCalledTimes(1);
 			expect(getJwks).not.toHaveBeenCalled();
 			expect(resolvePublishedJwks).toHaveBeenCalledTimes(2);
-			expect(fetch).not.toHaveBeenCalled();
+			expect(
+				fetch.mock.calls.every(([url]) => String(url).includes("?oauth=")),
+			).toBe(true);
 		} finally {
 			vi.unstubAllGlobals();
 		}
@@ -1109,7 +1098,6 @@ it.skipIf(!supportsMlDsa)(
 		expect(metadata.id_token_signing_alg_values_supported).toEqual(["EdDSA"]);
 
 		const issuer = await createIssuer({
-			disableOAuthJwt: true,
 			defaultFindManyLimit: 1,
 			jwt: jwtOptions,
 			oidc4vci,
@@ -1198,7 +1186,6 @@ it.skipIf(!supportsMlDsa)(
 	async () => {
 		const pqId = "kyc_sdjwt_pq";
 		const issuer = await createIssuer({
-			disableOAuthJwt: true,
 			jwt: {
 				disableSettingJwtHeader: true,
 				jwt: { issuer: BASE_URL },
@@ -1255,7 +1242,7 @@ it.skipIf(!supportsMlDsa)(
 			pub: expect.any(String),
 		});
 		expect(JSON.parse(pqKey.publicKey)).not.toHaveProperty("priv");
-		expect(await rows()).toHaveLength(1);
+		expect(await rows()).toHaveLength(2);
 		const { token } = await issuer.auth.api.signJWT({
 			body: { payload: { sub: "user" } },
 		});

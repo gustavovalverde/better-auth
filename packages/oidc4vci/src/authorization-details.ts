@@ -169,6 +169,27 @@ function selectsCredentialResource(
 	);
 }
 
+async function readFormResources(
+	ctx: GenericEndpointContext,
+	parameters: Record<string, unknown>,
+) {
+	const request = ctx.request;
+	if (
+		ctx.method !== "POST" ||
+		typeof parameters.resource !== "string" ||
+		!request?.headers
+			.get("content-type")
+			?.toLowerCase()
+			.includes("application/x-www-form-urlencoded")
+	)
+		return;
+	// Before hooks see a single value until the provider normalizes repeated form keys.
+	const form = new URLSearchParams(await request.clone().text());
+	const resources = form.getAll("resource");
+	if (resources.length > 1 && resources.at(-1) === parameters.resource)
+		parameters.resource = resources.filter(Boolean);
+}
+
 /** Requests fresh consent with a readable, authenticated selection. */
 export function adaptCredentialAuthorizationRequest(options: Oidc4vciOptions) {
 	return createAuthMiddleware(async (ctx) => {
@@ -178,6 +199,7 @@ export function adaptCredentialAuthorizationRequest(options: Oidc4vciOptions) {
 		) as Record<string, unknown> | undefined;
 		if (!parameters || (!pushed && parameters.request_uri !== undefined))
 			return;
+		await readFormResources(ctx, parameters);
 		const raw = decodeDetails(parameters.authorization_details);
 		const hasDetails = containsCredentialDetails(raw);
 		if (!hasDetails && !selectsCredentialResource(ctx, options, parameters))
@@ -250,9 +272,7 @@ export function adaptCredentialAuthorizationRequest(options: Oidc4vciOptions) {
 		}
 		if (!selections.size) return;
 		const prompts = new Set(parseScopes(parameters.prompt));
-		if (prompts.has("none"))
-			invalidDetails("credential authorization requires fresh consent");
-		prompts.add("consent");
+		if (!prompts.has("none")) prompts.add("consent");
 
 		const audience = resolveCredentialAudience(ctx, options);
 		if (
@@ -355,6 +375,7 @@ export async function requireCredentialConsent(
 	options: Oidc4vciOptions,
 	query: object,
 	clientId: string,
+	signedIn: boolean,
 ) {
 	const selected = await readAuthorizationDetails(
 		ctx,
@@ -374,7 +395,7 @@ export async function requireCredentialConsent(
 			(await acceptedSelection.get()) !== selected.signature)
 	) {
 		throw new APIError("BAD_REQUEST", {
-			error: "consent_required",
+			error: signedIn ? "consent_required" : "login_required",
 			error_description: "credential authorization requires fresh consent",
 		});
 	}

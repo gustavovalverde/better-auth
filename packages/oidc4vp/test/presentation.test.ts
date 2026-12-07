@@ -1,5 +1,5 @@
 import { decodeJwt } from "jose";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { BASE_URL, createVerifier, VCT } from "./wallet";
 
 type VerifyBody = {
@@ -116,6 +116,35 @@ describe("oidc4vp - /oidc4vp/response", async () => {
 		expect(body.verified).toBe(true);
 		expect(body.state).toBe(request.state);
 		expect(body.presentations?.[0]?.credentialQueryId).toBe("kyc");
+	});
+
+	it("verifies direct_post across a status list clock tick", async () => {
+		const now = Math.floor(Date.now() / 1000) * 1000;
+		const verifier = await createVerifier({
+			async statusListFetch(uri) {
+				vi.setSystemTime(now + 1000);
+				const status = await verifier.auth.handler(new Request(uri));
+				expect(status.status, await status.clone().text()).toBe(200);
+				return status.text();
+			},
+		});
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			vi.setSystemTime(now);
+			const request = verifier.registerRequest();
+			const token = await verifier.present({
+				nonce: request.nonce,
+				aud: request.client_id,
+			});
+			const response = await verifier.post("/oidc4vp/response", {
+				vp_token: JSON.stringify({ kyc: [token] }),
+				state: request.state,
+			});
+			expect(response.status, await response.clone().text()).toBe(200);
+			expect((await response.json()).verified).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("uses the request nonce, not one the wallet sends", async () => {

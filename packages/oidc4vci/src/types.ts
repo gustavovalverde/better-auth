@@ -116,6 +116,13 @@ export type CredentialStatusAuthorizationInput = {
 
 export type Oidc4vciOptions = {
 	/**
+	 * Delete authorization-code selections older than this age during code
+	 * redemption. An omitted value leaves retention to the deployment.
+	 * Wallets need fresh consent after their selection is deleted.
+	 */
+	grantSelectionRetentionSeconds?: number;
+
+	/**
 	 * Credential Issuer Identifier (issuer URL used in metadata).
 	 *
 	 * Defaults to the JWT issuer (if configured) or BetterAuth baseURL.

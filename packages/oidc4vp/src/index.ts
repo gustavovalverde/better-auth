@@ -310,7 +310,6 @@ async function verifySdJwtPresentation(
 	let verified: Awaited<ReturnType<typeof sdjwt.verify>>;
 	try {
 		verified = await sdjwt.verify(entry.token, {
-			currentDate: Math.floor(Date.now() / 1000),
 			skewSeconds: options.clockSkewSeconds,
 			requiredClaimKeys: options.requiredClaimKeys,
 			expectedIssuer: issuer,

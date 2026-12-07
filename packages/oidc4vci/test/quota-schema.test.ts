@@ -1,3 +1,4 @@
+import { getAuthTables } from "@better-auth/core/db";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { betterAuth } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
@@ -9,6 +10,51 @@ import { createQuotaDatabases, quotaDatabases } from "./quota-databases";
 const model = "oidc4vciIssuedCredential";
 
 for (const { name, enabled } of quotaDatabases) {
+	it.runIf(enabled)(
+		`serves metadata and applies its independent schema on ${name}`,
+		async () => {
+			const {
+				databases: [database],
+				migrate,
+			} = await createQuotaDatabases(name);
+			const options = {
+				baseURL: "http://localhost:3000",
+				database,
+				secret: "test-secret-for-metadata-only-issuer-install",
+				plugins: [
+					oidc4vci({
+						credentialConfigurations: [
+							{ id: "profile", vct: "urn:example:profile" },
+						],
+					}),
+				],
+			};
+			const tables = getAuthTables(options);
+			expect(
+				Object.keys(tables).filter((model) => model.startsWith("oauth")),
+			).toEqual([]);
+			expect(tables.oidc4vciOffer).toBeDefined();
+			expect(tables.oidc4vciIssuedCredential).toBeDefined();
+			if (migrate) {
+				const migration = await getMigrations(options);
+				expect(await migration.compileMigrations()).not.toContain(
+					"oauthClient",
+				);
+				await migration.runMigrations();
+			}
+			const auth = betterAuth(options);
+			const response = await auth.handler(
+				new Request(
+					"http://localhost:3000/api/auth/.well-known/openid-credential-issuer",
+				),
+			);
+			expect(response.status, await response.clone().text()).toBe(200);
+			expect(
+				(await response.json()).credential_configurations_supported.profile.vct,
+			).toBe("urn:example:profile");
+		},
+	);
+
 	if (name === "MongoDB") continue;
 	it.runIf(enabled)(
 		`upgrades an existing ${name} credential store`,
@@ -21,8 +67,7 @@ for (const { name, enabled } of quotaDatabases) {
 				oidc4vciCredentialQuota: _quota,
 				oidc4vciApproval: _approval,
 				oidc4vciCredentialSpend: _spend,
-				oidc4vciAuthorizationGrant: _grant,
-				oidc4vciAuthorizationToken: _accessToken,
+				oidc4vciGrantSelection: _grant,
 				oidc4vciIssuedCredential: issued,
 				...legacy
 			} = schema;
@@ -34,6 +79,7 @@ for (const { name, enabled } of quotaDatabases) {
 			} = issued.fields;
 			const provider = () =>
 				oauthProvider({
+					revocableJwtAccessTokens: true,
 					loginPage: "/login",
 					consentPage: "/consent",
 				});
@@ -94,8 +140,7 @@ for (const { name, enabled } of quotaDatabases) {
 			expect(sql).toContain("oidc4vciCredentialQuota");
 			expect(sql).toContain("oidc4vciApproval");
 			expect(sql).toContain("oidc4vciCredentialSpend");
-			expect(sql).toContain("oidc4vciAuthorizationGrant");
-			expect(sql).toContain("oidc4vciToken");
+			expect(sql).toContain("oidc4vciGrantSelection");
 			expect(sql).toContain("quotaReservationExpiresAt");
 			expect(sql).toContain("signedNotBefore");
 			expect(sql).toContain("signedExpiresAt");

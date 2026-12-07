@@ -125,13 +125,18 @@ async function setup(
 
 	async function redeem(clientId: string, clientAssertion: string) {
 		const code = await server.createOffer(headers, clientId);
-		return server.postForm(TOKEN_URL, {
-			grant_type: PRE_AUTH,
-			"pre-authorized_code": code,
-			client_id: clientId,
-			client_assertion_type: WALLET_ATTESTATION_TYPE,
-			client_assertion: clientAssertion,
-		});
+		const dpop = await createDpopKey();
+		return server.postForm(
+			TOKEN_URL,
+			{
+				grant_type: PRE_AUTH,
+				"pre-authorized_code": code,
+				client_id: clientId,
+				client_assertion_type: WALLET_ATTESTATION_TYPE,
+				client_assertion: clientAssertion,
+			},
+			{ dpop: await createDpopProof(dpop, { url: TOKEN_URL }) },
+		);
 	}
 
 	async function authenticate(

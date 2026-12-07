@@ -13,8 +13,12 @@ import {
 	generateKeyPair,
 	SignJWT,
 } from "jose";
+import { vi } from "vitest";
 import type { Oidc4vciOptions } from "../src";
 import { oidc4vci, PRE_AUTH_GRANT_TYPE } from "../src";
+
+export { PRE_AUTH_GRANT_TYPE };
+
 import { requireApi } from "./api-helpers";
 
 export const BASE_URL = "http://localhost:3000";
@@ -33,6 +37,12 @@ type KeyPair = Awaited<ReturnType<typeof generateKeyPair>>;
 export type TestAuth = {
 	api: Record<
 		| "adminCreateOAuthClient"
+		| "adminUpdateOAuthClient"
+		| "deleteOAuthConsent"
+		| "getOAuthConsents"
+		| "requestPasswordReset"
+		| "resetPassword"
+		| "signOut"
 		| "createCredentialOffer"
 		| "getCredentialIssuerMetadata"
 		| "getJwks"
@@ -144,6 +154,36 @@ export function createSecondaryStorage(): NonNullable<
 
 const PAIRWISE_SECRET = "test-pairwise-secret-key-32chars!!";
 
+async function remoteOAuthSigning(options: JwtOptions | undefined) {
+	if (!options?.jwks?.remoteUrl) return options;
+	const key = await generateKeyPair("EdDSA");
+	const kid = crypto.randomUUID();
+	const remoteUrl = `${options.jwks.remoteUrl}?oauth=${kid}`;
+	const publicJwk = { ...(await exportJWK(key.publicKey)), alg: "EdDSA", kid };
+	const fetch = globalThis.fetch.bind(globalThis);
+	vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+		const url = input instanceof Request ? input.url : input.toString();
+		return url === remoteUrl
+			? Promise.resolve(Response.json({ keys: [publicJwk] }))
+			: fetch(input, init);
+	});
+	const sign = options.jwt?.sign;
+	return {
+		...options,
+		jwks: { ...options.jwks, remoteUrl },
+		jwt: {
+			...options.jwt,
+			sign(payload, header, signing) {
+				if (sign && header?.typ !== "at+jwt" && !payload.at_hash)
+					return sign(payload, header, signing);
+				return new SignJWT(payload)
+					.setProtectedHeader({ ...header, alg: "EdDSA", kid })
+					.sign(key.privateKey);
+			},
+		},
+	} satisfies JwtOptions;
+}
+
 export async function createIssuer(overrides?: {
 	baseURL?: BetterAuthOptions["baseURL"];
 	database?: BetterAuthOptions["database"];
@@ -156,7 +196,8 @@ export async function createIssuer(overrides?: {
 	accessTokenExpiresIn?: OAuthOptions<Scope[]>["accessTokenExpiresIn"];
 	customAccessTokenClaims?: OAuthOptions<Scope[]>["customAccessTokenClaims"];
 	dpop?: OAuthOptions["dpop"];
-	disableOAuthJwt?: boolean;
+	oauth?: Partial<OAuthOptions<Scope[]>>;
+	emailAndPassword?: BetterAuthOptions["emailAndPassword"];
 	jwt?: JwtOptions;
 	oidc4vci?: Partial<Oidc4vciOptions>;
 	plugins?: BetterAuthOptions["plugins"];
@@ -166,13 +207,17 @@ export async function createIssuer(overrides?: {
 	/** Pairwise access-token subjects, for wallets created with `pairwise`. */
 	pairwise?: boolean;
 }) {
+	const jwtOptions = await remoteOAuthSigning(overrides?.jwt);
 	const authOptions = {
 		baseURL: overrides?.baseURL ?? BASE_URL,
 		...(overrides?.database && { database: overrides.database }),
 		trustedOrigins: overrides?.trustedOrigins,
 		account: overrides?.account,
+		emailAndPassword: overrides?.emailAndPassword,
 		secondaryStorage: overrides?.secondaryStorage,
-		verification: overrides?.verification,
+		verification:
+			overrides?.verification ??
+			(overrides?.secondaryStorage ? { storeInDatabase: true } : undefined),
 		databaseHooks: overrides?.databaseHooks,
 		session: overrides?.secondaryStorage
 			? { storeSessionInDatabase: true }
@@ -183,8 +228,9 @@ export async function createIssuer(overrides?: {
 			database: { defaultFindManyLimit: overrides?.defaultFindManyLimit },
 		},
 		plugins: [
-			jwt(overrides?.jwt ?? { jwt: { issuer: BASE_URL } }),
+			jwt(jwtOptions ?? { jwt: { issuer: BASE_URL } }),
 			oauthProvider({
+				revocableJwtAccessTokens: true,
 				loginPage: "/login",
 				customAccessTokenClaims: overrides?.customAccessTokenClaims,
 				...(overrides?.accessTokenExpiresIn !== undefined && {
@@ -193,9 +239,6 @@ export async function createIssuer(overrides?: {
 				consentPage: "/consent",
 				enforcePerClientResources: false,
 				resources: [AUTH_BASE_URL, CREDENTIAL_URL],
-				...(overrides?.disableOAuthJwt && {
-					disableJwtPlugin: true,
-				}),
 				grantTypes: [
 					"authorization_code",
 					"client_credentials",
@@ -209,6 +252,7 @@ export async function createIssuer(overrides?: {
 							accessTokenSubject: "pairwise" as const,
 						}
 					: {}),
+				...overrides?.oauth,
 			}),
 			oidc4vci({
 				credentialConfigurations: [

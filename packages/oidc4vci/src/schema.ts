@@ -64,48 +64,14 @@ export const schema = {
 		},
 		indexes: [{ fields: ["identifier"], unique: true }],
 	},
-	oidc4vciAuthorizationGrant: {
+	oidc4vciGrantSelection: {
 		fields: {
-			providerGrant: { type: "string", required: true },
-			userId: {
-				type: "string",
-				required: true,
-				references: { model: "user", field: "id", onDelete: "cascade" },
-				index: true,
-			},
-			clientId: {
-				type: "string",
-				required: true,
-				references: {
-					model: "oauthClient",
-					field: "clientId",
-					onDelete: "cascade",
-				},
-				index: true,
-			},
-			expiresAt: { type: "date", required: false, index: true },
+			grantKey: { type: "string", required: true },
+			ownerHash: { type: "string", required: true },
 			configurations: { type: "string", required: true },
+			createdAt: { type: "date", required: true, index: true },
 		},
-		indexes: [{ fields: ["providerGrant"], unique: true }],
-	},
-	oidc4vciAuthorizationToken: {
-		modelName: "oidc4vciToken",
-		fields: {
-			tokenHash: { type: "string", required: true },
-			clientId: { type: "string", required: true, index: true },
-			grantId: {
-				type: "string",
-				required: true,
-				references: {
-					model: "oidc4vciAuthorizationGrant",
-					field: "id",
-					onDelete: "cascade",
-				},
-				index: true,
-			},
-			expiresAt: { type: "date", required: true, index: true },
-		},
-		indexes: [{ fields: ["tokenHash"], unique: true }],
+		indexes: [{ fields: ["grantKey"], unique: true }],
 	},
 	oidc4vciCredentialSpend: {
 		fields: {

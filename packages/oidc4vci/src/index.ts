@@ -1,16 +1,12 @@
 import { extendOAuthProvider } from "@better-auth/oauth-provider";
 import type { BetterAuthPlugin } from "better-auth";
-import { createAuthMiddleware, isAPIError } from "better-auth/api";
 import {
 	adaptCredentialAuthorizationRequest,
 	recordCredentialConsent,
 } from "./authorization-details";
 import {
 	credentialAuthorizationGrantExtension,
-	deleteClientCredentialGrants,
-	deleteCredentialGrants,
 	finishCredentialAuthorization,
-	registerGrantRevocation,
 } from "./authorization-grant";
 import { MAX_STATUS_LIST_SIZE, PROTECTED_CREDENTIAL_CLAIMS } from "./constants";
 import { createCredentialEndpoint } from "./endpoints/credential";
@@ -33,6 +29,10 @@ import {
 	assertCredentialTransactionAdapter,
 	deleteUserCredentialQuotas,
 } from "./quota";
+import {
+	credentialRefreshResponseFields,
+	finishCredentialRefresh,
+} from "./refresh-details";
 import { schema } from "./schema";
 import type { Oidc4vciOptions } from "./types";
 import { registerSigningContext } from "./utils/resolvers";
@@ -84,6 +84,14 @@ export function oidc4vci(options: Oidc4vciOptions) {
 			"@better-auth/oidc4vci: maxValidCredentialsPerUser must be a positive integer",
 		);
 	}
+	const retention = options.grantSelectionRetentionSeconds;
+	if (
+		retention !== undefined &&
+		(!Number.isSafeInteger(retention) || retention <= 0)
+	)
+		throw new Error(
+			"@better-auth/oidc4vci: grantSelectionRetentionSeconds must be a positive integer",
+		);
 	const { getCredentialIssuerMetadata, wellKnownAliasEndpoints } =
 		createMetadataEndpoints(options);
 	const credential = createCredentialEndpoint(options);
@@ -105,9 +113,6 @@ export function oidc4vci(options: Oidc4vciOptions) {
 							delete: {
 								after: async (user: { id: string }) => {
 									await deleteUserCredentialQuotas(ctx.adapter, user.id);
-									await deleteCredentialGrants(ctx.adapter, [
-										{ field: "userId", value: user.id },
-									]);
 								},
 							},
 						},
@@ -117,7 +122,22 @@ export function oidc4vci(options: Oidc4vciOptions) {
 			const provider = ctx.getPlugin("oauth-provider");
 			if (!provider) return cleanup;
 			assertCredentialTransactionAdapter(ctx.adapter);
-			registerGrantRevocation(provider.options);
+			if (
+				!provider.options.revocableJwtAccessTokens ||
+				provider.options.disableJwtPlugin
+			) {
+				throw new Error(
+					"@better-auth/oidc4vci requires OAuth Provider JWT access tokens with revocableJwtAccessTokens: true",
+				);
+			}
+			if (
+				ctx.options.secondaryStorage &&
+				!ctx.options.verification?.storeInDatabase
+			) {
+				throw new Error(
+					"@better-auth/oidc4vci requires verification.storeInDatabase: true when secondary storage is configured",
+				);
+			}
 			const disabledPaths = ctx.options.disabledPaths ?? [];
 			if (
 				!disabledPaths.includes(credential.path) ||
@@ -128,6 +148,7 @@ export function oidc4vci(options: Oidc4vciOptions) {
 			}
 			extendOAuthProvider(ctx, {
 				...credentialAuthorizationGrantExtension(options),
+				tokenResponseFields: credentialRefreshResponseFields(options),
 				grants: {
 					[PRE_AUTH_GRANT_TYPE]: createPreAuthorizedCodeHandler(options),
 				},
@@ -149,19 +170,11 @@ export function oidc4vci(options: Oidc4vciOptions) {
 			after: [
 				{
 					matcher: ({ path }) => path === "/oauth2/token",
-					handler: finishCredentialAuthorization(options),
+					handler: finishCredentialRefresh,
 				},
 				{
-					matcher: ({ path }) => path === "/oauth2/delete-client",
-					handler: createAuthMiddleware(async (ctx) => {
-						const clientId: unknown = ctx.body?.client_id;
-						if (
-							typeof clientId !== "string" ||
-							isAPIError(ctx.context.returned)
-						)
-							return;
-						await deleteClientCredentialGrants(ctx, clientId);
-					}),
+					matcher: ({ path }) => path === "/oauth2/token",
+					handler: finishCredentialAuthorization(options),
 				},
 			],
 		},
