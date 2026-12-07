@@ -1,6 +1,6 @@
 import type { GenericEndpointContext } from "@better-auth/core";
 import { BetterAuthError } from "@better-auth/core/error";
-import type { JWK, JWTPayload } from "jose";
+import type { JWTPayload } from "jose";
 import { importJWK, SignJWT } from "jose";
 import { symmetricDecrypt } from "../../crypto";
 import { getDefaultKeyAlg, getJwksAdapter, getKeyAlg } from "./adapter";
@@ -86,8 +86,7 @@ export interface SigningKeyOverrides {
 
 /**
  * Resolves the JWKS signing key, decrypts it, and imports it
- * for use with jose's SignJWT, together with the paired public JWK.
- * Returns null when signing is
+ * for use with jose's SignJWT. Returns null when signing is
  * delegated to a custom jwt.sign callback.
  *
  * Callers that need the signing algorithm before constructing
@@ -106,7 +105,7 @@ export async function resolveSigningKey(
 	ctx: GenericEndpointContext,
 	options?: JwtOptions,
 	overrides?: SigningKeyOverrides,
-): Promise<(ResolvedSigningKey & { publicJwk: JWK }) | null> {
+): Promise<ResolvedSigningKey | null> {
 	if (options?.jwt?.sign) {
 		return null;
 	}
@@ -239,7 +238,7 @@ export async function resolveSigningKey(
 		: key.privateKey;
 	const alg = getKeyAlg(key, options);
 	const privateKey = await importJWK(JSON.parse(privateWebKey), alg);
-	return { alg, kid: key.id, privateKey, publicJwk: JSON.parse(key.publicKey) };
+	return { alg, kid: key.id, privateKey };
 }
 
 export async function signJWT(

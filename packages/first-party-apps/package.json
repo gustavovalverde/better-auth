@@ -1,7 +1,7 @@
 {
   "name": "@better-auth/first-party-apps",
   "author": "Gustavo Valverde",
-  "version": "1.8.0-beta.12",
+  "version": "1.8.0-beta.13",
   "description": "First-party apps (OAuth 2.0 Authorization Challenge Endpoint) plugin for Better Auth",
   "type": "module",
   "license": "MIT",

@@ -1748,7 +1748,7 @@ importers:
         version: link:../oauth-provider
       '@better-auth/utils':
         specifier: 'catalog:'
-        version: 0.5.1
+        version: 0.5.2
       better-auth:
         specifier: workspace:*
         version: link:../better-auth
@@ -1757,7 +1757,7 @@ importers:
         version: 6.2.3
       tsdown:
         specifier: 'catalog:'
-        version: 0.23.1(@arethetypeswrong/core@0.18.3)(@volar/typescript@2.4.28(typescript@6.0.3))(@vue/language-core@3.3.11)(oxc-resolver@11.21.3)(publint@0.3.21)(tsx@4.21.0)(typescript@6.0.3)(vue-tsc@3.3.11(typescript@6.0.3))
+        version: 0.23.1(publint@0.3.21)(typescript@6.0.3)
 
   packages/haip:
     dependencies:
@@ -1791,7 +1791,7 @@ importers:
         version: link:../oidc4vp
       '@better-auth/utils':
         specifier: 'catalog:'
-        version: 0.5.1
+        version: 0.5.2
       '@openid4vc/oauth2':
         specifier: ^0.9.2
         version: 0.9.2
@@ -1800,7 +1800,7 @@ importers:
         version: link:../better-auth
       tsdown:
         specifier: 'catalog:'
-        version: 0.23.1(@arethetypeswrong/core@0.18.3)(@volar/typescript@2.4.28(typescript@6.0.3))(@vue/language-core@3.3.11)(oxc-resolver@11.21.3)(publint@0.3.21)(tsx@4.21.0)(typescript@6.0.3)(vue-tsc@3.3.11(typescript@6.0.3))
+        version: 0.23.1(publint@0.3.21)(typescript@6.0.3)
 
   packages/i18n:
     devDependencies:
@@ -1971,7 +1971,7 @@ importers:
         version: link:../oauth-provider
       '@better-auth/utils':
         specifier: 'catalog:'
-        version: 0.5.1
+        version: 0.5.2
       '@types/pg':
         specifier: ^8.20.0
         version: 8.20.0
@@ -1992,7 +1992,7 @@ importers:
         version: 8.22.0
       tsdown:
         specifier: 'catalog:'
-        version: 0.23.1(@arethetypeswrong/core@0.18.3)(@volar/typescript@2.4.28(typescript@6.0.3))(@vue/language-core@3.3.11)(oxc-resolver@11.21.3)(publint@0.3.21)(tsx@4.21.0)(typescript@6.0.3)(vue-tsc@3.3.11(typescript@6.0.3))
+        version: 0.23.1(publint@0.3.21)(typescript@6.0.3)
 
   packages/oidc4vp:
     dependencies:
@@ -2023,13 +2023,13 @@ importers:
         version: link:../oidc4vci
       '@better-auth/utils':
         specifier: 'catalog:'
-        version: 0.5.1
+        version: 0.5.2
       better-auth:
         specifier: workspace:*
         version: link:../better-auth
       tsdown:
         specifier: 'catalog:'
-        version: 0.23.1(@arethetypeswrong/core@0.18.3)(@volar/typescript@2.4.28(typescript@6.0.3))(@vue/language-core@3.3.11)(oxc-resolver@11.21.3)(publint@0.3.21)(tsx@4.21.0)(typescript@6.0.3)(vue-tsc@3.3.11(typescript@6.0.3))
+        version: 0.23.1(publint@0.3.21)(typescript@6.0.3)
 
   packages/passkey:
     dependencies:
